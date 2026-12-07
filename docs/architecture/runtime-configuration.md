@@ -37,3 +37,16 @@ must be provided by an application-owned, authenticated/protected listener.
 The configuration groups are intentionally data-only. They do not cause
 metrics, tracing, pprof, HTTP middleware, or listeners to start. The executable
 maps enabled features into their package-specific constructors at startup.
+
+
+The HTTP app resolves the configured logger once and injects it into request
+contexts. Built-in middleware can be installed as a coherent preset:
+
+    app.UseStandardMiddleware(httpx.MiddlewareOptions{
+        RequestID: true, AccessLog: true, Recovery: true, SecureHeaders: true,
+    })
+
+The preset order is Request ID, access log, recovery, and security headers.
+Add metrics, tracing, authentication, and application middleware explicitly so
+the application controls their order. See the developer-experience guide for
+constructor and error-handling conventions.

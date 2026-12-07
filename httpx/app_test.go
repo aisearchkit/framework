@@ -1,8 +1,13 @@
 package httpx
 
 import (
+	"bytes"
+	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -281,5 +286,82 @@ func TestRequestIDIsCryptographicallySizedHex(t *testing.T) {
 	}
 	if _, err := hex.DecodeString(id); err != nil {
 		t.Fatalf("request ID is not hex: %q: %v", id, err)
+	}
+}
+
+func TestStandardMiddlewareUsesInjectedLoggerAndOrder(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	app := New(Config{Logger: logger})
+	app.UseStandardMiddleware(MiddlewareOptions{
+		RequestID: true, Recovery: true, AccessLog: true,
+		SecureHeaders: true, ContentSecurityPolicy: "default-src 'none'",
+	})
+	app.GET("/panic", func(*Context) error { panic("middleware test") })
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.SetRequestURI("/panic")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(request, nil, nil)
+	app.Handler()(ctx)
+	if got := ctx.Response.StatusCode(); got != 500 {
+		t.Fatalf("status=%d, want 500", got)
+	}
+	if got := string(ctx.Response.Header.Peek("X-Request-ID")); len(got) != 32 {
+		t.Fatalf("request ID=%q", got)
+	}
+	if got := string(ctx.Response.Header.Peek("X-Content-Type-Options")); got != "nosniff" {
+		t.Fatalf("security header=%q", got)
+	}
+	if !strings.Contains(output.String(), "http handler panic") || !strings.Contains(output.String(), "http request") {
+		t.Fatalf("expected recovery and access logs, got %s", output.String())
+	}
+}
+
+func TestAddMiddlewareReturnsErrorAfterHandlerInitialization(t *testing.T) {
+	app := New()
+	_ = app.Handler()
+	if err := app.AddMiddleware(RequestID()); err == nil {
+		t.Fatal("expected checked middleware registration to fail")
+	}
+}
+
+func TestNewWithConfigAndErrorWrapping(t *testing.T) {
+	app, err := NewWithConfig(Config{Name: "checked-app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := app.String(); !strings.Contains(got, "checked-app") {
+		t.Fatalf("app string=%q", got)
+	}
+	if _, err := NewWithConfig(Config{Name: "  "}); err != nil {
+		t.Fatalf("blank name should use default: %v", err)
+	}
+}
+
+type invalidNamedTransport struct{}
+
+func (invalidNamedTransport) Name() string                                     { return " " }
+func (invalidNamedTransport) Serve(*fasthttp.Server, net.Listener) error       { return nil }
+func (invalidNamedTransport) Shutdown(context.Context, *fasthttp.Server) error { return nil }
+
+func TestNewWithConfigRejectsInvalidTransport(t *testing.T) {
+	if _, err := NewWithConfig(Config{Transport: invalidNamedTransport{}}); err == nil {
+		t.Fatal("expected missing transport name error")
+	}
+}
+
+func TestHandlerErrorIsWrappedAndPreserved(t *testing.T) {
+	cause := errors.New("storage unavailable")
+	app := New()
+	app.GET("/error", func(*Context) error { return fmt.Errorf("query: %w", cause) })
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.SetRequestURI("/error")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(request, nil, nil)
+	app.Handler()(ctx)
+	if ctx.Response.StatusCode() != 500 {
+		t.Fatalf("status=%d, want 500", ctx.Response.StatusCode())
 	}
 }

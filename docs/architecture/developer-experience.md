@@ -191,3 +191,34 @@ cancellation/deadline semantics where the underlying server exposes them.
 - No framework-owned global `-debug` or `-log` flags.
 - No debug-mode conditionals scattered across business or infrastructure code.
 - No claim that Reactor is faster based on in-process microbenchmarks.
+
+
+## 8. Middleware, logger, and error conventions
+
+`httpx.App` owns one logger resolved at construction. It injects that logger
+into every request `Context`; built-in middleware reads the same logger unless
+an explicit logger is supplied for standalone use. `logging.DefaultIfNil` is
+the single compatibility fallback for applications that omit a logger.
+
+`UseStandardMiddleware` installs built-ins in a documented order:
+
+1. Request ID
+2. Access log
+3. Panic recovery
+4. Security headers
+5. Route handler
+
+Recovery is inside access logging so a panic becomes a 500 response that is
+included in the access log. Metrics, tracing, authentication, and application
+middleware remain explicit because their relative wrapping order is a policy
+decision. `AddMiddleware` returns an error after handler initialization;
+fluent `Use` remains the concise panic-on-programmer-error form.
+
+Prefer `NewWithConfig` when configuration is dynamic; it returns validation
+errors. `New` remains a concise convenience constructor and panics only when
+static programmer configuration is invalid. Prefer checked `Handle` and
+`AddMiddleware` in dynamic/plugin-driven setup; route convenience methods and
+`Use` are intended for static application composition. Wrap operational errors
+with `%w` and include the operation and component in the message. Keep client
+error responses generic; diagnostics belong in structured logs with request
+context and request ID.

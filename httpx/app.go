@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aisearchkit/framework/httpx/transport"
+	"github.com/aisearchkit/framework/logging"
 	"github.com/valyala/fasthttp"
 )
 
@@ -39,41 +40,66 @@ type App struct {
 	contextPool sync.Pool
 }
 
+// New constructs an App. Invalid static configuration is a programmer error;
+// use NewWithConfig when configuration is assembled dynamically.
 func New(config ...Config) *App {
-	cfg := Config{Name: "aisearchkit", Logger: slog.Default(), Server: &fasthttp.Server{}, Transport: transport.Standard{}}
-	if len(config) > 0 {
-		provided := config[0]
-		if provided.Name != "" {
-			cfg.Name = provided.Name
-		}
-		if provided.Logger != nil {
-			cfg.Logger = provided.Logger
-		}
-		if provided.Server != nil {
-			cfg.Server = provided.Server
-		}
-		cfg.OnError = provided.OnError
-		if provided.Transport != nil {
-			cfg.Transport = provided.Transport
-		}
+	if len(config) > 1 {
+		panic("httpx: New accepts at most one Config")
 	}
-	app := &App{cfg: cfg, router: newRouter(), transport: cfg.Transport}
-	app.contextPool.New = func() any { return &Context{} }
+	provided := Config{}
+	if len(config) > 0 {
+		provided = config[0]
+	}
+	app, err := NewWithConfig(provided)
+	if err != nil {
+		panic(err)
+	}
 	return app
 }
 
+// NewWithConfig validates and constructs an App without panicking.
+func NewWithConfig(provided Config) (*App, error) {
+	provided.Name = strings.TrimSpace(provided.Name)
+	if provided.Name == "" {
+		provided.Name = "aisearchkit"
+	}
+	provided.Logger = logging.DefaultIfNil(provided.Logger)
+	if provided.Server == nil {
+		provided.Server = &fasthttp.Server{}
+	}
+	if provided.Transport == nil {
+		provided.Transport = transport.Standard{}
+	}
+	if strings.TrimSpace(provided.Transport.Name()) == "" {
+		return nil, errors.New("httpx: transport name is required")
+	}
+	cfg := provided
+	app := &App{cfg: cfg, router: newRouter(), transport: cfg.Transport}
+	app.contextPool.New = func() any { return &Context{} }
+	return app, nil
+}
+
 func (a *App) Use(m ...Middleware) *App {
+	if err := a.AddMiddleware(m...); err != nil {
+		panic(err)
+	}
+	return a
+}
+
+// AddMiddleware registers middleware and returns an error if the handler has
+// already been initialized. Use is the fluent, panic-on-programmer-error form.
+func (a *App) AddMiddleware(m ...Middleware) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.frozen {
-		panic("httpx: middleware cannot be changed after handler initialization")
+		return errors.New("httpx: middleware cannot be changed after handler initialization")
 	}
 	for _, item := range m {
 		if item != nil {
 			a.middleware = append(a.middleware, item)
 		}
 	}
-	return a
+	return nil
 }
 
 func (a *App) Handle(method, path string, h Handler) error {
@@ -116,13 +142,14 @@ func (a *App) Handler() fasthttp.RequestHandler {
 		c.Request = req
 		c.params = nil
 		c.ctx = nil
-		defer func() { c.Request = nil; c.params = nil; c.ctx = nil; a.contextPool.Put(c) }()
+		c.logger = a.cfg.Logger
+		defer func() { c.Request = nil; c.params = nil; c.ctx = nil; c.logger = nil; a.contextPool.Put(c) }()
 		if err := dispatch(c); err != nil {
 			if a.cfg.OnError != nil {
 				a.cfg.OnError(c, err)
 				return
 			}
-			a.cfg.Logger.Error("request failed", "method", string(req.Method()), "path", string(req.Path()), "error", err)
+			a.cfg.Logger.ErrorContext(c.Context(), "request failed", "method", string(req.Method()), "path", string(req.Path()), "request_id", c.UserValue("request_id"), "error", err)
 			if !req.Response.IsBodyStream() {
 				req.Error("Internal Server Error", fasthttp.StatusInternalServerError)
 			}
@@ -133,7 +160,7 @@ func (a *App) Handler() fasthttp.RequestHandler {
 func (a *App) ListenAndServe(addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		return fmt.Errorf("httpx: listen on %q: %w", addr, err)
 	}
 	return a.Serve(ln)
 }
@@ -158,7 +185,10 @@ func (a *App) Serve(ln net.Listener) error {
 		a.serving = false
 		a.mu.Unlock()
 	}()
-	return t.Serve(s, ln)
+	if err := t.Serve(s, ln); err != nil {
+		return fmt.Errorf("httpx: serve with %s transport: %w", t.Name(), err)
+	}
+	return nil
 }
 func (a *App) Shutdown() error {
 	return a.ShutdownWithContext(context.Background())
@@ -170,20 +200,27 @@ func (a *App) ShutdownWithContext(ctx context.Context) error {
 	if server == nil {
 		return nil
 	}
-	return t.Shutdown(ctx, server)
+	if err := t.Shutdown(ctx, server); err != nil {
+		return fmt.Errorf("httpx: shutdown %s transport: %w", t.Name(), err)
+	}
+	return nil
 }
 func (a *App) String() string { return fmt.Sprintf("%s (fasthttp/%s)", a.cfg.Name, a.transport.Name()) }
 
 func Recovery(loggers ...*slog.Logger) Middleware {
-	logger := slog.Default()
-	if len(loggers) > 0 && loggers[0] != nil {
-		logger = loggers[0]
+	var configured *slog.Logger
+	if len(loggers) > 0 {
+		configured = loggers[0]
 	}
 	return func(next Handler) Handler {
 		return func(c *Context) (err error) {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					logger.Error("http handler panic", "panic", recovered)
+					logger := configured
+					if logger == nil {
+						logger = c.Logger()
+					}
+					logger.ErrorContext(c.Context(), "http handler panic", "panic", recovered)
 					c.Request.SetStatusCode(fasthttp.StatusInternalServerError)
 					c.Request.SetBodyString("Internal Server Error")
 					err = nil
@@ -219,9 +256,6 @@ func RequestID() Middleware {
 }
 
 func AccessLog(logger *slog.Logger) Middleware {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return func(next Handler) Handler {
 		return func(c *Context) error {
 			start := time.Now()
@@ -229,10 +263,45 @@ func AccessLog(logger *slog.Logger) Middleware {
 			if err != nil && c.Request.Response.StatusCode() < 400 {
 				c.Request.SetStatusCode(fasthttp.StatusInternalServerError)
 			}
-			logger.Info("http request", "method", string(c.Request.Method()), "path", string(c.Request.Path()), "request_id", c.UserValue("request_id"), "status", c.Request.Response.StatusCode(), "bytes_in", len(c.Request.PostBody()), "bytes_out", len(c.Request.Response.Body()), "duration", time.Since(start), "client_ip", c.ClientIP())
+			activeLogger := logger
+			if activeLogger == nil {
+				activeLogger = c.Logger()
+			}
+			activeLogger.InfoContext(c.Context(), "http request", "method", string(c.Request.Method()), "path", string(c.Request.Path()), "request_id", c.UserValue("request_id"), "status", c.Request.Response.StatusCode(), "bytes_in", len(c.Request.PostBody()), "bytes_out", len(c.Request.Response.Body()), "duration", time.Since(start), "client_ip", c.ClientIP())
 			return err
 		}
 	}
+}
+
+// MiddlewareOptions selects the built-in middleware installed by UseStandardMiddleware.
+type MiddlewareOptions struct {
+	RequestID             bool
+	Recovery              bool
+	AccessLog             bool
+	SecureHeaders         bool
+	ContentSecurityPolicy string
+}
+
+// UseStandardMiddleware installs built-ins in a deliberate outer-to-inner order:
+// RequestID -> AccessLog -> Recovery -> SecureHeaders -> handler. Recovery is
+// inside AccessLog so panics become 500 responses that are included in access logs.
+// Application-specific middleware (metrics, tracing, auth) can be added before
+// or after this call when a different wrapping order is required.
+func (a *App) UseStandardMiddleware(options MiddlewareOptions) *App {
+	chain := make([]Middleware, 0, 4)
+	if options.RequestID {
+		chain = append(chain, RequestID())
+	}
+	if options.AccessLog {
+		chain = append(chain, AccessLog(a.cfg.Logger))
+	}
+	if options.Recovery {
+		chain = append(chain, Recovery(a.cfg.Logger))
+	}
+	if options.SecureHeaders || options.ContentSecurityPolicy != "" {
+		chain = append(chain, SecureHeaders(options.ContentSecurityPolicy))
+	}
+	return a.Use(chain...)
 }
 
 func methodKey(method []byte) string {

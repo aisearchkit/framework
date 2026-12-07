@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
+	"github.com/aisearchkit/framework/logging"
 	"github.com/valyala/fasthttp"
 )
 
@@ -12,6 +14,7 @@ type Context struct {
 	Request *fasthttp.RequestCtx
 	params  map[string]string
 	ctx     context.Context
+	logger  *slog.Logger
 }
 
 func (c *Context) Context() context.Context {
@@ -24,11 +27,14 @@ func (c *Context) Context() context.Context {
 	return context.Background()
 }
 func (c *Context) SetContext(ctx context.Context) { c.ctx = ctx }
-func (c *Context) Param(name string) string       { return c.params[name] }
-func (c *Context) Query(name string) string       { return string(c.Request.QueryArgs().Peek(name)) }
-func (c *Context) Header(name string) string      { return string(c.Request.Request.Header.Peek(name)) }
-func (c *Context) SetHeader(name, value string)   { c.Request.Response.Header.Set(name, value) }
-func (c *Context) Status(code int)                { c.Request.SetStatusCode(code) }
+
+// Logger returns the logger injected by the owning App.
+func (c *Context) Logger() *slog.Logger         { return logging.DefaultIfNil(c.logger) }
+func (c *Context) Param(name string) string     { return c.params[name] }
+func (c *Context) Query(name string) string     { return string(c.Request.QueryArgs().Peek(name)) }
+func (c *Context) Header(name string) string    { return string(c.Request.Request.Header.Peek(name)) }
+func (c *Context) SetHeader(name, value string) { c.Request.Response.Header.Set(name, value) }
+func (c *Context) Status(code int)              { c.Request.SetStatusCode(code) }
 func (c *Context) String(code int, value string) error {
 	c.Request.SetStatusCode(code)
 	c.Request.SetContentType("text/plain; charset=utf-8")

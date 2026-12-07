@@ -30,10 +30,18 @@ type fieldsKey struct{}
 func With(ctx context.Context, fields ...any) context.Context {
 	return context.WithValue(ctx, fieldsKey{}, append([]any(nil), fields...))
 }
-func FromContext(ctx context.Context, logger *slog.Logger) *slog.Logger {
-	if logger == nil {
-		logger = slog.Default()
+
+// DefaultIfNil returns the process default logger when logger is nil.
+// Resolve this once at composition boundaries rather than scattering fallbacks.
+func DefaultIfNil(logger *slog.Logger) *slog.Logger {
+	if logger != nil {
+		return logger
 	}
+	return slog.Default()
+}
+
+func FromContext(ctx context.Context, logger *slog.Logger) *slog.Logger {
+	logger = DefaultIfNil(logger)
 	fields, _ := ctx.Value(fieldsKey{}).([]any)
 	if len(fields) == 0 {
 		return logger
