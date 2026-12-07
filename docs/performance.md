@@ -26,6 +26,12 @@ make bench-http-profile
 # Buffered uploads (64 KiB/1 MiB) and 1 MiB streaming request bodies.
 go test ./httpx/transport -run '^$' -bench '^BenchmarkHTTPUpload$' -benchtime=2s -benchmem -count=5
 
+# Connection lifecycle stress tests (idle keep-alive, churn, slow clients, uploads).
+go test ./httpx/transport -run '^TestConnectionLifecycleStress$' -count=3 -timeout=5m
+
+# Resource cost of 128 simultaneously idle keep-alive connections.
+go test ./httpx/transport -run '^$' -bench '^BenchmarkIdleKeepAliveResourceCost$' -benchtime=3s -benchmem -count=5
+
 # All microbenchmarks.
 go test -run '^$' -bench=. -benchmem ./...
 ```
@@ -38,7 +44,14 @@ load tests. Upload benchmarks currently cover only single-client,
 64 KiB/1 MiB localhost bodies; they do not cover production-scale uploads,
 concurrent streaming, slow readers/writers, TLS, cross-host network latency,
 or p50/p95/p99 distributions. Use a dedicated load tool and deployment-like
-environment for those cases.
+environment for those cases. The connection lifecycle stress suite adds bounded
+functional/resource checks for 160 simultaneous idle keep-alive sockets, 600
+connection create/request/close cycles, slow uploads alongside fast requests,
+24 concurrent 256 KiB uploads, and a slow response reader. It records goroutine
+and heap deltas for the idle-connection case. The corresponding idle-connection
+benchmark reports steady-state goroutines, heap bytes, and the number of held
+connections; these are process-wide measurements and should be compared on the
+same host with the same Go version and CPU quota.
 
 Report at least throughput, latency distribution, CPU, RSS/heap, goroutine
 count, allocations, and behavior under slow clients and large bodies. Include
@@ -163,6 +176,52 @@ framework will not mutate it to chase this result.
   buffers without blocking one callback worker per keep-alive connection, or
   an explicit decision to use a different HTTP engine. That is a larger
   architectural change and needs its own prototype and benchmark gate.
-- Before any default change, test connection churn, many mostly-idle keep-alive
-  clients, TLS, slow readers/writers, uploads, RSS, goroutine count, and tail
-  latency on machines with more than one CPU quota.
+- The first lifecycle stress suite now covers idle keep-alive, connection churn,
+  slow uploads, concurrent buffered uploads, and slow response readers. Passing
+  these bounded functional tests is not proof of production-scale resource
+  efficiency: run the idle-connection resource benchmark repeatedly and collect
+  RSS, FD count, CPU, and p50/p95/p99 latency under deployment-like load.
+- TLS, long-duration soak, larger connection populations, and multi-quota host
+  measurements remain outstanding before any decision to retain, redesign, or
+  narrow Reactor.
+
+## Connection lifecycle stress baseline (2026-12-07)
+
+The first bounded lifecycle suite passes on both Standard and Reactor:
+
+- 160 simultaneous idle HTTP/1.1 keep-alive connections, followed by a second
+  request on every existing socket;
+- 600 sequential create/request/close cycles;
+- a slowly uploaded request concurrent with a fast request;
+- 24 concurrent 256 KiB buffered uploads and a slow response reader concurrent
+  with a fast request.
+
+The 160-connection test observed a process goroutine delta of +161 for
+Standard and +159 for Reactor in this run. Both implementations therefore
+still have approximately one goroutine per active idle connection in this
+adapter arrangement. Heap deltas from this test are not treated as comparable
+because both backends run sequentially in one test process.
+
+A short resource benchmark (`-benchtime=1s -count=2`) with 128 held idle
+connections reported:
+
+| Metric | Standard | Reactor |
+|---|---:|---:|
+| Goroutines (process-wide) | 146–150 | 151 |
+| HeapAlloc after GC (process-wide) | 1.79–1.82 MB | 3.96 MB |
+| Reused keep-alive request | 21.2–23.0 us/op | 42.0–50.2 us/op |
+
+This is an exploratory two-run result on the same Linux/amd64, two-P container,
+not a production-scale conclusion or an isolated per-connection allocation
+measurement. The Reactor benchmark ran after Standard in the same process, so
+process-wide heap/goroutine values can retain runtime and allocator history.
+Nevertheless, the measurements show no idle-connection advantage for the
+current Reactor adapter: goroutine counts are essentially unchanged, while
+observed heap and request latency are higher. Repeat in separate processes and
+at larger connection counts before making a final transport decision.
+
+The slow-client and concurrent-upload cases currently validate bounded
+functional isolation, not throughput or tail-latency SLOs. Follow-up work must
+measure RSS, open file descriptors, CPU, and p50/p95/p99 under longer soak tests,
+including TLS and streaming uploads, before deciding whether Reactor should be
+retained, redesigned, or restricted to a narrow opt-in workload.
