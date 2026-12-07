@@ -6,7 +6,7 @@ A modular, performance-oriented Go application framework. The project takes insp
 
 ## Requirements
 
-- Go 1.26 or newer
+- Go 1.27 or newer
 
 ## Design goals
 
