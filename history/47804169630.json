@@ -1,0 +1,78 @@
+{
+  "timestamp": "2026-12-07T10:52:45+00:00",
+  "commit": "4bd8d14b7c33d3e5605dd9bfe287a445b3e553e7",
+  "run_url": "https://github.com/aisearchkit/framework/actions/runs/47804169630",
+  "connection_counts": [
+    512,
+    1024,
+    4096
+  ],
+  "results": {
+    "512": {
+      "standard": {
+        "rps": 65616.43365155597,
+        "p50_us": 873,
+        "p95_us": 1990,
+        "p99_us": 2962,
+        "heap_mib": 7.8083038330078125,
+        "rss_mib": 11.69140625,
+        "goroutines": 513,
+        "errors": 0
+      },
+      "reactor": {
+        "rps": 49849.327913913796,
+        "p50_us": 1128,
+        "p95_us": 2861,
+        "p99_us": 4826,
+        "heap_mib": 4.898338317871094,
+        "rss_mib": 6.76171875,
+        "goroutines": 1,
+        "errors": 0
+      }
+    },
+    "1024": {
+      "standard": {
+        "rps": 63466.19507391134,
+        "p50_us": 915,
+        "p95_us": 1938,
+        "p99_us": 3382,
+        "heap_mib": 15.593917846679688,
+        "rss_mib": 22.6484375,
+        "goroutines": 1025,
+        "errors": 0
+      },
+      "reactor": {
+        "rps": 45246.26169277649,
+        "p50_us": 1209,
+        "p95_us": 3223,
+        "p99_us": 4324,
+        "heap_mib": 9.656982421875,
+        "rss_mib": 12.29296875,
+        "goroutines": 1,
+        "errors": 0
+      }
+    },
+    "4096": {
+      "standard": {
+        "rps": 63920.02653550414,
+        "p50_us": 947,
+        "p95_us": 1792,
+        "p99_us": 2698,
+        "heap_mib": 62.34759521484375,
+        "rss_mib": 87.63671875,
+        "goroutines": 4097,
+        "errors": 0
+      },
+      "reactor": {
+        "rps": 50472.21756279534,
+        "p50_us": 1142,
+        "p95_us": 2463,
+        "p99_us": 4002,
+        "heap_mib": 38.36454772949219,
+        "rss_mib": 44.75390625,
+        "goroutines": 1,
+        "errors": 0
+      }
+    }
+  }
+}
