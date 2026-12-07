@@ -5,6 +5,7 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
+	github.com/cloudwego/netpoll v0.7.5
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/valyala/fasthttp v1.81.0
 	go.opentelemetry.io/otel v1.42.0
@@ -12,7 +13,9 @@ require (
 )
 
 require (
+	github.com/bytedance/gopkg v0.1.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/cloudwego/gopkg v0.1.4 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect

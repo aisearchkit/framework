@@ -1,4 +1,4 @@
-.PHONY: fmt test race vet bench tidy build
+.PHONY: fmt test race vet bench bench-http bench-http-parallel bench-http-upload tidy build
 
 fmt:
 	gofmt -w $$(find . -name '*.go' -not -path './.git/*')
@@ -14,6 +14,15 @@ vet:
 
 bench:
 	go test -run '^$$' -bench=. -benchmem ./...
+
+bench-http:
+	go test ./httpx/transport -run '^$$' -bench '^BenchmarkHTTPTransport$$' -benchtime=2s -benchmem -count=5
+
+bench-http-parallel:
+	go test ./httpx/transport -run '^$$' -bench '^BenchmarkHTTPTransportParallel$$' -benchtime=3s -benchmem -count=5 -cpu=1,2,4
+
+bench-http-upload:
+	go test ./httpx/transport -run '^$$' -bench '^BenchmarkHTTPUpload$$' -benchtime=2s -benchmem -count=5
 
 tidy:
 	go mod tidy

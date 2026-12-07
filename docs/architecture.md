@@ -6,6 +6,7 @@ The framework is split into small packages. `httpx` owns the HTTP runtime and do
 
 ```text
 application
+  ├── runtimecfg (application composition and validated runtime defaults)
   ├── httpx (fasthttp server, immutable route table, middleware)
   ├── auth ───────────────┘
   ├── metrics ────────────┘
@@ -17,11 +18,21 @@ application
   └── lifecycle
 ```
 
+## Runtime configuration
+
+The runtimecfg package owns application-level defaults and cross-field
+validation. It does not parse flags, read environment variables, mutate
+slog.Default(), or start optional services. It builds the configured logger and
+maps HTTP settings into a fasthttp server plus a selected transport. Executables
+remain responsible for flag parsing and composing optional middleware,
+metrics, tracing, and diagnostics. See
+[runtime configuration](architecture/runtime-configuration.md).
+
 ## HTTP runtime
 
 Routes and middleware are registered during setup. Calling `App.Handler`, `App.Serve`, or `App.ListenAndServe` freezes configuration. The router then reads an immutable, sorted segment table without a per-request router lock. Static routes are checked before parameter routes; parameter matching falls back correctly when a static prefix does not complete a route. `Context` instances are pooled and valid only for the lifetime of the handler call: do not retain a context or its request-owned byte slices after returning.
 
-The HTTP layer is built on fasthttp and therefore does not promise drop-in `net/http` handler compatibility. Use fasthttp-native handlers and adapters where needed. Socket and connection lifecycle are delegated to fasthttp rather than introducing a second reactor; CloudWeGo/netpoll is a useful reference for event-loop and connection-lifecycle design, not a runtime dependency.
+The HTTP layer uses fasthttp as its single HTTP protocol engine and therefore does not promise drop-in `net/http` handler compatibility. Network lifecycle is behind `httpx/transport`: `Standard` delegates to `fasthttp.Server.Serve`, while `Reactor` adapts event-driven connections through the public `fasthttp.Server.ServeConn` API. Both paths use the same fasthttp handler and protocol behavior. Standard is the default; TLS listeners and request-body streaming use the standard backend. The initial Reactor adapter is a compatibility integration, not a native non-blocking fasthttp engine; its performance must be demonstrated by socket-level benchmarks before changing defaults. See [HTTP transport decision 0001](decisions/0001-http-transport.md).
 
 ## Extensibility
 

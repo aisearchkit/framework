@@ -2,17 +2,31 @@ package main
 
 import (
 	"log"
-	"log/slog"
 
 	"github.com/aisearchkit/framework/httpx"
-	"github.com/aisearchkit/framework/logging"
 	"github.com/aisearchkit/framework/metrics"
+	"github.com/aisearchkit/framework/runtimecfg"
 )
 
 func main() {
-	logger := logging.New(nil, logging.Config{JSON: true, Level: slog.LevelInfo})
+	cfg, err := (runtimecfg.Config{
+		Runtime: runtimecfg.RuntimeConfig{Name: "example-http"},
+		Logging: runtimecfg.LoggingConfig{JSON: true, LevelSet: true},
+		HTTP:    runtimecfg.HTTPConfig{Transport: "standard"},
+	}).Normalize()
+	if err != nil {
+		log.Fatal(err)
+	}
+	logger, err := cfg.NewLogger(nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	server, backend, err := cfg.NewHTTPComponents()
+	if err != nil {
+		log.Fatal(err)
+	}
 	registry := metrics.NewRegistry()
-	app := httpx.New(httpx.Config{Logger: logger})
+	app := httpx.New(httpx.Config{Logger: logger, Server: server, Transport: backend})
 	app.Use(httpx.RequestID(), httpx.SecureHeaders(""), httpx.AccessLog(logger), metrics.Middleware(registry), httpx.Recovery(logger))
 	app.GET("/health", func(c *httpx.Context) error { return c.JSON(200, map[string]string{"status": "ok"}) })
 	app.GET("/metrics", metrics.Endpoint(registry))

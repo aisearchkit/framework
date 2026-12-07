@@ -1,0 +1,39 @@
+# Runtime configuration
+
+The runtimecfg package is the application composition layer's configuration
+contract. It is separate from package-specific options and never reads process
+arguments or environment variables, or mutates slog.Default().
+
+Example:
+
+    cfg := runtimecfg.Config{
+        Runtime: runtimecfg.RuntimeConfig{Name: "api", Debug: debugFlag},
+        Logging: runtimecfg.LoggingConfig{
+            Level: slog.LevelInfo, LevelSet: logLevelWasExplicit, JSON: production,
+        },
+        HTTP: runtimecfg.HTTPConfig{Transport: "standard"},
+    }
+    logger, err := cfg.NewLogger(os.Stderr)
+    if err != nil { return err }
+    server, transport, err := cfg.NewHTTPComponents()
+    if err != nil { return err }
+    app := httpx.New(httpx.Config{
+        Logger: logger, Server: server, Transport: transport,
+    })
+
+Debug selects the development environment and defaults logging to debug.
+Logging.LevelSet distinguishes an explicit info override from the zero value;
+explicit levels always win. The framework does not register -debug or -log
+flags. Executables own parsing and map their flags into this config; runtimecfg.ParseLogLevel handles the conventional level names without owning flag registration.
+
+Normalization applies stable defaults: service name aisearchkit, production
+environment, ten-second shutdown timeout, and the Standard HTTP transport.
+Invalid environments, transports, negative timeouts, and negative body limits are rejected. The HTTP composition helper maps runtime settings into a fasthttp server and selects the requested transport.
+
+pprof is disabled by default. When enabled without an address, it binds to
+127.0.0.1:6060. Explicit non-loopback addresses are rejected; remote access
+must be provided by an application-owned, authenticated/protected listener.
+
+The configuration groups are intentionally data-only. They do not cause
+metrics, tracing, pprof, HTTP middleware, or listeners to start. The executable
+maps enabled features into their package-specific constructors at startup.

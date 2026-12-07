@@ -2,7 +2,6 @@
 package tracing
 
 import (
-	"context"
 	"strconv"
 
 	"github.com/aisearchkit/framework/httpx"
@@ -22,15 +21,7 @@ func Middleware(service string, propagators ...propagation.TextMapPropagator) ht
 	}
 	return func(next httpx.Handler) httpx.Handler {
 		return func(c *httpx.Context) error {
-			ctx := context.Background()
-			carrier := propagation.MapCarrier{}
-			if v := c.Header("traceparent"); v != "" {
-				carrier.Set("traceparent", v)
-			}
-			if v := c.Header("tracestate"); v != "" {
-				carrier.Set("tracestate", v)
-			}
-			ctx = propagator.Extract(ctx, carrier)
+			ctx := propagator.Extract(c.Context(), requestCarrier{ctx: c})
 			ctx, span := otel.Tracer("github.com/aisearchkit/framework").Start(ctx, service+" "+string(c.Request.Method()))
 			defer span.End()
 			c.SetContext(ctx)
@@ -47,4 +38,16 @@ func Middleware(service string, propagators ...propagation.TextMapPropagator) ht
 			return err
 		}
 	}
+}
+
+// requestCarrier exposes the complete fasthttp request header set to OpenTelemetry
+// propagators, including baggage and custom propagation fields.
+type requestCarrier struct{ ctx *httpx.Context }
+
+func (r requestCarrier) Get(key string) string { return r.ctx.Header(key) }
+func (r requestCarrier) Set(key, value string) { /* inbound request headers are read-only */ }
+func (r requestCarrier) Keys() []string {
+	keys := make([]string, 0, r.ctx.Request.Request.Header.Len())
+	r.ctx.Request.Request.Header.VisitAll(func(key, _ []byte) { keys = append(keys, string(key)) })
+	return keys
 }

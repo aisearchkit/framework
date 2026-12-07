@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"encoding/hex"
 	"fmt"
 	"reflect"
 	"strings"
@@ -249,5 +250,36 @@ func TestRequestIDPreservesValidAndReplacesInvalid(t *testing.T) {
 		if input != "request-123" && got == input {
 			t.Fatalf("invalid request id preserved: %q", got)
 		}
+	}
+}
+
+func TestContextDefaultsToRequestContext(t *testing.T) {
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.SetRequestURI("/")
+	requestCtx := &fasthttp.RequestCtx{}
+	requestCtx.Init(request, nil, nil)
+	got := (&Context{Request: requestCtx}).Context()
+	if got != requestCtx {
+		t.Fatal("Context() should preserve the underlying request context")
+	}
+}
+
+func TestRequestIDIsCryptographicallySizedHex(t *testing.T) {
+	app := New()
+	app.Use(RequestID())
+	app.GET("/", func(c *Context) error { return c.NoContent(204) })
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.SetRequestURI("/")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(request, nil, nil)
+	app.Handler()(ctx)
+	id := string(ctx.Response.Header.Peek("X-Request-ID"))
+	if len(id) != 32 {
+		t.Fatalf("request ID length=%d, want 32: %q", len(id), id)
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		t.Fatalf("request ID is not hex: %q: %v", id, err)
 	}
 }

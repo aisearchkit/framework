@@ -84,7 +84,7 @@ go build ./...
 go mod verify
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements and the `docs/` directory for design and usage documentation.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements, [architecture and runtime configuration](docs/architecture/README.md), and [performance methodology](docs/performance.md).
 
 ## Performance
 

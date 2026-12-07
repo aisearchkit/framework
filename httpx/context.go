@@ -18,6 +18,9 @@ func (c *Context) Context() context.Context {
 	if c.ctx != nil {
 		return c.ctx
 	}
+	if c.Request != nil {
+		return c.Request
+	}
 	return context.Background()
 }
 func (c *Context) SetContext(ctx context.Context) { c.ctx = ctx }

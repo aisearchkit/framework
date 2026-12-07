@@ -2,8 +2,7 @@ package httpx
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aisearchkit/framework/httpx/transport"
 	"github.com/valyala/fasthttp"
 )
 
@@ -23,6 +23,8 @@ type Config struct {
 	Server  *fasthttp.Server
 	Logger  *slog.Logger
 	OnError func(*Context, error)
+	// Transport selects the network backend. Nil uses transport.Standard.
+	Transport transport.Transport
 }
 
 type App struct {
@@ -31,13 +33,14 @@ type App struct {
 	mu          sync.RWMutex
 	middleware  []Middleware
 	server      *fasthttp.Server
+	transport   transport.Transport
 	frozen      bool
 	serving     bool
 	contextPool sync.Pool
 }
 
 func New(config ...Config) *App {
-	cfg := Config{Name: "aisearchkit", Logger: slog.Default(), Server: &fasthttp.Server{}}
+	cfg := Config{Name: "aisearchkit", Logger: slog.Default(), Server: &fasthttp.Server{}, Transport: transport.Standard{}}
 	if len(config) > 0 {
 		provided := config[0]
 		if provided.Name != "" {
@@ -50,8 +53,11 @@ func New(config ...Config) *App {
 			cfg.Server = provided.Server
 		}
 		cfg.OnError = provided.OnError
+		if provided.Transport != nil {
+			cfg.Transport = provided.Transport
+		}
 	}
-	app := &App{cfg: cfg, router: newRouter()}
+	app := &App{cfg: cfg, router: newRouter(), transport: cfg.Transport}
 	app.contextPool.New = func() any { return &Context{} }
 	return app
 }
@@ -125,20 +131,16 @@ func (a *App) Handler() fasthttp.RequestHandler {
 }
 
 func (a *App) ListenAndServe(addr string) error {
-	handler := a.Handler()
-	a.mu.Lock()
-	if a.serving {
-		a.mu.Unlock()
-		return errors.New("httpx: server already serving")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
 	}
-	s := a.cfg.Server
-	s.Handler = handler
-	a.server = s
-	a.serving = true
-	a.mu.Unlock()
-	return s.ListenAndServe(addr)
+	return a.Serve(ln)
 }
 func (a *App) Serve(ln net.Listener) error {
+	if ln == nil {
+		return errors.New("httpx: listener is nil")
+	}
 	handler := a.Handler()
 	a.mu.Lock()
 	if a.serving {
@@ -149,19 +151,28 @@ func (a *App) Serve(ln net.Listener) error {
 	s.Handler = handler
 	a.server = s
 	a.serving = true
+	t := a.transport
 	a.mu.Unlock()
-	return s.Serve(ln)
+	defer func() {
+		a.mu.Lock()
+		a.serving = false
+		a.mu.Unlock()
+	}()
+	return t.Serve(s, ln)
 }
 func (a *App) Shutdown() error {
+	return a.ShutdownWithContext(context.Background())
+}
+func (a *App) ShutdownWithContext(ctx context.Context) error {
 	a.mu.RLock()
-	server := a.server
+	server, t := a.server, a.transport
 	a.mu.RUnlock()
 	if server == nil {
 		return nil
 	}
-	return server.Shutdown()
+	return t.Shutdown(ctx, server)
 }
-func (a *App) String() string { return fmt.Sprintf("%s (fasthttp)", a.cfg.Name) }
+func (a *App) String() string { return fmt.Sprintf("%s (fasthttp/%s)", a.cfg.Name, a.transport.Name()) }
 
 func Recovery(loggers ...*slog.Logger) Middleware {
 	logger := slog.Default()
@@ -194,11 +205,10 @@ func RequestID() Middleware {
 				}
 			}
 			if !valid {
-				var raw [16]byte
-				if _, err := rand.Read(raw[:]); err == nil {
-					id = hex.EncodeToString(raw[:])
-				} else {
-					id = fmt.Sprintf("%x", time.Now().UnixNano())
+				var err error
+				id, err = newRequestID()
+				if err != nil {
+					return fmt.Errorf("httpx: generate request ID: %w", err)
 				}
 			}
 			c.SetHeader("X-Request-ID", id)
