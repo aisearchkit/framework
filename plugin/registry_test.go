@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"testing"
 )
@@ -149,5 +150,65 @@ func TestBuiltinPluginRegistration(t *testing.T) {
 	}
 	if err := manager.Close(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnregisterAndStartFailure(t *testing.T) {
+	manager := NewManager()
+	if err := manager.Unregister(context.Background(), "missing"); err == nil {
+		t.Fatal("expected missing plugin error")
+	}
+	if err := manager.Register(context.Background(), nil); err == nil {
+		t.Fatal("expected nil plugin error")
+	}
+	if err := manager.Register(context.Background(), testPlugin{name: ""}); err == nil {
+		t.Fatal("expected empty plugin name error")
+	}
+	startErr := errors.New("start failed")
+	failed := startFailPlugin{err: startErr}
+	if err := manager.Register(context.Background(), failed); !errors.Is(err, startErr) {
+		t.Fatalf("Register error=%v", err)
+	}
+	if _, ok := manager.Get("failed"); ok {
+		t.Fatal("failed plugin was published")
+	}
+
+	events := []string{}
+	if err := manager.Register(context.Background(), testPlugin{name: "remove", events: &events}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Unregister(context.Background(), "remove"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manager.Get("remove"); ok {
+		t.Fatal("unregistered plugin still present")
+	}
+	if !reflect.DeepEqual(events, []string{"start:remove", "stop:remove"}) {
+		t.Fatalf("events=%v", events)
+	}
+}
+
+type startFailPlugin struct{ err error }
+
+func (p startFailPlugin) Name() string                { return "failed" }
+func (p startFailPlugin) Start(context.Context) error { return p.err }
+func (p startFailPlugin) Stop(context.Context) error  { return nil }
+
+func TestWASMLoadFileErrors(t *testing.T) {
+	ctx := context.Background()
+	runtime := NewWASMRuntime(ctx)
+	defer runtime.Close(ctx)
+	if err := runtime.LoadFile(ctx, "missing", "/definitely/not/a/module.wasm"); err == nil {
+		t.Fatal("expected file read error")
+	}
+	path := t.TempDir() + "/empty.wasm"
+	if err := os.WriteFile(path, []byte{0, 97, 115, 109, 1, 0, 0, 0}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.LoadFile(ctx, "empty", path); err == nil {
+		t.Fatal("expected ABI validation error")
+	}
+	if err := runtime.Unload(ctx, "missing"); err == nil {
+		t.Fatal("expected missing module error")
 	}
 }

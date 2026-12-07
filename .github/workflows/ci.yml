@@ -23,8 +23,10 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache: true
-      - name: Test
-        run: go test ./...
+      - name: Test and coverage
+        run: |
+          go test ./... -coverprofile=coverage.out
+          go tool cover -func=coverage.out | tail -n 1
       - name: Vet
         run: go vet ./...
       - name: Race detector

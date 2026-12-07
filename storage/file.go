@@ -106,6 +106,9 @@ func (f *FileStore) Delete(ctx context.Context, key string) error {
 
 // PurgeExpired scans the store and removes expired records. Schedule this explicitly for cold keys.
 func (f *FileStore) PurgeExpired(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	entries, err := os.ReadDir(f.dir)
 	if err != nil {
 		return 0, err

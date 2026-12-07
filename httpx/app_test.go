@@ -1,6 +1,9 @@
 package httpx
 
 import (
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/valyala/fasthttp"
@@ -145,5 +148,106 @@ func TestRecoveryAndSecureHeaders(t *testing.T) {
 	}
 	if string(ctx.Response.Header.Peek("Content-Security-Policy")) != "default-src 'none'" {
 		t.Fatal("CSP missing")
+	}
+}
+
+func TestNotFoundAndCustomErrorHandler(t *testing.T) {
+	called := false
+	app := New(Config{OnError: func(c *Context, err error) {
+		called = true
+		c.Request.SetStatusCode(418)
+		c.Request.SetBodyString(err.Error())
+	}})
+	app.GET("/error", func(*Context) error { return fmt.Errorf("handler failed") })
+	handler := app.Handler()
+	for _, tt := range []struct {
+		path string
+		want int
+		body string
+	}{
+		{path: "/missing", want: 404, body: "Not Found"},
+		{path: "/error", want: 418, body: "handler failed"},
+	} {
+		req := fasthttp.AcquireRequest()
+		req.SetRequestURI(tt.path)
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Init(req, nil, nil)
+		handler(ctx)
+		fasthttp.ReleaseRequest(req)
+		if got := ctx.Response.StatusCode(); got != tt.want {
+			t.Fatalf("%s status=%d want=%d", tt.path, got, tt.want)
+		}
+		if got := string(ctx.Response.Body()); got != tt.body {
+			t.Fatalf("%s body=%q want=%q", tt.path, got, tt.body)
+		}
+	}
+	if !called {
+		t.Fatal("custom error handler was not called")
+	}
+}
+
+func TestMiddlewareOrderAndFreeze(t *testing.T) {
+	order := []string{}
+	app := New()
+	app.Use(func(next Handler) Handler {
+		return func(c *Context) error {
+			order = append(order, "first-before")
+			err := next(c)
+			order = append(order, "first-after")
+			return err
+		}
+	})
+	app.Use(func(next Handler) Handler {
+		return func(c *Context) error {
+			order = append(order, "second-before")
+			err := next(c)
+			order = append(order, "second-after")
+			return err
+		}
+	})
+	app.GET("/", func(c *Context) error { order = append(order, "handler"); return c.NoContent(204) })
+	handler := app.Handler()
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	req.SetRequestURI("/")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(req, nil, nil)
+	handler(ctx)
+	want := []string{"first-before", "second-before", "handler", "second-after", "first-after"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("order=%v want=%v", order, want)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Use after Handler should panic")
+		}
+	}()
+	app.Use(RequestID())
+}
+
+func TestRequestIDPreservesValidAndReplacesInvalid(t *testing.T) {
+	for _, input := range []string{"request-123", "bad\nvalue", strings.Repeat("x", 129)} {
+		app := New()
+		app.Use(RequestID())
+		app.GET("/", func(c *Context) error { return c.NoContent(204) })
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		req.SetRequestURI("/")
+		if input != "" {
+			req.Header.Set("X-Request-ID", input)
+		}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Init(req, nil, nil)
+		app.Handler()(ctx)
+		got := string(ctx.Response.Header.Peek("X-Request-ID"))
+		if got == "" {
+			t.Fatal("request id missing")
+		}
+		if input == "request-123" && got != input {
+			t.Fatalf("valid request id changed: %q", got)
+		}
+		if input != "request-123" && got == input {
+			t.Fatalf("invalid request id preserved: %q", got)
+		}
 	}
 }
