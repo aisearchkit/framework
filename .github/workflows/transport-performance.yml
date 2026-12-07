@@ -1,6 +1,9 @@
 name: transport-performance
 
 on:
+  push:
+    branches:
+      - perf/reactor-scheduler-throughput
   schedule:
     - cron: '20 3 * * *'
   workflow_dispatch:
