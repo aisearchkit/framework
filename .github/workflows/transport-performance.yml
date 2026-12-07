@@ -2,12 +2,11 @@ name: transport-performance
 
 on:
   schedule:
-    # Daily at 03:20 UTC. Scheduled workflows run from the default branch.
     - cron: '20 3 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: transport-performance-${{ github.ref }}
@@ -30,8 +29,21 @@ jobs:
       TLS: 'false'
       OUT_DIR: artifacts/transport-performance
     steps:
-      - name: Checkout
+      - name: Checkout source
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Initialize performance history branch
+        run: |
+          if ! git ls-remote --exit-code origin refs/heads/performance-data >/dev/null 2>&1; then
+            git push origin HEAD:refs/heads/performance-data
+          fi
+      - name: Checkout historical performance data
+        uses: actions/checkout@v7
+        with:
+          ref: performance-data
+          path: performance-history
+          fetch-depth: 0
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -50,21 +62,39 @@ jobs:
           } | tee "$OUT_DIR/environment.txt"
       - name: Run isolated transport stress comparison
         run: ./scripts/transport-stress.sh
-      - name: Generate comparison report
+      - name: Generate Markdown, HTML charts, and trend snapshot
         if: always()
         run: |
           if [[ -f "$OUT_DIR/standard.json" && -f "$OUT_DIR/reactor.json" ]]; then
             python3 scripts/compare-transport-results.py \
               "$OUT_DIR/standard.json" "$OUT_DIR/reactor.json" \
-              "$OUT_DIR/comparison.md" | tee -a "$GITHUB_STEP_SUMMARY"
+              "$OUT_DIR/comparison.md" \
+              --history-dir performance-history/history \
+              --commit "$GITHUB_SHA" \
+              --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            mkdir -p performance-history/history
+            cp "$OUT_DIR/snapshot.json" "performance-history/history/$GITHUB_RUN_ID.json"
           else
             echo 'Stress run did not produce both backend result files.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
-      - name: Upload raw data and comparison
+      - name: Persist trend history
+        if: always() && hashFiles('artifacts/transport-performance/snapshot.json') != ''
+        working-directory: performance-history
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add history/*.json
+          if ! git diff --cached --quiet; then
+            git commit -m "perf: record transport benchmark $GITHUB_RUN_ID"
+            git push origin HEAD:performance-data
+          fi
+      - name: Upload HTML report and raw data
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: transport-performance-${{ github.run_id }}
           path: artifacts/transport-performance/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 90
