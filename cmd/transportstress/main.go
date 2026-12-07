@@ -1,0 +1,490 @@
+// Command transportstress runs an isolated, repeatable HTTP transport resource
+// and latency workload. Run it once per backend and connection population; the
+// scripts/transport-stress.sh wrapper does this automatically.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"flag"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aisearchkit/framework/httpx/transport"
+	"github.com/valyala/fasthttp"
+)
+
+type config struct {
+	backend     string
+	connections []int
+	hold        time.Duration
+	churn       int
+	requests    int
+	concurrency int
+	uploadSize  int
+	tls         bool
+}
+
+type snapshot struct {
+	Backend        string  `json:"backend"`
+	Connections    int     `json:"connections"`
+	Goroutines     int     `json:"goroutines"`
+	HeapAlloc      uint64  `json:"heap_alloc_bytes"`
+	HeapSys        uint64  `json:"heap_sys_bytes"`
+	RSS            uint64  `json:"rss_bytes"`
+	OpenFDs        int     `json:"open_fds"`
+	IdleMiBPerConn float64 `json:"heap_mib_per_connection_including_client"`
+	HeapDelta      int64   `json:"heap_delta_bytes"`
+	RSSDelta       int64   `json:"rss_delta_bytes"`
+	GoroutineDelta int     `json:"goroutine_delta"`
+	OpenFDDelta    int     `json:"open_fd_delta"`
+}
+
+type latencyResult struct {
+	Requests int     `json:"requests"`
+	Duration float64 `json:"duration_seconds"`
+	RPS      float64 `json:"requests_per_second"`
+	P50US    int64   `json:"p50_us"`
+	P95US    int64   `json:"p95_us"`
+	P99US    int64   `json:"p99_us"`
+	Errors   int64   `json:"errors"`
+}
+
+type report struct {
+	Backend       string        `json:"backend"`
+	GoVersion     string        `json:"go_version"`
+	GOOS          string        `json:"goos"`
+	GOARCH        string        `json:"goarch"`
+	NumCPU        int           `json:"num_cpu"`
+	GOMAXPROCS    int           `json:"gomaxprocs"`
+	CPUModel      string        `json:"cpu_model"`
+	TLS           bool          `json:"tls"`
+	Idle          []snapshot    `json:"idle_snapshots"`
+	HoldSeconds   float64       `json:"hold_seconds"`
+	ChurnCycles   int           `json:"churn_cycles"`
+	ChurnDuration float64       `json:"churn_duration_seconds"`
+	Latency       latencyResult `json:"latency"`
+	TLSLatency    latencyResult `json:"tls_latency"`
+	Streaming     latencyResult `json:"concurrent_streaming_upload"`
+	TLSStreaming  latencyResult `json:"tls_concurrent_streaming_upload"`
+	Notes         []string      `json:"notes"`
+}
+
+func main() {
+	var cfg config
+	var sizes string
+	flag.StringVar(&cfg.backend, "backend", "standard", "standard or reactor")
+	flag.StringVar(&sizes, "connections", "512,1024,4096", "comma-separated idle connection counts")
+	flag.DurationVar(&cfg.hold, "hold", 30*time.Second, "how long to keep all idle connections open")
+	flag.IntVar(&cfg.churn, "churn", 5000, "sequential connection create/request/close cycles")
+	flag.IntVar(&cfg.requests, "requests", 10000, "latency workload request count")
+	flag.IntVar(&cfg.concurrency, "concurrency", 64, "concurrent request/upload clients")
+	flag.IntVar(&cfg.uploadSize, "upload-size", 1<<20, "streaming upload bytes per request")
+	flag.BoolVar(&cfg.tls, "tls", true, "also run the request workload over TLS")
+	flag.Parse()
+	for _, raw := range strings.Split(sizes, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n < 1 {
+			fatalf("invalid connection count %q", raw)
+		}
+		cfg.connections = append(cfg.connections, n)
+	}
+	if cfg.backend != "standard" && cfg.backend != "reactor" {
+		fatalf("backend must be standard or reactor")
+	}
+	if cfg.concurrency < 1 || cfg.requests < 1 || cfg.churn < 0 || cfg.uploadSize < 1 {
+		fatalf("invalid workload parameters")
+	}
+
+	r, err := run(cfg)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(r); err != nil {
+		fatalf("encode report: %v", err)
+	}
+}
+
+func run(cfg config) (report, error) {
+	var out report
+	out.Backend, out.TLS = cfg.backend, cfg.tls
+	out.GoVersion, out.GOOS, out.GOARCH = runtime.Version(), runtime.GOOS, runtime.GOARCH
+	out.NumCPU, out.GOMAXPROCS, out.CPUModel = runtime.NumCPU(), runtime.GOMAXPROCS(0), readCPUModel()
+	out.Notes = []string{
+		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
+		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
+		"TLS is exercised using a TLS listener. Reactor currently falls back to Standard for TLS listeners.",
+	}
+	addr, shutdown, err := startServer(cfg.backend, false, false)
+	if err != nil {
+		return out, err
+	}
+	for _, n := range cfg.connections {
+		base := takeSnapshot(cfg.backend, 0)
+		conns := make([]net.Conn, 0, n)
+		readers := make([]*bufio.Reader, 0, n)
+		for i := 0; i < n; i++ {
+			c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+			if err != nil {
+				closeAll(conns)
+				shutdown()
+				return out, fmt.Errorf("dial idle connection %d/%d: %w", i+1, n, err)
+			}
+			_ = c.SetDeadline(time.Now().Add(10 * time.Minute))
+			rd := bufio.NewReader(c)
+			if err := request204(c, rd); err != nil {
+				_ = c.Close()
+				closeAll(conns)
+				shutdown()
+				return out, fmt.Errorf("warm idle connection %d/%d: %w", i+1, n, err)
+			}
+			conns, readers = append(conns, c), append(readers, rd)
+		}
+		// Allow connection workers and allocator activity to settle before sampling.
+		time.Sleep(250 * time.Millisecond)
+		current := takeSnapshot(cfg.backend, n)
+		current.HeapDelta = int64(current.HeapAlloc) - int64(base.HeapAlloc)
+		current.RSSDelta = int64(current.RSS) - int64(base.RSS)
+		current.GoroutineDelta = current.Goroutines - base.Goroutines
+		current.OpenFDDelta = current.OpenFDs - base.OpenFDs
+		if current.HeapDelta > 0 {
+			current.IdleMiBPerConn = float64(current.HeapDelta) / float64(n) / (1 << 20)
+		}
+		out.Idle = append(out.Idle, current)
+		if cfg.hold > 0 {
+			time.Sleep(cfg.hold)
+		}
+		// Reuse a deterministic sample across all sockets after the idle hold.
+		for i := range conns {
+			if err := request204(conns[i], readers[i]); err != nil {
+				closeAll(conns)
+				shutdown()
+				return out, fmt.Errorf("reuse idle connection %d: %w", i, err)
+			}
+		}
+		closeAll(conns)
+	}
+	shutdown()
+	out.HoldSeconds = cfg.hold.Seconds()
+
+	churnAddr, churnStop, err := startServer(cfg.backend, false, false)
+	if err != nil {
+		return out, err
+	}
+	defer churnStop()
+	start := time.Now()
+	for i := 0; i < cfg.churn; i++ {
+		c, err := net.DialTimeout("tcp", churnAddr, 10*time.Second)
+		if err != nil {
+			return out, fmt.Errorf("churn dial %d: %w", i, err)
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := request204(c, bufio.NewReader(c)); err != nil {
+			_ = c.Close()
+			return out, fmt.Errorf("churn request %d: %w", i, err)
+		}
+		if err := c.Close(); err != nil {
+			return out, fmt.Errorf("churn close %d: %w", i, err)
+		}
+	}
+	out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
+
+	plainAddr, plainStop, err := startServer(cfg.backend, false, false)
+	if err != nil {
+		return out, err
+	}
+	out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
+	plainStop()
+	out.Streaming = runStreaming(cfg, false)
+	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 {
+		return out, fmt.Errorf("plain workload errors: requests=%d uploads=%d", out.Latency.Errors, out.Streaming.Errors)
+	}
+	if cfg.tls {
+		tlsAddr, tlsStop, err := startServer(cfg.backend, true, false)
+		if err != nil {
+			return out, err
+		}
+		// TLS is measured independently; Reactor intentionally takes the
+		// Standard fallback path for TLS listeners.
+		out.TLSLatency = runLatency(tlsAddr, true, cfg.requests, cfg.concurrency)
+		tlsStop()
+		out.TLSStreaming = runStreaming(cfg, true)
+		if out.TLSLatency.Errors != 0 || out.TLSStreaming.Errors != 0 {
+			return out, fmt.Errorf("TLS workload errors: requests=%d uploads=%d", out.TLSLatency.Errors, out.TLSStreaming.Errors)
+		}
+	}
+	return out, nil
+}
+
+func startServer(backend string, useTLS, streamBody bool) (string, func(), error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	if useTLS {
+		cert, err := selfSignedCertificate()
+		if err != nil {
+			_ = ln.Close()
+			return "", nil, err
+		}
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	}
+	server := &fasthttp.Server{StreamRequestBody: streamBody, Handler: func(ctx *fasthttp.RequestCtx) {
+		switch string(ctx.Path()) {
+		case "/stream":
+			if !ctx.Request.IsBodyStream() {
+				ctx.SetStatusCode(fasthttp.StatusBadRequest)
+				return
+			}
+			_, _ = io.Copy(io.Discard, ctx.RequestBodyStream())
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+		default:
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+		}
+	}}
+	selected := makeTransport(backend)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- selected.Serve(server, ln) }()
+	stop := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_ = selected.Shutdown(ctx, server)
+		select {
+		case <-serveErr:
+		case <-ctx.Done():
+		}
+	}
+	return ln.Addr().String(), stop, nil
+}
+
+func makeTransport(name string) transport.Transport {
+	if name == "reactor" {
+		return transport.NewReactor()
+	}
+	return transport.Standard{}
+}
+
+func request204(c net.Conn, r *bufio.Reader) error {
+	if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+		return err
+	}
+	status, err := r.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(status, " 204 ") {
+		return fmt.Errorf("unexpected status %q", status)
+	}
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		if line == "\r\n" {
+			return nil
+		}
+	}
+}
+
+func takeSnapshot(backend string, connections int) snapshot {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return snapshot{Backend: backend, Connections: connections, Goroutines: runtime.NumGoroutine(), HeapAlloc: m.HeapAlloc, HeapSys: m.HeapSys, RSS: readRSS(), OpenFDs: countFDs()}
+}
+
+func readRSS() uint64 {
+	b, err := os.ReadFile("/proc/self/statm")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) < 2 {
+		return 0
+	}
+	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return pages * uint64(os.Getpagesize())
+}
+
+func readCPUModel() string {
+	b, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return "unknown"
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "model name") {
+			if _, value, ok := strings.Cut(line, ":"); ok {
+				return strings.TrimSpace(value)
+			}
+		}
+	}
+	return "unknown"
+}
+
+func countFDs() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1
+	}
+	return len(entries)
+}
+
+func closeAll(conns []net.Conn) {
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResult {
+	tr := &http.Transport{MaxIdleConns: concurrency * 2, MaxIdleConnsPerHost: concurrency * 2, MaxConnsPerHost: concurrency * 2, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: false}
+	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	defer tr.CloseIdleConnections()
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	url := scheme + "://" + addr + "/"
+	latencies := make([]int64, requests)
+	var next atomic.Int64
+	var errs atomic.Int64
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1)) - 1
+				if idx >= requests {
+					return
+				}
+				beg := time.Now()
+				resp, err := client.Get(url)
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusNoContent {
+						err = fmt.Errorf("status %d", resp.StatusCode)
+					}
+				}
+				latencies[idx] = time.Since(beg).Microseconds()
+				if err != nil {
+					errs.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	return latencyResult{Requests: requests, Duration: elapsed.Seconds(), RPS: float64(requests) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load()}
+}
+
+func runStreaming(cfg config, useTLS bool) latencyResult {
+	addr, stop, err := startServer(cfg.backend, useTLS, true)
+	if err != nil {
+		return latencyResult{Errors: 1}
+	}
+	defer stop()
+	tr := &http.Transport{MaxIdleConns: cfg.concurrency * 2, MaxIdleConnsPerHost: cfg.concurrency * 2, MaxConnsPerHost: cfg.concurrency * 2, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
+	defer tr.CloseIdleConnections()
+	body := bytes.Repeat([]byte("s"), cfg.uploadSize)
+	start := time.Now()
+	var count atomic.Int64
+	var errs atomic.Int64
+	var wg sync.WaitGroup
+	latencies := make([]int64, cfg.concurrency)
+	for i := 0; i < cfg.concurrency; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			beg := time.Now()
+			pipeReader, pipeWriter := io.Pipe()
+			req, _ := http.NewRequest(http.MethodPost, scheme(useTLS)+"://"+addr+"/stream", pipeReader)
+			req.ContentLength = -1 // Force HTTP/1.1 chunked streaming rather than a buffered body.
+			writeDone := make(chan error, 1)
+			go func() {
+				_, writeErr := io.Copy(pipeWriter, bytes.NewReader(body))
+				_ = pipeWriter.CloseWithError(writeErr)
+				writeDone <- writeErr
+			}()
+			resp, err := client.Do(req)
+			if writeErr := <-writeDone; err == nil && writeErr != nil {
+				err = writeErr
+			}
+			if err == nil {
+				_, err = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusNoContent {
+					err = fmt.Errorf("status %d", resp.StatusCode)
+				}
+			}
+			latencies[i] = time.Since(beg).Microseconds()
+			if err != nil {
+				errs.Add(1)
+			} else {
+				count.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	return latencyResult{Requests: int(count.Load()), Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load()}
+}
+
+func scheme(tlsOn bool) string {
+	if tlsOn {
+		return "https"
+	}
+	return "http"
+}
+func percentile(v []int64, p float64) int64 {
+	if len(v) == 0 {
+		return 0
+	}
+	idx := int(float64(len(v)-1) * p)
+	return v[idx]
+}
+
+func selfSignedCertificate() (tls.Certificate, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	tmpl := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), DNSNames: []string{"localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+func fatalf(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...); os.Exit(1) }

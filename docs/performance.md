@@ -225,3 +225,125 @@ functional isolation, not throughput or tail-latency SLOs. Follow-up work must
 measure RSS, open file descriptors, CPU, and p50/p95/p99 under longer soak tests,
 including TLS and streaming uploads, before deciding whether Reactor should be
 retained, redesigned, or restricted to a narrow opt-in workload.
+
+### Isolated connection lifecycle and load harness
+
+For process-isolated backend comparisons, run:
+
+```sh
+make bench-http-lifecycle
+```
+
+The harness builds `cmd/transportstress` once, then starts a fresh operating-system
+process for every backend and connection population. This isolates both backend
+runs and the 512/1024/4096 connection scales from one another. By default it
+opens 512, 1024, and 4096 simultaneous idle keep-alive connections, holds each
+population for 30s, reuses every socket, performs 5000 create/request/close cycles, runs 10000
+concurrent keep-alive requests at concurrency 64, and sends 64 concurrent
+1 MiB chunked streaming uploads. It repeats the request and streaming-upload
+workloads over TLS. Per-run output is written to
+`/tmp/framework-transport-stress/{backend}-{connections}-run{n}.json`; aggregated
+backend results are written to `standard.json` and `reactor.json`. Set `RUNS=2`
+or higher to repeat each independent process run.
+
+The JSON includes Go version, OS/architecture, CPU model, NumCPU, GOMAXPROCS,
+process-wide RSS, HeapAlloc/HeapSys, goroutines and open file descriptors, plus
+deltas from the no-idle-connection baseline. The process hosts both the server
+and load-generating client, so absolute RSS/heap/FD figures include both sides;
+the same client implementation and workload are used in each isolated backend
+process. Every connection scale also runs in a fresh process, so its baseline
+starts without leftovers from a previous scale.
+`heap_mib_per_connection_including_client` is explicitly a combined process estimate, not a server-only allocation claim. Linux `/proc` is required
+for RSS, CPU model and FD measurements. Environment overrides include
+`CONNECTIONS`, `HOLD`, `CHURN`, `REQUESTS`, `CONCURRENCY`, `UPLOAD_SIZE`,
+`TLS`, and `OUT_DIR`.
+
+The harness forces HTTP/1.1 chunked request bodies and validates that fasthttp
+actually exposes `Request.IsBodyStream()` before consuming the body stream.
+Reactor's existing `StreamRequestBody` and TLS fallback behavior is recorded:
+those workloads exercise the Standard serving path for either selected backend
+and must not be presented as Reactor performance wins.
+
+### Isolated stress measurements (2026-12-07)
+
+Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254 host, container-visible
+NumCPU=2 and GOMAXPROCS=2. Standard and Reactor were each run in fresh OS
+processes; each connection scale was also a fresh process. The primary sweep
+held each population open for 30 seconds. Every workload reported zero errors.
+The process runs both server and client, so RSS/HeapAlloc include both sides;
+all comparisons use the same client workload.
+
+#### Idle keep-alive resource cost
+
+| Backend | Idle connections | Goroutines (delta) | HeapAlloc delta | RSS delta | Open FD delta |
+|---|---:|---:|---:|---:|---:|
+| Standard | 512 | 516 (+513) | 8.18 MB | 12.21 MB | 1024 |
+| Reactor | 512 | 516 (+513) | 15.91 MB | 18.12 MB | 1024 |
+| Standard | 1024 | 1028 (+1025) | 16.35 MB | 23.65 MB | 2048 |
+| Reactor | 1024 | 1028 (+1025) | 31.66 MB | 35.11 MB | 2048 |
+| Standard | 4096 | 4100 (+4097) | 65.40 MB | 92.02 MB | 8192 |
+| Reactor | 4096 | 4100 (+4097) | 126.24 MB | 137.29 MB | 8192 |
+
+The goroutine count scales one-for-one with accepted idle connections for both
+implementations. Reactor does not reduce this cost. At 4096 connections its
+process HeapAlloc delta is about 1.93x Standard and RSS delta about 1.49x. Open
+FD deltas are essentially two sockets per connection (client and server), with
+three additional process FDs visible in the Reactor run. These results directly
+contradict the expectation that the current adapter makes many idle
+keep-alive connections cheaper.
+
+#### Three-run repeat at 4096 idle connections
+
+A second experiment ran three independent processes per backend, holding 4096
+connections for 10 seconds in each run. Median results:
+
+| Metric | Standard | Reactor | Reactor change |
+|---|---:|---:|---:|
+| HeapAlloc delta | 65.44 MB | 126.31 MB | +93% |
+| RSS delta | 92.07 MB | 136.80 MB | +49% |
+| Goroutines | 4100 | 4100 | no reduction |
+| Open FD delta | 8192 | 8192 | same |
+| 5000 connection churn | 0.610 s | 0.713 s | 17% slower |
+| Keep-alive throughput | 61,236 req/s | 45,552 req/s | 26% lower |
+| Request p50 | 0.974 ms | 1.269 ms | 30% higher |
+| Request p95 | 1.829 ms | 2.860 ms | 56% higher |
+| Request p99 | 3.381 ms | 4.308 ms | 27% higher |
+
+The three runs show stable memory overhead and a consistent latency/throughput
+regression for Reactor. Throughput varied between runs, so the table reports
+medians, not the best result.
+
+#### TLS and streaming uploads
+
+The harness also exercised 10,000 keep-alive requests and 64 concurrent 1 MiB
+chunked streaming uploads over both plain TCP and TLS. All completed with zero
+errors. However, the current Reactor explicitly falls back to Standard when
+`StreamRequestBody` is enabled and when the listener is TLS; therefore these
+measurements validate fallback correctness and workload behavior, not a Reactor
+performance comparison. One-run 4096-connection results were:
+
+| Workload | Standard | Reactor selection | Interpretation |
+|---|---:|---:|---|
+| TLS request throughput | 28,592 req/s | 26,499 req/s | Both use Standard fallback |
+| Plain streaming upload throughput | 1,358 req/s | 1,452 req/s | Both use Standard fallback |
+| TLS streaming upload throughput | 519 req/s | 405 req/s | Both use Standard fallback |
+
+These fallback deltas are run noise and must not be attributed to Reactor. The
+non-TLS, non-streaming keep-alive workload is the valid Reactor A/B comparison.
+
+#### Decision from current evidence
+
+The current Reactor adapter should not be optimized incrementally or promoted
+as a general-purpose performance option. It adds roughly 93% heap cost at 4096
+idle connections, does not reduce goroutine count, and is materially slower in
+three repeated keep-alive load runs. Keep Standard as the default. Retain
+Reactor only as an explicitly experimental implementation while deciding
+whether there is a concrete supported niche that justifies its maintenance.
+
+A genuine redesign would need a native asynchronous HTTP protocol integration
+that does not park one `ServeConn` execution/goroutine per keep-alive connection.
+That is a separate architecture prototype with a hard acceptance gate: it must
+materially reduce idle-connection goroutines and memory while matching or
+exceeding Standard throughput and p95/p99 latency. If that cannot be shown, the
+correct outcome is to remove or sharply narrow Reactor, not to preserve it for
+its own sake.
