@@ -11,6 +11,11 @@ CONCURRENCY="${CONCURRENCY:-64}"
 UPLOAD_SIZE="${UPLOAD_SIZE:-1048576}"
 TLS="${TLS:-true}"
 RUNS="${RUNS:-1}"
+NETPOLL_BUFFER_SIZE="${NETPOLL_BUFFER_SIZE:-0}"
+NETPOLL_LINK_BUFFER_CAP="${NETPOLL_LINK_BUFFER_CAP:-0}"
+NETPOLL_RUNNER="${NETPOLL_RUNNER:-default}"
+NETPOLL_POLLERS="${NETPOLL_POLLERS:-0}"
+NETPOLL_WORKERS="${NETPOLL_WORKERS:-0}"
 
 mkdir -p "$OUT_DIR"
 go build -o "$OUT_DIR/transportstress" "$ROOT/cmd/transportstress"
@@ -22,9 +27,27 @@ for backend in standard reactor; do
     for run in $(seq 1 "$RUNS"); do
       output="$OUT_DIR/${backend}-${count}-run${run}.json"
       echo "Running $backend with $count idle connections (run $run/$RUNS)..." >&2
+      netpoll_args=()
+      if [[ "$backend" == "reactor" ]]; then
+        if [[ "$NETPOLL_BUFFER_SIZE" -gt 0 ]]; then
+          netpoll_args+=("-netpoll-buffer-size" "$NETPOLL_BUFFER_SIZE")
+        fi
+        if [[ "$NETPOLL_LINK_BUFFER_CAP" -gt 0 ]]; then
+          netpoll_args+=("-netpoll-link-buffer-cap" "$NETPOLL_LINK_BUFFER_CAP")
+        fi
+        if [[ "$NETPOLL_RUNNER" != "default" ]]; then
+          netpoll_args+=("-netpoll-runner" "$NETPOLL_RUNNER")
+        fi
+        if [[ "$NETPOLL_POLLERS" -gt 0 ]]; then
+          netpoll_args+=("-netpoll-pollers" "$NETPOLL_POLLERS")
+        fi
+        if [[ "$NETPOLL_WORKERS" -gt 0 ]]; then
+          netpoll_args+=("-netpoll-workers" "$NETPOLL_WORKERS")
+        fi
+      fi
       "$OUT_DIR/transportstress" -backend "$backend" -connections "$count" -hold "$HOLD" \
         -churn "$CHURN" -requests "$REQUESTS" -concurrency "$CONCURRENCY" \
-        -upload-size "$UPLOAD_SIZE" -tls="$TLS" > "$output"
+        -upload-size "$UPLOAD_SIZE" -tls="$TLS" "${netpoll_args[@]}" > "$output"
     done
   done
   BACKEND="$backend" OUT_DIR="$OUT_DIR" CONNECTIONS="$CONNECTIONS" RUNS="$RUNS" python3 - <<'PY'

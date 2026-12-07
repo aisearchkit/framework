@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -296,6 +297,61 @@ func TestReactorReadsFixedAndChunkedRequestBodies(t *testing.T) {
 	}
 }
 
+func TestReactorReadsCompleteLargeFixedLengthBodyDirectly(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBody(ctx.PostBody())
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	body := bytes.Repeat([]byte("upload-data-"), 8192)
+	request := make([]byte, 0, len(body)+128)
+	request = append(request, []byte("POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: ")...)
+	request = strconv.AppendInt(request, int64(len(body)), 10)
+	request = append(request, []byte("\r\nConnection: close\r\n\r\n")...)
+	request = append(request, body...)
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatalf("large request body mismatch: got %d bytes, want %d", len(got), len(body))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
 func TestReactorHandlesFragmentedRequestBody(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -564,6 +620,76 @@ func TestReactorWritesLargeResponsesWithoutReusingNetpollBuffersEarly(t *testing
 		}
 	}
 	_ = conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorFlushesStreamedResponseChunks(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstChunkFlushed := make(chan struct{})
+	releaseSecondChunk := make(chan struct{})
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.SetBodyStreamWriter(func(w *bufio.Writer) {
+			_, _ = w.WriteString("first")
+			_ = w.Flush()
+			close(firstChunkFlushed)
+			<-releaseSecondChunk
+			_, _ = w.WriteString("second")
+		})
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make([]byte, len("first"))
+	if _, err := io.ReadFull(response.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != "first" {
+		t.Fatalf("first streamed chunk = %q", first)
+	}
+	select {
+	case <-firstChunkFlushed:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not flush first chunk")
+	}
+	close(releaseSecondChunk)
+	remaining, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(remaining) != "second" {
+		t.Fatalf("remaining streamed body = %q", remaining)
+	}
+	_ = conn.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := backend.Shutdown(ctx, server); err != nil {

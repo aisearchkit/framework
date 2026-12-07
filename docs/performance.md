@@ -355,8 +355,9 @@ The original `Netpoll + fasthttp.ServeConn` adapter was replaced by a native
 HTTP/1.x event-driven connection loop. `OnRequest` consumes the bytes currently
 available in `netpoll.Reader`, keeps incomplete request data in per-connection
 state, and returns when it needs another read event. Complete requests are
-parsed through fasthttp's public `Request.ReadLimitBody`; the existing
-`fasthttp.RequestHandler` is invoked using a `RequestCtx`, and responses are
+parsed with fasthttp's public `RequestHeader.Read` and `Request.ContinueReadBody`;
+request bodies are consumed directly from Netpoll where possible. The existing
+`fasthttp.RequestHandler` is invoked using a per-connection `RequestCtx`, and responses are
 written through `netpoll.Writer`. No `ServeConn` call remains in the native
 path.
 
@@ -435,7 +436,7 @@ TCP keepalive settings, `LazyRequestTime`, and specialized error logging.
 experimental and should be selected only when idle-connection goroutine
 reduction is valuable enough to justify the compatibility and workload tradeoffs.
 
-### Latest native-path optimization validation (2026-12-07)
+### Earlier native-path optimization validation (superseded below)
 
 The parser/response hot path was tightened after profiling:
 
@@ -489,3 +490,87 @@ high-idle-connection option; do not market it as a faster general-purpose HTTP
 transport. Further throughput work must focus on Netpoll callback scheduling
 and its write/flush path, with the same isolated A/B harness as the acceptance
 gate.
+
+### Final scheduler and write-path pass (2026-12-07)
+
+The final pass reused `RequestCtx` per connection, removed the extra
+`context.WithValue` allocation from Netpoll's per-connection callback context,
+and tuned the native write adapter. Responses that fit in one `bufio.Writer`
+flush use `Connection.Write` to combine append and flush; larger responses stay
+in the LinkBuffer and are flushed once. Streamed responses retain per-chunk
+flush semantics. A trial that copied large response bodies through
+`Connection.Write` regressed 1 MiB response throughput and was discarded.
+
+The Netpoll CPU/allocation profile still identifies callback scheduling as the
+largest remaining cost. In the parallel-factor-4 profile, 87% of sampled
+allocation space was under `netpoll.connection.onProcess` / its runner path;
+`bytedance/gopkg` worker execution accounted for about 29% of total sampled
+allocation space. The application parser and handler were not the dominant
+allocation sources. Alternative runners were tested in isolated processes:
+direct goroutine dispatch and CloudWeGo's pool were slower or less consistent
+than the default. A bounded fixed-worker runner improved some runs but did not
+reliably reach Standard throughput, so it remains a benchmark-harness-only
+experiment and is not installed as a framework default.
+
+#### Final 4096-connection stress A/B
+
+Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254, two visible Ps,
+`GOMAXPROCS=2`, Netpoll `BufferSize=4096` and `LinkBufferCap=1024`. Standard and
+Reactor ran in separate processes with 4,096 idle Keep-Alive connections,
+5-second hold, 10,000 requests, 64 concurrent clients, no TLS, and two runs.
+No churn was included in this particular run to isolate steady-state request
+throughput; a separate three-run sweep with 1,000 churn cycles is retained
+above as the connection-churn measurement. Every request completed without
+errors.
+
+| Metric | Standard | Reactor | Reactor delta |
+|---|---:|---:|---:|
+| Goroutines | 4,100 | 4 | -99.9% |
+| HeapAlloc delta | 62.38 MiB | 58.47 MiB | -6.3% |
+| RSS delta | 87.69 MiB | 65.73 MiB | -25.0% |
+| 64-client throughput | 57.53k req/s | 48.36k req/s | -15.9% |
+| p50 | 1.04 ms | 1.24 ms | +19% |
+| p95 | 2.03 ms | 2.67 ms | +31% |
+| p99 | 3.09 ms | 3.95 ms | +28% |
+
+The idle-resource goals are met, but 64-client throughput and tail-latency
+acceptance criteria are still not met. The separate 1,000-churn sweep measured
+about 0.13 s for Standard and 0.15 s for Reactor at 4,096 idle connections.
+
+#### Latest transport microbenchmarks
+
+Medians of three localhost runs (`-benchtime=2s -count=3 -cpu=2`, Netpoll
+4 KiB initial buffer / 1 KiB LinkBuffer node minimum):
+
+| Workload | Standard | Reactor | Observation |
+|---|---:|---:|---|
+| Bare sequential 204 | 21.11 us/op | 37.02 us/op | Reactor 75% slower |
+| Framework static 204 | 21.34 us/op | 33.40 us/op | Reactor 57% slower |
+| Framework JSON | 22.42 us/op | 35.16 us/op | Reactor 57% slower |
+| Parallel factor 1 | 17.88 us/op | 17.69 us/op | Approximately even |
+| Parallel factor 4 | 15.91 us/op | 11.84 us/op | Reactor 26% faster |
+| Parallel factor 16 | 10.78 us/op | 12.07 us/op | Reactor 12% slower |
+| Buffered upload 64 KiB | 40.80 us/op | 59.44 us/op | Reactor 46% slower |
+| Buffered upload 1 MiB | 225.21 us/op | 212.94 us/op | Reactor 5% faster |
+
+The result remains workload- and concurrency-dependent. In particular, the
+64-client end-to-end test does not reproduce the microbenchmark's factor-4
+advantage. Keep Standard as the default. Reactor currently provides a
+substantial idle-connection resource reduction, but it is not yet a
+throughput-neutral replacement for Standard.
+
+#### Acceptance status
+
+| Goal | Status |
+|---|---|
+| 4,096 idle connections with low goroutine count | Met (4 goroutines) |
+| HeapAlloc no higher than Standard | Met in the tuned test (58.47 vs 62.38 MiB) |
+| Ordinary HTTP throughput at least Standard | Not met (64-client test -15.9%) |
+| p95/p99 without meaningful regression | Not met (+31% / +28%) |
+| HTTP protocol correctness | Covered tests, race detector, and vet pass; TLS and streaming request bodies continue to use Standard fallback |
+
+Do not change the default transport or claim general-purpose Reactor
+performance parity. The remaining work is architectural: reduce callback
+scheduling cost without blocking Netpoll pollers, and improve the small-upload
+path. These changes should be handled as a follow-up rather than hiding the
+remaining acceptance gap.
