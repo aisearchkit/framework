@@ -39,3 +39,25 @@ func TestEndpoint(t *testing.T) {
 		t.Fatalf("response=%d %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
 }
+
+func TestMiddlewareCountsRecoveredPanics(t *testing.T) {
+	registry := NewRegistry()
+	app := httpx.New()
+	app.Use(Middleware(registry), httpx.Recovery())
+	app.GET("/panic", func(*httpx.Context) error { panic("boom") })
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.SetRequestURI("/panic")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(request, nil, nil)
+	app.Handler()(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
+		t.Fatalf("status=%d, want 500", ctx.Response.StatusCode())
+	}
+	if got := registry.Counter("http_requests_total").Value(); got != 1 {
+		t.Fatalf("request count=%d, want 1", got)
+	}
+	if got := registry.Gauge("http_requests_in_flight").Value(); got != 0 {
+		t.Fatalf("in-flight=%d, want 0", got)
+	}
+}

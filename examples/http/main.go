@@ -27,13 +27,14 @@ func main() {
 	}
 	registry := metrics.NewRegistry()
 	app := httpx.New(httpx.Config{Logger: logger, Server: server, Transport: backend})
+	// Metrics wraps recovery so panics are recorded as completed 500 requests.
+	app.Use(metrics.Middleware(registry))
 	app.UseStandardMiddleware(httpx.MiddlewareOptions{
 		RequestID:     true,
 		Recovery:      true,
 		AccessLog:     true,
 		SecureHeaders: true,
 	})
-	app.Use(metrics.Middleware(registry))
 	app.GET("/health", func(c *httpx.Context) error { return c.JSON(200, map[string]string{"status": "ok"}) })
 	app.GET("/metrics", metrics.Endpoint(registry))
 	app.GET("/hello/:name", func(c *httpx.Context) error { return c.JSON(200, map[string]string{"hello": c.Param("name")}) })
