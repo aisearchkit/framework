@@ -134,7 +134,7 @@ func run(cfg config) (report, error) {
 	out.Notes = []string{
 		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
 		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
-		"TLS is exercised using a TLS listener. Reactor currently falls back to Standard for TLS listeners.",
+		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
 	}
 	addr, shutdown, err := startServer(cfg.backend, false, false)
 	if err != nil {

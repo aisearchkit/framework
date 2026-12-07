@@ -11,7 +11,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aisearchkit/framework/httpx/transport"
 	"github.com/valyala/fasthttp"
 )
 
@@ -363,5 +365,50 @@ func TestHandlerErrorIsWrappedAndPreserved(t *testing.T) {
 	app.Handler()(ctx)
 	if ctx.Response.StatusCode() != 500 {
 		t.Fatalf("status=%d, want 500", ctx.Response.StatusCode())
+	}
+}
+
+func TestAppServesRoutesThroughNativeReactor(t *testing.T) {
+	app := New(Config{Transport: transport.NewReactor()})
+	app.Use(RequestID())
+	app.GET("/native/:id", func(c *Context) error {
+		return c.JSON(fasthttp.StatusOK, map[string]string{"id": c.Param("id")})
+	})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- app.Serve(listener) }()
+
+	client := &fasthttp.Client{}
+	request := fasthttp.AcquireRequest()
+	response := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(request)
+	defer fasthttp.ReleaseResponse(response)
+	request.SetRequestURI("http://" + listener.Addr().String() + "/native/42")
+	if err := client.DoTimeout(request, response, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode() != fasthttp.StatusOK || string(response.Body()) != `{"id":"42"}` {
+		t.Fatalf("unexpected response: status=%d body=%q", response.StatusCode(), response.Body())
+	}
+	if len(response.Header.Peek("X-Request-ID")) == 0 {
+		t.Fatal("request ID header missing")
+	}
+	client.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := app.ShutdownWithContext(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("native reactor did not stop")
 	}
 }

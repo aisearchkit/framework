@@ -1,5 +1,10 @@
 # Performance methodology and baseline
 
+> Historical note: the initial socket-level and connection-lifecycle sections
+> below measure the first `Netpoll + ServeConn` adapter. That implementation
+> has been replaced. The current native Netpoll Reactor measurements and
+> compatibility boundaries are recorded in the final section.
+
 ## Reproducibility
 
 Run benchmarks on an otherwise idle machine. Record Go version, OS/architecture,
@@ -75,8 +80,8 @@ medians of three runs; `ns/op` is one complete localhost HTTP request/response.
 
 All scenarios reported 0 allocs/op except JSON, which reported 32 B/op and
 2 allocs/op on both backends. The initial one-second smoke run showed the same
-trend. The repeated results confirm that the current Reactor-to-`ServeConn`
-adapter is slower for sequential localhost requests.
+trend. The repeated results confirm that the initial Reactor-to-`ServeConn`
+adapter was slower for sequential localhost requests.
 
 ### Parallel callers (`-benchtime=3s -count=3 -cpu=1,2,4`)
 
@@ -111,7 +116,7 @@ need a dedicated load test before drawing memory-safety conclusions.
 ## Current conclusion
 
 - `transport.Standard` remains the default and reference baseline.
-- The current Reactor adapter has no repeatable general-purpose performance win:
+- The initial ServeConn Reactor adapter had no repeatable general-purpose performance win:
   it is slower sequentially and for 64 KiB uploads, with mixed parallel results.
 - The adapter preserves fasthttp protocol handling but still runs blocking
   `ServeConn` per accepted connection; it is not a native non-blocking
@@ -216,7 +221,7 @@ not a production-scale conclusion or an isolated per-connection allocation
 measurement. The Reactor benchmark ran after Standard in the same process, so
 process-wide heap/goroutine values can retain runtime and allocator history.
 Nevertheless, the measurements show no idle-connection advantage for the
-current Reactor adapter: goroutine counts are essentially unchanged, while
+initial ServeConn adapter: goroutine counts are essentially unchanged, while
 observed heap and request latency are higher. Repeat in separate processes and
 at larger connection counts before making a final transport decision.
 
@@ -331,19 +336,156 @@ performance comparison. One-run 4096-connection results were:
 These fallback deltas are run noise and must not be attributed to Reactor. The
 non-TLS, non-streaming keep-alive workload is the valid Reactor A/B comparison.
 
-#### Decision from current evidence
+#### Decision for the initial ServeConn adapter (superseded by native Reactor below)
 
-The current Reactor adapter should not be optimized incrementally or promoted
-as a general-purpose performance option. It adds roughly 93% heap cost at 4096
+The initial ServeConn Reactor adapter should not be optimized incrementally or
+promoted as a general-purpose performance option. It adds roughly 93% heap cost at 4096
 idle connections, does not reduce goroutine count, and is materially slower in
 three repeated keep-alive load runs. Keep Standard as the default. Retain
 Reactor only as an explicitly experimental implementation while deciding
 whether there is a concrete supported niche that justifies its maintenance.
 
-A genuine redesign would need a native asynchronous HTTP protocol integration
-that does not park one `ServeConn` execution/goroutine per keep-alive connection.
-That is a separate architecture prototype with a hard acceptance gate: it must
-materially reduce idle-connection goroutines and memory while matching or
-exceeding Standard throughput and p95/p99 latency. If that cannot be shown, the
-correct outcome is to remove or sharply narrow Reactor, not to preserve it for
-its own sake.
+The native implementation and its updated measurements are documented below;
+the preceding conclusion applies only to the original `ServeConn` adapter.
+
+
+## Native Netpoll Reactor prototype (2026-12-07)
+
+The original `Netpoll + fasthttp.ServeConn` adapter was replaced by a native
+HTTP/1.x event-driven connection loop. `OnRequest` consumes the bytes currently
+available in `netpoll.Reader`, keeps incomplete request data in per-connection
+state, and returns when it needs another read event. Complete requests are
+parsed through fasthttp's public `Request.ReadLimitBody`; the existing
+`fasthttp.RequestHandler` is invoked using a `RequestCtx`, and responses are
+written through `netpoll.Writer`. No `ServeConn` call remains in the native
+path.
+
+### Idle connection lifecycle
+
+Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254 host, container-visible
+NumCPU=2 and GOMAXPROCS=2. Each backend and connection population ran in a
+fresh OS process. The client workload is in the same process, so HeapAlloc and
+RSS deltas include both client and server. One 5-second idle hold was used per
+population.
+
+| Idle connections | Standard goroutines | Native Reactor goroutines | Standard HeapAlloc delta | Reactor HeapAlloc delta | Standard RSS delta | Reactor RSS delta |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 516 | 4 | 7.8 MiB | 9.7 MiB | 11.5 MiB | 9.7 MiB |
+| 1,024 | 1,028 | 4 | 15.6 MiB | 19.5 MiB | 22.5 MiB | 18.7 MiB |
+| 4,096 | 4,100 | 4 | 62.4 MiB | 77.6 MiB | 87.4 MiB | 70.5 MiB |
+
+Both backends held the same client/server socket count (two FDs per connection
+in the process-wide measurement). The native Reactor reduces idle goroutines
+from approximately one per connection to a small fixed runtime baseline. RSS
+was lower in these runs, but HeapAlloc remained higher by about 24% at 4,096
+connections. This indicates that Netpoll's per-connection buffers/state still
+have a heap cost; the win is not free memory elimination.
+
+### Parallel request benchmark
+
+`BenchmarkHTTPTransportParallel`, three runs, `-benchtime=3s -cpu=2`. Values
+below are medians of the latest run set. Parallelism is the benchmark's
+parallel caller factor multiplied by the two visible Ps.
+
+| Parallelism factor | Caller goroutines | Standard | Native Reactor | Reactor delta |
+|---:|---:|---:|---:|---:|
+| 1 | 2 | 19.56 us/op | 19.42 us/op | ~1% faster |
+| 4 | 8 | 17.04 us/op | 14.00 us/op | ~18% faster |
+| 16 | 32 | 11.92 us/op | 13.63 us/op | ~14% slower |
+
+The result is workload- and scheduler-dependent. Reactor's strongest region in
+this test is moderate concurrency, not the highest caller count. Do not
+extrapolate the result to other CPU quotas or production network topologies.
+
+### End-to-end stress and buffered uploads
+
+A separate-process stress run with 512 idle connections, 10,000 requests,
+64 concurrent clients, 1,000 churn cycles, and three runs reported zero errors.
+The medians were 51.1k requests/s for Standard and 44.7k for Reactor (about
+12.5% lower for Reactor). Reactor p50 was 1.27 ms versus 1.07 ms for Standard;
+p95 was 3.12 ms versus 2.91 ms, and p99 was 5.00 ms versus 4.40 ms. Connection
+churn took 0.151 s versus 0.138 s. All requests completed without errors. The
+result confirms that eliminating idle goroutines does not guarantee higher
+throughput under every load shape.
+
+Buffered upload microbenchmarks also remain a weakness of the current native
+path. Three-run medians:
+
+| Buffered upload | Standard | Native Reactor | Reactor overhead |
+|---|---:|---:|---:|
+| 64 KiB | 45.9 us/op, 0 B/op | 86.0 us/op, 77 KiB/op | ~87% slower |
+| 1 MiB | 228.8 us/op, 0 B/op | 675.3 us/op, 1.5 MiB/op | ~195% slower |
+
+`StreamRequestBody` uses Standard fallback by design; the 1 MiB streaming
+fallback medians were 394.0 us/op for Standard and 396.4 us/op for the Reactor
+selection (both execute Standard). TLS and streaming fallback measurements are
+correctness checks, not Reactor performance wins.
+
+### Compatibility and engineering boundary
+
+Native Reactor currently supports HTTP/1.x, fragmented requests, pipelining,
+Content-Length/chunked buffered bodies, `Expect: 100-continue`, Keep-Alive,
+read/idle/write timeouts, connection limits, and streamed responses. It falls
+back to Standard for TLS, streaming request bodies, and fasthttp server hooks
+that require its private connection loop, including custom `ReadBufferSize`,
+TCP keepalive settings, `LazyRequestTime`, and specialized error logging.
+`RequestCtx.Hijack`, `TimeoutError*`, server-shutdown cancellation through
+`RequestCtx.Done`/`Err`, and standard per-connection
+`ConnID`/`ConnTime`/`ConnRequestNum` semantics are not supported in native mode. Standard remains the default; Reactor is
+experimental and should be selected only when idle-connection goroutine
+reduction is valuable enough to justify the compatibility and workload tradeoffs.
+
+### Latest native-path optimization validation (2026-12-07)
+
+The parser/response hot path was tightened after profiling:
+
+- Reuse the incremental `bytes.Reader` stored in connection state instead of
+  allocating one for every request.
+- Retain and compact the per-connection pending-byte capacity across keep-alive
+  requests rather than dropping it after each completed request.
+- Reuse one connection-owned Netpoll writer adapter so `bufio.Writer.Reset`
+  does not allocate an escaping adapter for every response.
+- Reset the connection timeout timer instead of allocating a new timer for each
+  request.
+
+The focused bare-204 benchmark allocation count fell from 5 allocs/op and
+192 B/op to 2 allocs/op and 48 B/op. With the optional CloudWeGo goroutine pool
+selected by `USE_CLOUDWEGO_GOPOOL=true`, it measured 1 alloc/op and 32 B/op;
+that switch configures Netpoll's process-global runner and is not enabled by
+the framework automatically.
+
+A fresh isolated-process stress sweep used 512/1024/4096 idle connections,
+5-second holds, 1,000 churn cycles, 10,000 keep-alive requests, 64 concurrent
+clients, and no TLS. Every workload completed with zero errors:
+
+| Metric at 4096 idle connections | Standard | Native Reactor |
+|---|---:|---:|
+| Goroutines | 4,100 | 4 |
+| HeapAlloc delta | 62.4 MiB | 78.2 MiB |
+| RSS delta | 87.5 MiB | 70.8 MiB |
+| Churn 1,000 connections | 0.116 s | 0.144 s |
+| Keep-alive throughput | 56.4k req/s | 45.6k req/s |
+| Request p50 | 1.03 ms | 1.31 ms |
+| Request p95 | 2.15 ms | 2.80 ms |
+| Request p99 | 3.93 ms | 3.52 ms |
+
+The idle-goroutine objective is met, and RSS is lower in this run, but
+HeapAlloc remains about 25% higher. The 64-client HTTP workload is about 19%
+slower and p95 is about 30% higher; churn is also slower. These are single-run
+measurements and should be repeated before drawing conclusions about small
+latency differences.
+
+The latest `-cpu=2` transport benchmarks show the same tradeoff. Bare 204
+requests measured 21.6-24.1 us/op on Standard and 36.5-38.4 us/op on Reactor;
+framework static 204 measured 21.3-22.0 us/op versus 37.0-39.6 us/op. At higher
+parallelism the gap narrows and Reactor can match or slightly beat Standard,
+but this is not a universal throughput win. Buffered uploads remain slower on
+Reactor (64 KiB: 67.4 us vs 37.4 us; 1 MiB: 288.5 us vs 245.7 us).
+
+Conclusion: the native implementation solves the original one-goroutine-per-
+idle-connection failure mode, but it has not solved general request-throughput
+performance. Keep Standard as the default. Reactor remains an experimental
+high-idle-connection option; do not market it as a faster general-purpose HTTP
+transport. Further throughput work must focus on Netpoll callback scheduling
+and its write/flush path, with the same isolated A/B harness as the acceptance
+gate.

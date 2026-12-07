@@ -1,72 +1,103 @@
-# Decision 0001: Unified fasthttp transport layer
+# Decision 0001: HTTP transport backends
 
-- Status: Accepted (initial implementation)
-- Date: 2026-12-07
+- Status: Accepted; native Reactor remains experimental
+- Original date: 2026-12-07
+- Revised: 2026-12-07
 
 ## Context
 
-`httpx` currently uses `fasthttp.Server` directly for both HTTP handling and
-socket lifecycle. We want an event-driven connection backend without replacing
-the existing handler, middleware, context, routing, or HTTP protocol behavior.
-We also need a portable path for TLS and request-body streaming workloads where
-read-ahead buffers can increase memory pressure.
+`httpx` uses fasthttp request/response types, `RequestCtx`, middleware, and
+handlers. We want an event-driven connection backend without changing the
+application-facing routing and handler API, while retaining a portable path for
+TLS and streaming request bodies.
 
-## Decision
+The first Reactor implementation called `fasthttp.Server.ServeConn` from a
+Netpoll callback. That was not a native event-driven HTTP implementation:
+`ServeConn` synchronously owned the connection's Keep-Alive loop and waited for
+reads, leaving one blocked callback goroutine per idle connection. Repeated
+lifecycle measurements showed no goroutine reduction and worse memory/latency.
+That adapter has been replaced.
 
-Keep fasthttp as the only HTTP protocol engine and introduce a transport boundary
-that accepts a `*fasthttp.Server` and a `net.Listener`:
+## Current decision
 
-- `transport.Standard` delegates to `fasthttp.Server.Serve`.
-- `transport.Reactor` uses an event-driven listener and passes each accepted
-  connection to `fasthttp.Server.ServeConn`.
-- `httpx.Config.Transport` selects the backend. The default is `Standard`.
-  Applications opt into the event-driven adapter with
+Keep the transport boundary accepting `*fasthttp.Server` and `net.Listener`:
+
+- `transport.Standard` delegates to `fasthttp.Server.Serve` and remains the
+  default, portable compatibility implementation.
+- `transport.Reactor` uses CloudWeGo Netpoll `EventLoop` callbacks and a native
+  incremental HTTP/1.x connection state machine. It consumes only bytes
+  currently available from `netpoll.Reader`, preserves incomplete request
+  bytes per connection, parses complete requests with fasthttp's public
+  `Request.ReadLimitBody`, invokes the existing `fasthttp.RequestHandler`, and
+  serializes responses through Netpoll's writer.
+- Idle Keep-Alive connections return from `OnRequest`; they do not keep a
+  blocked `ServeConn` goroutine alive.
+- The same `httpx.App` handler, routes, and middleware work on the native path.
+  Standard remains the default; applications opt in with
   `httpx.New(httpx.Config{Transport: transport.NewReactor()})`.
-- Unsupported listeners (including TLS listeners) transparently use `Standard`.
-- `fasthttp.Server.StreamRequestBody` also selects `Standard` to avoid the
-  event runtime's per-connection read-ahead buffers in streaming workloads.
-  For services dedicated to large uploads or streaming, configure this option
-  and use the same `httpx` handlers through the standard backend. Backend
-  selection is per server/listener; a live TCP connection is not migrated
-  between backends after inspecting its request headers.
-- Both backends share the same fasthttp server, handler, and httpx API.
 
-The event-loop dependency is an implementation detail of the Reactor backend;
-its name and API are not exposed as a framework-level concept.
+## Native Reactor behavior
 
-## Important implementation boundary
+Implemented and tested:
 
-The first Reactor adapter deliberately uses the public `ServeConn(net.Conn)`
-API. This preserves fasthttp's HTTP parser, keep-alive behavior, body handling,
-response writer, and connection ownership. It is a compatibility adapter, not
-a claim that fasthttp has become natively non-blocking: `ServeConn` remains a
-blocking per-connection operation scheduled by the event runtime. Benchmarks
-must determine whether this adapter improves real workloads before Reactor is
-made the default.
+- HTTP/1.0 and HTTP/1.1 request/response handling;
+- fragmented request headers and bodies;
+- Content-Length and chunked request bodies (buffered mode);
+- `Expect: 100-continue`;
+- Keep-Alive, pipelined requests, `Connection: close`, and max requests per
+  connection;
+- incremental request parsing, bounded header/body buffering, and 400/413/431
+  error responses;
+- read and idle timeouts, write timeouts, global concurrency and per-IP
+  connection limits;
+- streamed response bodies;
+- context and bufio buffer reuse with explicit connection detachment and
+  Netpoll buffer ownership rules.
 
-A future native integration would require a supported fasthttp connection
-execution API or a carefully maintained protocol-engine extension. We will not
-copy private fasthttp parser internals merely to claim zero-copy operation.
+## Compatibility boundaries
 
-## Consequences
+The native path is intentionally not advertised as a drop-in replacement for
+all fasthttp server features. It falls back to Standard for TLS/unsupported
+listeners, `StreamRequestBody`, and server hooks or modes that depend on
+fasthttp's private connection loop (`HeaderReceived`, `ContinueHandler`,
+`ExpectHandler`, `ConnState`, `FormValueFunc`, `ErrorHandler`, `GetOnly`,
+`DisablePreParseMultipartForm`, `SleepWhenConcurrencyLimitsExceeded`, custom
+`ReadBufferSize`, TCP keepalive settings, `LazyRequestTime`, and specialized
+error logging settings).
 
-- Existing `Handler`, `Middleware`, `Context`, and routing APIs remain unchanged.
-- The standard backend remains the default and cross-platform baseline.
-- Reactor supports ordinary non-TLS connections through fasthttp's `ServeConn`.
-- Streaming request bodies use the standard backend. Large uploads should use
-  a server configured with `StreamRequestBody` when incremental body processing
-  is required.
-- TLS and unsupported platform/listener combinations fall back to Standard.
-- The two backends must pass the same HTTP behavior tests. Performance claims
-  require socket-level benchmarks covering small requests, keep-alive, large
-  uploads, streaming, concurrency, memory, and tail latency.
+`RequestCtx.Hijack` and `RequestCtx.TimeoutError*` are not supported by native
+Reactor. `RequestCtx.Done`/`Err` are backed by fasthttp's custom-server context
+and are not canceled by the native event loop's shutdown. The connection
+metadata methods `ConnID`, `ConnTime`, and `ConnRequestNum` do not currently
+preserve fasthttp's standard per-connection semantics. Applications that depend on these behaviors must use Standard.
+Request bodies are buffered; large/streaming uploads should use
+`StreamRequestBody` and therefore Standard. TLS also uses Standard.
 
-## Validation required before changing the default
+These boundaries must remain explicit. Do not silently claim feature parity
+where the native engine cannot provide it.
 
-1. Run the same end-to-end benchmark suite against Standard and Reactor.
-2. Measure QPS, p50/p95/p99 latency, CPU, RSS, goroutine count, allocations,
-   and memory growth under slow clients and large request bodies.
-3. Exercise graceful shutdown, connection limits, read/write deadlines,
-   keep-alive, client disconnects, and error paths.
-4. Confirm behavior on every supported OS; unsupported environments must use
-   Standard without changing application behavior.
+## Performance evidence and default
+
+A Linux/amd64 two-P container test at 512, 1024, and 4096 idle Keep-Alive
+connections showed approximately four process goroutines for Reactor versus
+516, 1028, and 4100 for Standard. RSS was lower for Reactor in this test, while
+process-wide HeapAlloc was higher; the measurements include the same client
+workload in each process.
+
+Parallel localhost benchmarks showed a repeatable Reactor advantage around
+four parallel callers per P, but no universal throughput win: sequential and
+high-parallelism results are close or can favor Standard. A 64-concurrent-client
+stress workload and buffered upload benchmarks still favor Standard. TLS and
+streaming-request tests exercise Standard fallback and are not Reactor A/B
+results.
+
+Therefore:
+
+- Standard remains the default and general-purpose recommendation.
+- Reactor remains opt-in/experimental for HTTP/1.x services where large idle
+  connection populations are a primary resource concern and its compatibility
+  limitations are acceptable.
+- Do not describe Reactor as universally faster or zero-copy end-to-end.
+- Continue to use isolated-process lifecycle measurements, repeated socket
+  benchmarks, race tests, and slow-client/body-size tests before widening its
+  support or changing defaults.

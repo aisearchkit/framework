@@ -1,11 +1,16 @@
 package transport
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,5 +118,695 @@ func TestReactorFallsBackForTLSListener(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("TLS standard fallback did not stop after listener close")
+	}
+}
+
+func TestReactorHandlesFragmentedAndPipelinedRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBodyString(string(ctx.Path()))
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	parts := []string{"GET /one HTTP/1.1\r\nHost: localhost\r\n", "\r\nGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}
+	for i, part := range parts {
+		if _, err := conn.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(response), "HTTP/1.1 200"); got != 2 {
+		t.Fatalf("expected two pipelined responses, got %d: %q", got, response)
+	}
+	if !strings.Contains(string(response), "/one") || !strings.Contains(string(response), "/two") {
+		t.Fatalf("missing response bodies: %q", response)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serve failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorIdleKeepAliveDoesNotRetainOneGoroutinePerConnection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("event-driven backend is not supported on Windows")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	const count = 256
+	conns := make([]net.Conn, 0, count)
+	defer func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	}()
+	for i := 0; i < count; i++ {
+		conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		conns = append(conns, conn)
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		if err := readNoContentResponse(conn); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := runtime.NumGoroutine(); got > count/2+40 {
+		t.Fatalf("idle connections retained too many goroutines: got %d for %d connections", got, count)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serve failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func readNoContentResponse(conn net.Conn) error {
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		if line == "\r\n" {
+			return nil
+		}
+	}
+}
+
+func TestReactorReadsFixedAndChunkedRequestBodies(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBody(ctx.PostBody())
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	for _, request := range []string{
+		"POST /fixed HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+		"POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+	} {
+		conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		headerEnd := strings.Index(request, "\r\n\r\n") + 4
+		split := headerEnd + 2
+		if _, err := io.WriteString(conn, request[:split]); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		if _, err := io.WriteString(conn, request[split:]); err != nil {
+			t.Fatal(err)
+		}
+		response, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(response), "hello") {
+			t.Fatalf("request body was not echoed: %q", response)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorHandlesFragmentedRequestBody(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBody(ctx.PostBody())
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "POST /fragmented HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if _, err := io.WriteString(conn, "llo"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := io.ReadAll(conn)
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(response), "hello") {
+		t.Fatalf("fragmented request body was not echoed: %q", response)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorSendsContinueForExpectHeader(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(line, "100 Continue") {
+		t.Fatalf("expected 100 Continue, got %q, %v", line, err)
+	}
+	for {
+		line, err = reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if _, err := io.WriteString(conn, "data"); err != nil {
+		t.Fatal(err)
+	}
+	status, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(status, "204") {
+		t.Fatalf("expected final 204, got %q, %v", status, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorHonorsIdleTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{IdleTimeout: 100 * time.Millisecond, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := readNoContentResponse(conn); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("expected idle connection to be closed")
+	}
+	_ = conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorHonorsMaxRequestsPerConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{MaxRequestsPerConn: 1, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := readNoContentResponse(conn); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("expected connection to close at MaxRequestsPerConn")
+	}
+	_ = conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorHonorsMaxConnsPerIP(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{MaxConnsPerIP: 1, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+	first, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if _, err := io.WriteString(first, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := readNoContentResponse(first); err != nil {
+		t.Fatal(err)
+	}
+	second, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = second.SetReadDeadline(time.Now().Add(time.Second))
+	status, err := bufio.NewReader(second).ReadString('\n')
+	if err != nil || !strings.Contains(status, "429") {
+		t.Fatalf("expected second connection from same IP to receive 429, got %q, %v", status, err)
+	}
+	_ = second.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorWritesLargeResponsesWithoutReusingNetpollBuffersEarly(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("native-netpoll-response-"), 1<<15)
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(body) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	reader := bufio.NewReader(conn)
+	for i := 0; i < 3; i++ {
+		if _, err := io.WriteString(conn, "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		request := &http.Request{Method: http.MethodGet}
+		response, err := http.ReadResponse(reader, request)
+		if err != nil {
+			t.Fatalf("response %d: %v", i, err)
+		}
+		got, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("response %d body mismatch: got %d bytes, want %d", i, len(got), len(body))
+		}
+	}
+	_ = conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorPreservesHTTP10AndStreamedResponses(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyStream(bytes.NewReader([]byte("streamed")), 8)
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Proto != "HTTP/1.0" || string(body) != "streamed" {
+		t.Fatalf("unexpected HTTP/1.0 response: proto=%s body=%q", response.Proto, body)
+	}
+	_ = conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorReadTimeoutStartsAtAccept(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{ReadTimeout: 100 * time.Millisecond, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("expected read timeout to close a connection that sent no request")
+	}
+	_ = conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorHonorsGlobalConcurrencyLimit(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Concurrency: 1, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+	first, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if _, err := io.WriteString(first, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := readNoContentResponse(first); err != nil {
+		t.Fatal(err)
+	}
+	second, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = second.SetReadDeadline(time.Now().Add(time.Second))
+	status, err := bufio.NewReader(second).ReadString('\n')
+	if err != nil || !strings.Contains(status, "503") {
+		t.Fatalf("expected second connection to receive 503, got %q, %v", status, err)
+	}
+	_ = second.Close()
+	_ = first.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorSuppressesHeadResponseBody(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString("head-body") }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodHead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 0 || response.ContentLength != int64(len("head-body")) {
+		t.Fatalf("HEAD response body/content-length mismatch: body=%q length=%d", body, response.ContentLength)
+	}
+	_ = conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
+func TestReactorRejectsOversizedBodyAndHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		server     *fasthttp.Server
+		request    string
+		wantStatus string
+	}{
+		{
+			name:       "body",
+			server:     &fasthttp.Server{MaxRequestBodySize: 4, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }},
+			request:    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+			wantStatus: "413",
+		},
+		{
+			name:       "header",
+			server:     &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }},
+			request:    "GET / HTTP/1.1\r\nHost: localhost\r\nX-Large: " + strings.Repeat("x", nativeMaxHeaderBytes) + "\r\n\r\n",
+			wantStatus: "431",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := NewReactor()
+			serveErr := make(chan error, 1)
+			go func() { serveErr <- backend.Serve(tc.server, listener) }()
+			conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.WriteString(conn, tc.request); err != nil {
+				t.Fatal(err)
+			}
+			status, err := bufio.NewReader(conn).ReadString('\n')
+			if err != nil || !strings.Contains(status, tc.wantStatus) {
+				t.Fatalf("expected status %s, got %q, %v", tc.wantStatus, status, err)
+			}
+			_ = conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := backend.Shutdown(ctx, tc.server); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-serveErr:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("serve did not stop")
+			}
+		})
 	}
 }

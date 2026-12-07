@@ -24,7 +24,7 @@ for backend in standard reactor; do
       echo "Running $backend with $count idle connections (run $run/$RUNS)..." >&2
       "$OUT_DIR/transportstress" -backend "$backend" -connections "$count" -hold "$HOLD" \
         -churn "$CHURN" -requests "$REQUESTS" -concurrency "$CONCURRENCY" \
-        -upload-size "$UPLOAD_SIZE" -tls "$TLS" > "$output"
+        -upload-size "$UPLOAD_SIZE" -tls="$TLS" > "$output"
     done
   done
   BACKEND="$backend" OUT_DIR="$OUT_DIR" CONNECTIONS="$CONNECTIONS" RUNS="$RUNS" python3 - <<'PY'

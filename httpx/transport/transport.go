@@ -1,7 +1,9 @@
 // Package transport provides network transports for the fasthttp HTTP engine.
 //
-// A transport owns connection acceptance and lifecycle only. HTTP parsing,
-// request handling, keep-alive, and response serialization remain in fasthttp.
+// A transport owns connection acceptance and connection lifecycle. Standard
+// delegates the complete HTTP connection loop to fasthttp. Reactor drives an
+// HTTP/1.x request lifecycle from Netpoll events while using fasthttp's public
+// Request, Response, and RequestHandler APIs for protocol and application work.
 package transport
 
 import (
@@ -12,7 +14,9 @@ import (
 )
 
 // Transport serves a fasthttp server over a network listener.
-// Implementations must preserve fasthttp's net.Conn lifecycle semantics.
+// Standard is the compatibility baseline. An alternative implementation must
+// document unsupported fasthttp features and use Standard fallback whenever a
+// configured feature cannot be preserved safely.
 type Transport interface {
 	// Name returns a stable, user-facing transport name.
 	Name() string
