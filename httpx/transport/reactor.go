@@ -81,24 +81,23 @@ func (*Reactor) Name() string { return "reactor" }
 
 type reactorConnState struct {
 	context.Context
-	pending         []byte
-	headerEnd       int
-	headerScan      int
-	mu              sync.Mutex
-	activeCallbacks int
-	disconnected    bool
-	requestCtx      atomic.Pointer[fasthttp.RequestCtx]
-	timer           *time.Timer
-	timerMode       int
-	counted         bool
-	ip              string
-	requests        uint64
-	input           bytes.Reader
-	bodyReader      reactorRequestBodyReader
-	writer          netpollConnWriter
-	rejected        bool
-	rejectStatus    int
-	expectContinue  bool
+	pending        []byte
+	headerEnd      int
+	headerScan     int
+	mu             sync.Mutex
+	callbackState  atomic.Int32
+	requestCtx     atomic.Pointer[fasthttp.RequestCtx]
+	timer          *time.Timer
+	timerMode      int
+	counted        bool
+	ip             string
+	requests       uint64
+	input          bytes.Reader
+	bodyReader     reactorRequestBodyReader
+	writer         netpollConnWriter
+	rejected       bool
+	rejectStatus   int
+	expectContinue bool
 }
 
 // Value makes the connection state itself the Netpoll callback context.
@@ -325,13 +324,9 @@ func (r *Reactor) onRequest(ctx context.Context, server *fasthttp.Server, maxBod
 	if state.rejected {
 		return nil
 	}
-	state.mu.Lock()
-	if state.disconnected {
-		state.mu.Unlock()
+	if !state.beginRequestCallback() {
 		return nil
 	}
-	state.activeCallbacks++
-	state.mu.Unlock()
 	defer r.endRequestCallback(server, state)
 	if len(state.pending) == 0 && (server.ReadTimeout > 0 || server.IdleTimeout > 0) {
 		state.ensureReadTimeout(conn, server.ReadTimeout)
@@ -661,29 +656,33 @@ func (r *Reactor) releaseConnectionRequestContext(server *fasthttp.Server, state
 	}
 }
 
+const (
+	reactorCallbackActive       int32 = 1
+	reactorCallbackDisconnected int32 = 2
+)
+
+// Netpoll serializes OnRequest callbacks per connection. A two-bit state is
+// therefore sufficient: active and disconnected. The CAS rejects callbacks
+// after disconnect, while the disconnect bit defers RequestCtx recycling
+// until an already-running callback exits.
+func (s *reactorConnState) beginRequestCallback() bool {
+	return s.callbackState.CompareAndSwap(0, reactorCallbackActive)
+}
+
 func (r *Reactor) markDisconnected(server *fasthttp.Server, state *reactorConnState) {
-	state.mu.Lock()
-	state.disconnected = true
-	var ctx *fasthttp.RequestCtx
-	if state.activeCallbacks == 0 {
-		ctx = state.requestCtx.Swap(nil)
-	}
-	state.mu.Unlock()
-	if ctx != nil {
-		r.releaseRequestContext(server, ctx)
+	previous := state.callbackState.Or(reactorCallbackDisconnected)
+	if previous&reactorCallbackActive == 0 {
+		if ctx := state.requestCtx.Swap(nil); ctx != nil {
+			r.releaseRequestContext(server, ctx)
+		}
 	}
 }
 
 func (r *Reactor) endRequestCallback(server *fasthttp.Server, state *reactorConnState) {
-	state.mu.Lock()
-	state.activeCallbacks--
-	var ctx *fasthttp.RequestCtx
-	if state.disconnected && state.activeCallbacks == 0 {
-		ctx = state.requestCtx.Swap(nil)
-	}
-	state.mu.Unlock()
-	if ctx != nil {
-		r.releaseRequestContext(server, ctx)
+	if state.callbackState.Add(-reactorCallbackActive) == reactorCallbackDisconnected {
+		if ctx := state.requestCtx.Swap(nil); ctx != nil {
+			r.releaseRequestContext(server, ctx)
+		}
 	}
 }
 

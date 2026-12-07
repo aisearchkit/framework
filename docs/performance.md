@@ -574,3 +574,74 @@ performance parity. The remaining work is architectural: reduce callback
 scheduling cost without blocking Netpoll pollers, and improve the small-upload
 path. These changes should be handled as a follow-up rather than hiding the
 remaining acceptance gap.
+
+### Scheduler callback lifecycle pass (2026-12-07)
+
+The next pass removed the per-callback mutex acquisition from the native
+Reactor's disconnect/lifecycle bookkeeping. Netpoll guarantees that only one
+`OnRequest` callback runs at a time for a connection, while `OnDisconnect` may
+run concurrently. The previous implementation used a mutex to coordinate the
+active callback count and disconnect flag. The new implementation uses one
+atomic state word (`active` / `disconnected` / `active|disconnected`): a single
+CAS starts a callback, disconnect marks the state, and the final callback exit
+releases the connection-retained `RequestCtx`. This preserves the lifetime
+barrier without locking on every callback. A focused race test exercises both
+ordering cases and 1,000 concurrent start/disconnect races per test run.
+
+An isolated five-run comparison at 512 idle connections, 20,000 keep-alive
+requests, 64 concurrent clients, and the harness's 64 KiB streaming-upload
+check measured the old mutex implementation at 39.1k requests/s (p50 1.522 ms, p95 3.402 ms, p99
+5.030 ms). The two-state atomic implementation measured 48.1k requests/s
+(p50 1.236 ms, p95 2.745 ms, p99 3.695 ms), approximately 23% higher throughput
+with lower latency at all three percentiles. All runs completed without
+request errors. This is a real improvement to the Reactor callback lifecycle,
+but does not by itself close the Standard throughput gap.
+
+#### 4096 idle-connection validation after the scheduler change
+
+Three independent Standard/Reactor process runs used Linux/amd64, Go 1.27.4,
+AMD EPYC 9254, two visible Ps, 4,096 idle connections held for two seconds,
+20,000 requests, 64 concurrent clients, no TLS, and no churn. Netpoll used a
+4 KiB initial buffer and 1 KiB LinkBuffer node capacity.
+
+| Metric | Standard | Reactor | Reactor delta |
+|---|---:|---:|---:|
+| Goroutines | 4,100 | 4 | -99.9% |
+| HeapAlloc delta | 62.38 MiB | 58.45 MiB | -6.3% |
+| RSS delta | 87.55 MiB | 66.10 MiB | -24.5% |
+| 64-client throughput | 60.17k req/s | 50.89k req/s | -15.4% |
+| p50 | 0.996 ms | 1.155 ms | +16.0% |
+| p95 | 1.963 ms | 2.579 ms | +31.4% |
+| p99 | 3.177 ms | 4.469 ms | +40.7% |
+
+Errors were zero. The resource advantage remains substantial, but the Reactor
+still misses the throughput and tail-latency parity goals at 4,096 idle
+connections. Standard remains the default.
+
+#### Upload and parallel microbenchmarks
+
+Three-run medians (`-benchtime=3s -count=3 -cpu=2`) after the callback-state
+change:
+
+| Workload | Standard | Reactor | Observation |
+|---|---:|---:|---|
+| Parallel framework request, factor 4 | 15.63 us/op | 14.34 us/op | Reactor ~8% faster in this microbenchmark |
+| Buffered upload 64 KiB | 42.61 us/op | 61.44 us/op | Reactor ~44% slower |
+| Buffered upload 1 MiB | 221.50 us/op | 216.03 us/op | Approximately even; Reactor ~2% faster |
+
+The end-to-end 64-client stress test still shows a Reactor regression even
+though the factor-4 microbenchmark is faster. The 64 KiB buffered-upload path
+remains a distinct weakness. Runner alternatives (direct goroutine dispatch,
+CloudWeGo pool, and bounded fixed-worker pools) and larger Netpoll initial
+buffers were also tested in isolated processes; none produced a sufficiently
+consistent end-to-end gain to justify changing the production runner or
+buffer defaults. Fixed worker pools are especially risky because request-body
+reads can block while waiting for fragmented input. The current Netpoll runner
+and 4 KiB / 1 KiB buffer configuration are retained.
+
+Acceptance remains unchanged: low idle goroutine count and lower idle memory
+are met; general HTTP throughput and p95/p99 parity are not. The next useful
+architectural target is reducing Netpoll's per-event task/runner allocation
+and scheduling overhead, followed by the 64 KiB body-read path. Do not change
+the Standard default until independent-process stress shows no meaningful
+throughput or tail-latency regression.
