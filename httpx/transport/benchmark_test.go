@@ -2,6 +2,7 @@ package transport_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"runtime"
 	"testing"
@@ -131,52 +132,56 @@ func BenchmarkHTTPTransportParallel(b *testing.B) {
 		{name: "standard", new: func() transport.Transport { return transport.Standard{} }},
 		{name: "reactor", new: func() transport.Transport { return transport.NewReactor() }},
 	} {
-		b.Run(backend.name, func(b *testing.B) {
-			app := httpx.New()
-			app.GET("/health", func(ctx *httpx.Context) error { return ctx.NoContent(204) })
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				b.Fatal(err)
-			}
-			server := &fasthttp.Server{Handler: app.Handler()}
-			selected := backend.new()
-			serveErr := make(chan error, 1)
-			go func() { serveErr <- selected.Serve(server, listener) }()
-			client := &fasthttp.Client{MaxConnsPerHost: 4096, MaxIdleConnDuration: 30 * time.Second}
-			uri := "http://" + listener.Addr().String() + "/health"
-			b.Cleanup(func() {
-				client.CloseIdleConnections()
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if err := selected.Shutdown(ctx, server); err != nil {
-					b.Errorf("shutdown: %v", err)
+		for _, parallelism := range []int{1, 4, 16} {
+			parallelism := parallelism
+			b.Run(fmt.Sprintf("%s/parallelism_%d", backend.name, parallelism), func(b *testing.B) {
+				app := httpx.New()
+				app.GET("/health", func(ctx *httpx.Context) error { return ctx.NoContent(204) })
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					b.Fatal(err)
 				}
-				select {
-				case err := <-serveErr:
-					if err != nil {
-						b.Errorf("serve: %v", err)
+				server := &fasthttp.Server{Handler: app.Handler()}
+				selected := backend.new()
+				serveErr := make(chan error, 1)
+				go func() { serveErr <- selected.Serve(server, listener) }()
+				client := &fasthttp.Client{MaxConnsPerHost: 4096, MaxIdleConnDuration: 30 * time.Second}
+				uri := "http://" + listener.Addr().String() + "/health"
+				b.Cleanup(func() {
+					client.CloseIdleConnections()
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if err := selected.Shutdown(ctx, server); err != nil {
+						b.Errorf("shutdown: %v", err)
 					}
-				case <-ctx.Done():
-					b.Errorf("serve did not stop: %v", ctx.Err())
-				}
-			})
-			b.ReportAllocs()
-			b.ResetTimer()
-			b.RunParallel(func(pb *testing.PB) {
-				req := fasthttp.AcquireRequest()
-				resp := fasthttp.AcquireResponse()
-				defer fasthttp.ReleaseRequest(req)
-				defer fasthttp.ReleaseResponse(resp)
-				req.SetRequestURI(uri)
-				for pb.Next() {
-					resp.Reset()
-					if err := client.DoTimeout(req, resp, 5*time.Second); err != nil {
-						b.Errorf("request failed: %v", err)
-						return
+					select {
+					case err := <-serveErr:
+						if err != nil {
+							b.Errorf("serve: %v", err)
+						}
+					case <-ctx.Done():
+						b.Errorf("serve did not stop: %v", ctx.Err())
 					}
-				}
+				})
+				b.SetParallelism(parallelism)
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					req := fasthttp.AcquireRequest()
+					resp := fasthttp.AcquireResponse()
+					defer fasthttp.ReleaseRequest(req)
+					defer fasthttp.ReleaseResponse(resp)
+					req.SetRequestURI(uri)
+					for pb.Next() {
+						resp.Reset()
+						if err := client.DoTimeout(req, resp, 5*time.Second); err != nil {
+							b.Errorf("request failed: %v", err)
+							return
+						}
+					}
+				})
+				b.StopTimer()
 			})
-			b.StopTimer()
-		})
+		}
 	}
 }

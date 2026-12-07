@@ -17,8 +17,11 @@ go test ./httpx -run '^$' -bench 'Benchmark(Handler|BareFasthttp|FrameworkNoCont
 # End-to-end TCP, keep-alive, one benchmark caller.
 go test ./httpx/transport -run '^$' -bench '^BenchmarkHTTPTransport$' -benchtime=2s -benchmem -count=5
 
-# End-to-end TCP with parallel callers and several scheduler widths.
+# End-to-end TCP with 2, 8, and 32 parallel caller goroutines per P.
 go test ./httpx/transport -run '^$' -bench '^BenchmarkHTTPTransportParallel$' -benchtime=3s -benchmem -count=5 -cpu=1,2,4
+
+# CPU, block, and mutex profiles for equivalent sequential static-route tests.
+make bench-http-profile
 
 # Buffered uploads (64 KiB/1 MiB) and 1 MiB streaming request bodies.
 go test ./httpx/transport -run '^$' -bench '^BenchmarkHTTPUpload$' -benchtime=2s -benchmem -count=5
@@ -29,8 +32,9 @@ go test -run '^$' -bench=. -benchmem ./...
 
 The socket benchmarks compare bare fasthttp and the framework's static 204 and
 JSON handlers over the Standard and Reactor transports. The parallel benchmark
-measures concurrent clients. These are localhost TCP microbenchmarks, not
-production load tests. Upload benchmarks currently cover only single-client,
+measures 2, 8, and 32 concurrent caller goroutines per P (selected by its
+parallelism factor). These are localhost TCP microbenchmarks, not production
+load tests. Upload benchmarks currently cover only single-client,
 64 KiB/1 MiB localhost bodies; they do not cover production-scale uploads,
 concurrent streaming, slow readers/writers, TLS, cross-host network latency,
 or p50/p95/p99 distributions. Use a dedicated load tool and deployment-like
@@ -110,3 +114,55 @@ The HTTP microbenchmarks separate a bare fasthttp handler from framework route
 dispatch. They do not include socket I/O, TLS, client concurrency, or the
 transport backend. Keep them as diagnostics for framework overhead, not as
 end-to-end throughput claims.
+
+
+## Reactor profiling findings (2026-12-07)
+
+The parallel benchmark now varies caller concurrency independently from
+GOMAXPROCS. On the two-P container, three 4-second runs produced these median
+static 204 results:
+
+| Caller goroutines | Standard | Reactor | Reactor delta |
+|---:|---:|---:|---:|
+| 2 (parallelism 1) | 19.28 us/op | 13.44 us/op | 30% faster |
+| 8 (parallelism 4) | 17.12 us/op | 12.86 us/op | 25% faster |
+| 32 (parallelism 16) | 12.15 us/op | 12.61 us/op | 4% slower |
+
+This is a repeatable favorable region for Reactor on this specific two-P
+localhost setup, not a general win. A scheduler-width sweep showed Reactor at
+about 161 us/op with `-cpu=1` and parallelism 1, versus Standard at 22 us/op;
+with `-cpu=4`, Reactor was 15.4 us/op versus Standard at 11.1 us/op for that
+same factor. The container exposes two processors, so `-cpu=4` is oversubscribed,
+but the one-P regression is still a significant portability/scaling warning.
+
+CPU profiles for sequential static requests were dominated by kernel syscalls
+on both implementations (about 72% of Reactor samples and 85% of Standard
+samples in these runs). Reactor's profile additionally shows the adapter path
+through `netpoll.Connection.Write`/`flush` and `sendmsg`; `ServeConn` is still
+called synchronously from Netpoll's request callback. The block profile shows
+the callback's `ServeConn` waiting in `netpoll.Connection.Read` / `waitRead`
+while a keep-alive connection waits for its next request. In other words, the
+current adapter is not a fully asynchronous HTTP engine: a Netpoll callback
+worker remains occupied for the lifetime of each active keep-alive connection.
+
+Changing Netpoll's global runner from its default gopool to goroutine-per-callback
+was also measured experimentally; it did not improve the sequential benchmark.
+The library-level global runner is not a safe per-App tuning point, so the
+framework will not mutate it to chase this result.
+
+### Engineering decision
+
+- Keep Standard as the default.
+- Keep Reactor explicitly experimental; do not describe it as generally faster.
+- Reactor may be worth a separately documented opt-in for some concurrent,
+  Linux, two-P workloads, but the crossover depends heavily on scheduler width
+  and caller concurrency.
+- Do not attempt micro-optimizations around `ServeConn` and claim this is now a
+  native event-driven HTTP server. A meaningful next step would require an
+  adapter that lets fasthttp's protocol parser consume asynchronous netpoll
+  buffers without blocking one callback worker per keep-alive connection, or
+  an explicit decision to use a different HTTP engine. That is a larger
+  architectural change and needs its own prototype and benchmark gate.
+- Before any default change, test connection churn, many mostly-idle keep-alive
+  clients, TLS, slow readers/writers, uploads, RSS, goroutine count, and tail
+  latency on machines with more than one CPU quota.
