@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,18 +31,26 @@ import (
 	"time"
 
 	"github.com/aisearchkit/framework/httpx/transport"
+	cloudwegoPool "github.com/cloudwego/gopkg/concurrency/gopool"
+	"github.com/cloudwego/netpoll"
 	"github.com/valyala/fasthttp"
 )
 
 type config struct {
-	backend     string
-	connections []int
-	hold        time.Duration
-	churn       int
-	requests    int
-	concurrency int
-	uploadSize  int
-	tls         bool
+	backend              string
+	connections          []int
+	hold                 time.Duration
+	churn                int
+	requests             int
+	concurrency          int
+	uploadSize           int
+	tls                  bool
+	heapProfile          string
+	netpollBufferSize    int
+	netpollLinkBufferCap int
+	netpollRunner        string
+	netpollPollers       int
+	netpollWorkers       int
 }
 
 type snapshot struct {
@@ -100,7 +109,44 @@ func main() {
 	flag.IntVar(&cfg.concurrency, "concurrency", 64, "concurrent request/upload clients")
 	flag.IntVar(&cfg.uploadSize, "upload-size", 1<<20, "streaming upload bytes per request")
 	flag.BoolVar(&cfg.tls, "tls", true, "also run the request workload over TLS")
+	flag.StringVar(&cfg.heapProfile, "heap-profile", "", "write a heap profile after the idle-connection snapshot")
+	flag.IntVar(&cfg.netpollBufferSize, "netpoll-buffer-size", 0, "set Netpoll initial per-connection buffer size in this isolated process")
+	flag.IntVar(&cfg.netpollLinkBufferCap, "netpoll-link-buffer-cap", 0, "set Netpoll minimum LinkBuffer node capacity")
+	flag.StringVar(&cfg.netpollRunner, "netpoll-runner", "default", "Netpoll callback runner: default, goroutine, or cloudwego")
+	flag.IntVar(&cfg.netpollPollers, "netpoll-pollers", 0, "set the Netpoll poller count in this isolated process")
+	flag.IntVar(&cfg.netpollWorkers, "netpoll-workers", 0, "worker count for the experimental fixed callback runner")
 	flag.Parse()
+	if cfg.netpollRunner != "default" && cfg.netpollRunner != "goroutine" && cfg.netpollRunner != "cloudwego" && cfg.netpollRunner != "fixed" {
+		fatalf("netpoll-runner must be default, goroutine, cloudwego, or fixed")
+	}
+	if cfg.netpollRunner == "fixed" && cfg.netpollWorkers < 1 {
+		fatalf("netpoll-workers must be positive with the fixed runner")
+	}
+	if cfg.netpollBufferSize > 0 || cfg.netpollLinkBufferCap > 0 || cfg.netpollRunner != "default" || cfg.netpollPollers > 0 {
+		config := netpoll.Config{LoadBalance: -1, PollerNum: cfg.netpollPollers}
+		if cfg.netpollBufferSize > 0 {
+			linkBufferCap := cfg.netpollLinkBufferCap
+			if linkBufferCap <= 0 {
+				linkBufferCap = cfg.netpollBufferSize
+			}
+			if err := transport.ConfigureNetpollBuffers(cfg.netpollBufferSize, linkBufferCap); err != nil {
+				fatalf("configure netpoll buffers: %v", err)
+			}
+		} else if cfg.netpollLinkBufferCap > 0 {
+			fatalf("netpoll-link-buffer-cap requires netpoll-buffer-size")
+		}
+		switch cfg.netpollRunner {
+		case "goroutine":
+			config.Runner = func(_ context.Context, task func()) { go task() }
+		case "cloudwego":
+			config.Runner = cloudwegoPool.CtxGo
+		case "fixed":
+			config.Runner = newFixedNetpollRunner(cfg.netpollWorkers, cfg.netpollWorkers*256)
+		}
+		if err := netpoll.Configure(config); err != nil {
+			fatalf("configure netpoll: %v", err)
+		}
+	}
 	for _, raw := range strings.Split(sizes, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
 		if err != nil || n < 1 {
@@ -163,6 +209,14 @@ func run(cfg config) (report, error) {
 		}
 		// Allow connection workers and allocator activity to settle before sampling.
 		time.Sleep(250 * time.Millisecond)
+		if cfg.heapProfile != "" && n == cfg.connections[len(cfg.connections)-1] {
+			runtime.GC()
+			if err := writeHeapProfile(cfg.heapProfile); err != nil {
+				closeAll(conns)
+				shutdown()
+				return out, fmt.Errorf("write heap profile: %w", err)
+			}
+		}
 		current := takeSnapshot(cfg.backend, n)
 		current.HeapDelta = int64(current.HeapAlloc) - int64(base.HeapAlloc)
 		current.RSSDelta = int64(current.RSS) - int64(base.RSS)
@@ -488,3 +542,42 @@ func selfSignedCertificate() (tls.Certificate, error) {
 }
 
 func fatalf(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...); os.Exit(1) }
+
+func writeHeapProfile(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if err := pprof.WriteHeapProfile(f); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func newFixedNetpollRunner(workers, queueSize int) func(context.Context, func()) {
+	queue := make(chan func(), queueSize)
+	for i := 0; i < workers; i++ {
+		go func() {
+			for task := range queue {
+				runNetpollTask(task)
+			}
+		}()
+	}
+	return func(_ context.Context, task func()) {
+		select {
+		case queue <- task:
+		default:
+			go runNetpollTask(task)
+		}
+	}
+}
+
+func runNetpollTask(task func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			fmt.Fprintf(os.Stderr, "netpoll callback panic: %v\n", recovered)
+		}
+	}()
+	task()
+}

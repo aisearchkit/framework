@@ -41,6 +41,20 @@ func BenchmarkHTTPTransport(b *testing.B) {
 			},
 		},
 		{
+			name: "response_64KiB",
+			new: func() fasthttp.RequestHandler {
+				body := make([]byte, 64<<10)
+				return func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyRaw(body) }
+			},
+		},
+		{
+			name: "response_1MiB",
+			new: func() fasthttp.RequestHandler {
+				body := make([]byte, 1<<20)
+				return func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyRaw(body) }
+			},
+		},
+		{
 			name: "framework_static_204",
 			new: func() fasthttp.RequestHandler {
 				app := httpx.New()

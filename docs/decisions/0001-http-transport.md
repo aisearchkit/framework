@@ -28,7 +28,9 @@ Keep the transport boundary accepting `*fasthttp.Server` and `net.Listener`:
   incremental HTTP/1.x connection state machine. It consumes only bytes
   currently available from `netpoll.Reader`, preserves incomplete request
   bytes per connection, parses complete requests with fasthttp's public
-  `Request.ReadLimitBody`, invokes the existing `fasthttp.RequestHandler`, and
+  `RequestHeader.Read` plus `Request.ContinueReadBody` (reading bodies directly
+  from Netpoll when possible), invokes the existing `fasthttp.RequestHandler`,
+  and
   serializes responses through Netpoll's writer.
 - Idle Keep-Alive connections return from `OnRequest`; they do not keep a
   blocked `ServeConn` goroutine alive.
