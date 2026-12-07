@@ -1,0 +1,70 @@
+name: transport-performance
+
+on:
+  schedule:
+    # Daily at 03:20 UTC. Scheduled workflows run from the default branch.
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: transport-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: Standard vs Reactor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOMAXPROCS: '2'
+      CONNECTIONS: '512,1024,4096'
+      RUNS: '3'
+      HOLD: '3s'
+      CHURN: '500'
+      REQUESTS: '5000'
+      CONCURRENCY: '64'
+      UPLOAD_SIZE: '262144'
+      TLS: 'false'
+      OUT_DIR: artifacts/transport-performance
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Record runner metadata
+        run: |
+          mkdir -p "$OUT_DIR"
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "runner=$RUNNER_NAME"
+            echo "go=$(go version)"
+            echo "uname=$(uname -a)"
+            echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+            echo "gomaxprocs=$GOMAXPROCS"
+          } | tee "$OUT_DIR/environment.txt"
+      - name: Run isolated transport stress comparison
+        run: ./scripts/transport-stress.sh
+      - name: Generate comparison report
+        if: always()
+        run: |
+          if [[ -f "$OUT_DIR/standard.json" && -f "$OUT_DIR/reactor.json" ]]; then
+            python3 scripts/compare-transport-results.py \
+              "$OUT_DIR/standard.json" "$OUT_DIR/reactor.json" \
+              "$OUT_DIR/comparison.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Stress run did not produce both backend result files.' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload raw data and comparison
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-performance-${{ github.run_id }}
+          path: artifacts/transport-performance/
+          if-no-files-found: warn
+          retention-days: 30
