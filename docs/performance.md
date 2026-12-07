@@ -515,8 +515,10 @@ experiment and is not installed as a framework default.
 #### Final 4096-connection stress A/B
 
 Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254, two visible Ps,
-`GOMAXPROCS=2`, Netpoll `BufferSize=4096` and `LinkBufferCap=1024`. Standard and
-Reactor ran in separate processes with 4,096 idle Keep-Alive connections,
+`GOMAXPROCS=2`, Netpoll buffer settings were later found not to be explicitly passed by the
+stress wrapper in this historical run; the library defaults (8 KiB initial
+buffer / 4 KiB LinkBuffer node minimum) were in effect. Standard and Reactor
+ran in separate processes with 4,096 idle Keep-Alive connections,
 5-second hold, 10,000 requests, 64 concurrent clients, no TLS, and two runs.
 No churn was included in this particular run to isolate steady-state request
 throughput; a separate three-run sweep with 1,000 churn cycles is retained
@@ -539,8 +541,9 @@ about 0.13 s for Standard and 0.15 s for Reactor at 4,096 idle connections.
 
 #### Latest transport microbenchmarks
 
-Medians of three localhost runs (`-benchtime=2s -count=3 -cpu=2`, Netpoll
-4 KiB initial buffer / 1 KiB LinkBuffer node minimum):
+Medians of three localhost runs (`-benchtime=2s -count=3 -cpu=2`). The
+benchmark did not set buffer overrides, so Netpoll library defaults (8 KiB
+initial buffer / 4 KiB LinkBuffer node minimum) were in effect:
 
 | Workload | Standard | Reactor | Observation |
 |---|---:|---:|---|
@@ -636,8 +639,9 @@ CloudWeGo pool, and bounded fixed-worker pools) and larger Netpoll initial
 buffers were also tested in isolated processes; none produced a sufficiently
 consistent end-to-end gain to justify changing the production runner or
 buffer defaults. Fixed worker pools are especially risky because request-body
-reads can block while waiting for fragmented input. The current Netpoll runner
-and 4 KiB / 1 KiB buffer configuration are retained.
+reads can block while waiting for fragmented input. The default Netpoll runner and then-default library buffer settings were
+retained at that stage; later profiling found that the stress harness had not
+actually applied the intended buffer overrides.
 
 Acceptance remains unchanged: low idle goroutine count and lower idle memory
 are met; general HTTP throughput and p95/p99 parity are not. The next useful
@@ -645,3 +649,87 @@ architectural target is reducing Netpoll's per-event task/runner allocation
 and scheduling overhead, followed by the 64 KiB body-read path. Do not change
 the Standard default until independent-process stress shows no meaningful
 throughput or tail-latency regression.
+
+### Daily HTML curves and profiling artifacts
+
+The scheduled `transport-performance` workflow produces a downloadable,
+self-contained `index.html` with inline SVG curves comparing Standard and
+Reactor at 512, 1,024, and 4,096 idle connections. It plots throughput, p50,
+p95, p99, HeapAlloc, RSS, and goroutines, with an exact-value table and run
+history. No CDN, external fonts, JavaScript chart library, or network access is
+required to view it. The report and raw process JSON are retained as a 90-day
+Actions artifact; daily JSON snapshots are persisted on `performance-data`.
+
+The same workflow captures CPU, heap, block, and mutex profiles for Standard
+and Reactor in separate benchmark processes. `scripts/profile-transport.sh`
+creates pprof files, symbolized top/raw reports, pprof call-graph SVGs, and
+self-contained SVG flame graphs. To reproduce locally:
+
+```sh
+BENCHTIME=30s ./scripts/profile-transport.sh
+```
+
+Open `artifacts/transport-profiles/{standard,reactor}.{cpu,mem,block,mutex}.flamegraph.svg`
+in a browser. For interactive pprof exploration, use the `.pprof` files with
+`go tool pprof -http=:0 <profile>` (or provide the matching test binary).
+
+
+### Memory and scheduler correction pass (2026-12-07)
+
+A follow-up audit found a measurement/configuration mismatch: the earlier
+stress workflow documented 4 KiB / 1 KiB Netpoll buffers, but its environment
+did not pass those values to `transportstress`. The actual Netpoll defaults
+were 8 KiB initial buffers and 4 KiB LinkBuffer nodes. The stress script now
+passes 1 KiB / 1 KiB explicitly, and Reactor applies those as its defaults
+when the application has not supplied a custom configuration. The setting is
+process-global inside Netpoll, so the exported configuration function remains
+the supported override and must be called before starting Reactor servers.
+
+The heap profile at 4,096 idle connections showed the previous large-buffer
+configuration retaining about 74.9 MiB in-use heap in the combined client/server
+process. `dirtmake.Bytes` (Netpoll LinkBuffer allocation) accounted for 46.8 MiB
+(62.5%); per-client `bufio.Reader` allocations accounted for 15.1 MiB. With
+1 KiB / 1 KiB buffers, a new isolated idle snapshot measured about 36.4 MiB
+in-use heap. The request context is also now returned to the Reactor-wide
+`sync.Pool` after each completed request instead of being pinned to every idle
+connection.
+
+Three independent process runs per backend and connection scale, with 3 s
+idle hold, 500 churn cycles, 5,000 requests, concurrency 64, and no TLS, gave
+these medians with 1 KiB / 1 KiB buffers:
+
+| Metric | 512 connections | 1,024 connections | 4,096 connections |
+|---|---:|---:|---:|
+| Standard throughput | 45.12k req/s | 49.74k req/s | 49.35k req/s |
+| Reactor throughput | 36.98k req/s | 41.82k req/s | 45.22k req/s |
+| Reactor throughput delta | -18.0% | -15.9% | -8.4% |
+| Standard HeapAlloc delta | 7.80 MiB | 15.61 MiB | 62.40 MiB |
+| Reactor HeapAlloc delta | 4.81 MiB | 9.69 MiB | 38.24 MiB |
+| Reactor HeapAlloc delta vs Standard | -38.4% | -37.9% | -38.7% |
+| Reactor goroutine delta | 1 | 1 | 1 |
+
+At 4,096 connections RSS delta was 44.59 MiB for Reactor vs 87.50 MiB for
+Standard (-49.0%). Reactor p95 was still 16.9% higher and p99 35.5% higher.
+At 1,024 connections p95 was 54.3% higher and p99 20.9% higher. No request
+errors occurred. This is a meaningful idle-memory improvement, but not
+performance parity.
+
+Additional experiments were rejected: two Netpoll pollers sharply worsened
+throughput and p99; disabling CloudWeGo's worker pool reduced allocations from
+2 to 1 per request but was slower; reading every buffered body directly via
+`Connection.Read` regressed 64 KiB upload throughput; and a 64 KiB body
+`bufio.Reader` did not improve the 64 KiB upload case. The retained 64 KiB
+buffered-upload microbenchmark remains roughly 50% slower on Reactor than
+Standard. Do not describe the upload path as optimized.
+
+Current microbenchmarks after returning RequestCtx to the shared pool still
+show Reactor ahead for the factor-4 parallel request case (about 12.8 us/op vs
+15.2 us/op), but 64 KiB buffered upload remains about 62 us/op vs 40.5 us/op
+for Standard. The isolated 64-client load test still shows a throughput and
+p95/p99 regression. Standard remains the default.
+
+The Netpoll dependency is still present in this experimental implementation.
+The next architectural milestone is to replace the dependency with an owned
+Linux epoll event loop and scheduler, then implement and validate other OS
+pollers or an explicit Standard fallback. That work is not complete and must
+not be represented as a finished, Netpoll-independent Reactor.

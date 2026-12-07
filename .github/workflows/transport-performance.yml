@@ -16,7 +16,7 @@ jobs:
   compare:
     name: Standard vs Reactor
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       GOMAXPROCS: '2'
       CONNECTIONS: '512,1024,4096'
@@ -27,6 +27,8 @@ jobs:
       CONCURRENCY: '64'
       UPLOAD_SIZE: '262144'
       TLS: 'false'
+      NETPOLL_BUFFER_SIZE: '1024'
+      NETPOLL_LINK_BUFFER_CAP: '1024'
       OUT_DIR: artifacts/transport-performance
     steps:
       - name: Checkout source
@@ -62,7 +64,7 @@ jobs:
           } | tee "$OUT_DIR/environment.txt"
       - name: Run isolated transport stress comparison
         run: ./scripts/transport-stress.sh
-      - name: Generate Markdown, HTML charts, and trend snapshot
+      - name: Generate Markdown, HTML curves, and trend snapshot
         if: always()
         run: |
           if [[ -f "$OUT_DIR/standard.json" && -f "$OUT_DIR/reactor.json" ]]; then
@@ -79,6 +81,13 @@ jobs:
             echo 'Stress run did not produce both backend result files.' | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+      - name: Capture CPU, heap, block and mutex flame graphs
+        if: always()
+        env:
+          OUT_DIR: artifacts/transport-profiles
+          BENCHTIME: 10s
+          PARALLELISM: '4'
+        run: ./scripts/profile-transport.sh
       - name: Persist trend history
         if: always() && hashFiles('artifacts/transport-performance/snapshot.json') != ''
         working-directory: performance-history
@@ -90,11 +99,11 @@ jobs:
             git commit -m "perf: record transport benchmark $GITHUB_RUN_ID"
             git push origin HEAD:performance-data
           fi
-      - name: Upload HTML report and raw data
+      - name: Upload HTML report, flame graphs and raw data
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: transport-performance-${{ github.run_id }}
-          path: artifacts/transport-performance/
+          path: artifacts/
           if-no-files-found: warn
           retention-days: 90

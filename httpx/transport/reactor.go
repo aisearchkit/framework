@@ -86,7 +86,6 @@ type reactorConnState struct {
 	headerScan     int
 	mu             sync.Mutex
 	callbackState  atomic.Int32
-	requestCtx     atomic.Pointer[fasthttp.RequestCtx]
 	timer          *time.Timer
 	timerMode      int
 	counted        bool
@@ -180,6 +179,9 @@ func (r *Reactor) Serve(server *fasthttp.Server, listener net.Listener) error {
 	// Standard rather than being silently approximated by the native engine.
 	if requiresStandardTransport(server) {
 		return r.serveFallback(server, listener)
+	}
+	if err := configureDefaultNetpollBuffers(); err != nil {
+		return err
 	}
 	pollListener, err := netpoll.ConvertListener(listener)
 	if err != nil || pollListener == nil {
@@ -483,7 +485,7 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 			state.expectContinue = true
 		}
 
-		ctx := r.acquireRequestContext(server, conn, state)
+		ctx := r.acquireRequestContext(server, conn)
 		state.input.Reset(state.pending[:headerBytes])
 		headerReader := acquireNativeReader(&state.input)
 		err := ctx.Request.Header.Read(headerReader)
@@ -532,6 +534,7 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 		}
 
 		shouldClose, serveErr := r.serveParsedRequest(server, conn, state, ctx)
+		r.releaseRequestContext(server, ctx)
 		if serveErr != nil {
 			_ = conn.Close()
 			return serveErr
@@ -557,9 +560,6 @@ func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn netpoll.Conne
 	shouldClose, err := r.serveNativeRequest(server, conn, ctx, closeAfterResponse, &state.writer)
 	if err != nil {
 		return true, err
-	}
-	if len(ctx.Request.Body()) > 64<<10 || len(ctx.Response.Body()) > 64<<10 || ctx.Response.IsBodyStream() {
-		r.releaseConnectionRequestContext(server, state)
 	}
 	state.requests++
 	state.expectContinue = false
@@ -630,30 +630,17 @@ func containsExpectHeader(header []byte) bool {
 	return false
 }
 
-func (r *Reactor) acquireRequestContext(server *fasthttp.Server, conn netpoll.Connection, state *reactorConnState) *fasthttp.RequestCtx {
-	ctx := state.requestCtx.Load()
-	if ctx == nil {
-		if pooled := r.ctxPool.Get(); pooled != nil {
-			ctx = pooled.(*fasthttp.RequestCtx)
-		} else {
-			ctx = &fasthttp.RequestCtx{}
-		}
-		if !state.requestCtx.CompareAndSwap(nil, ctx) {
-			r.releaseRequestContext(server, ctx)
-			ctx = state.requestCtx.Load()
-		}
+func (r *Reactor) acquireRequestContext(server *fasthttp.Server, conn netpoll.Connection) *fasthttp.RequestCtx {
+	var ctx *fasthttp.RequestCtx
+	if pooled := r.ctxPool.Get(); pooled != nil {
+		ctx = pooled.(*fasthttp.RequestCtx)
+	} else {
+		ctx = &fasthttp.RequestCtx{}
 	}
 	ctx.Request.Reset()
 	ctx.Response.Reset()
 	ctx.Init2(conn, server.Logger, server.ReduceMemoryUsage)
 	return ctx
-}
-
-func (r *Reactor) releaseConnectionRequestContext(server *fasthttp.Server, state *reactorConnState) {
-	ctx := state.requestCtx.Swap(nil)
-	if ctx != nil {
-		r.releaseRequestContext(server, ctx)
-	}
 }
 
 const (
@@ -663,33 +650,24 @@ const (
 
 // Netpoll serializes OnRequest callbacks per connection. A two-bit state is
 // therefore sufficient: active and disconnected. The CAS rejects callbacks
-// after disconnect, while the disconnect bit defers RequestCtx recycling
-// until an already-running callback exits.
+// after disconnect. RequestCtx objects are returned to the pool after each
+// completed request rather than being retained for the lifetime of a socket.
 func (s *reactorConnState) beginRequestCallback() bool {
 	return s.callbackState.CompareAndSwap(0, reactorCallbackActive)
 }
 
-func (r *Reactor) markDisconnected(server *fasthttp.Server, state *reactorConnState) {
-	previous := state.callbackState.Or(reactorCallbackDisconnected)
-	if previous&reactorCallbackActive == 0 {
-		if ctx := state.requestCtx.Swap(nil); ctx != nil {
-			r.releaseRequestContext(server, ctx)
-		}
-	}
+func (r *Reactor) markDisconnected(_ *fasthttp.Server, state *reactorConnState) {
+	state.callbackState.Or(reactorCallbackDisconnected)
 }
 
-func (r *Reactor) endRequestCallback(server *fasthttp.Server, state *reactorConnState) {
-	if state.callbackState.Add(-reactorCallbackActive) == reactorCallbackDisconnected {
-		if ctx := state.requestCtx.Swap(nil); ctx != nil {
-			r.releaseRequestContext(server, ctx)
-		}
-	}
+func (r *Reactor) endRequestCallback(_ *fasthttp.Server, state *reactorConnState) {
+	state.callbackState.Add(-reactorCallbackActive)
 }
 
 func (r *Reactor) releaseRequestContext(server *fasthttp.Server, ctx *fasthttp.RequestCtx) {
 	ctx.Request.Reset()
 	ctx.Response.Reset()
-	// Detach the connection before returning the context to the bounded pool.
+	// Detach the connection before returning the context to the shared pool.
 	ctx.Init2(nil, server.Logger, server.ReduceMemoryUsage)
 	r.ctxPool.Put(ctx)
 }
