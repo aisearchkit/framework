@@ -71,7 +71,6 @@ type Loop struct {
 	batchBudget  time.Duration
 	workerQueues []chan *Conn
 	workerBusy   []atomic.Bool
-	stopWorkers  chan struct{}
 	queueDepth   int
 	nextWorker   atomic.Uint64
 	pendingMu    sync.Mutex
@@ -175,7 +174,7 @@ func New(workers int) (*Loop, error) {
 	}
 	return &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, batchSize: batchSize, batchBudget: batchBudget, workerQueues: workerQueues,
-		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth, stopWorkers: make(chan struct{}),
+		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth,
 		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
@@ -215,7 +214,14 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	err := l.dispatch()
 	l.shutdown()
 	l.acceptWG.Wait()
-	close(l.stopWorkers)
+	for _, queue := range l.workerQueues {
+		// Wake idle workers without putting a select on their steady-state
+		// receive path. Busy workers observe l.closed after their current task.
+		select {
+		case queue <- nil:
+		default:
+		}
+	}
 	l.workersWG.Wait()
 	close(l.serveDone)
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
@@ -502,13 +508,8 @@ func (l *Loop) worker(index int, queue <-chan *Conn) {
 		if l.closed.Load() {
 			return
 		}
-		var first *Conn
-		select {
-		case <-l.stopWorkers:
-			return
-		case first = <-queue:
-		}
-		if l.closed.Load() {
+		first := <-queue
+		if first == nil || l.closed.Load() {
 			return
 		}
 		l.workerBusy[index].Store(true)
@@ -516,15 +517,17 @@ func (l *Loop) worker(index int, queue <-chan *Conn) {
 		l.processWorkerConn(first)
 		stop := false
 		for n := 1; n < l.batchSize && time.Now().Before(batchDeadline) && !l.closed.Load(); n++ {
-			select {
-			case <-l.stopWorkers:
-				stop = true
-				n = l.batchSize
-			case next := <-queue:
-				l.processWorkerConn(next)
-			default:
-				n = l.batchSize
+			// This worker is the queue's only receiver, so a positive len is a
+			// stable indication that the following receive will not block.
+			if len(queue) == 0 {
+				break
 			}
+			next := <-queue
+			if next == nil || l.closed.Load() {
+				stop = true
+				break
+			}
+			l.processWorkerConn(next)
 		}
 		l.workerBusy[index].Store(false)
 		if stop || l.closed.Load() {
