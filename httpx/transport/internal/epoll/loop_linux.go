@@ -462,31 +462,41 @@ func (l *Loop) schedule(c *Conn) {
 // worker counts as one unit even when its channel is empty, so a long-running
 // handler does not attract more work while another worker is idle.
 func (l *Loop) enqueueLeastLoaded(c *Conn) bool {
-	start := int(l.nextWorker.Add(1)-1) % len(l.workerQueues)
-	best := -1
-	bestLoad := int(^uint(0) >> 1)
-	for offset := 0; offset < len(l.workerQueues); offset++ {
-		index := (start + offset) % len(l.workerQueues)
-		load := len(l.workerQueues[index])
+	count := len(l.workerQueues)
+	start := int(l.nextWorker.Add(1)-1) % count
+	second := (start + 1) % count
+	load := func(index int) int {
+		value := len(l.workerQueues[index])
 		if l.workerBusy[index].Load() {
-			load++
+			value++
 		}
-		if load < bestLoad {
-			best, bestLoad = index, load
-		}
+		return value
 	}
-	if best < 0 {
-		return false
+
+	// The two-choice policy avoids scanning every shard on the hot path while
+	// still steering work away from a busy worker. A rotating start prevents
+	// fixed-pair bias; the full scan remains a saturation fallback.
+	firstLoad, secondLoad := load(start), load(second)
+	best, alternate := start, second
+	if secondLoad < firstLoad {
+		best, alternate = second, start
 	}
 	select {
 	case l.workerQueues[best] <- c:
 		return true
 	default:
-		// Queue occupancy may change between the load sample and send. Try
-		// the remaining shards in rotating order rather than overflowing early.
 	}
-	for offset := 1; offset < len(l.workerQueues); offset++ {
-		index := (best + offset) % len(l.workerQueues)
+	select {
+	case l.workerQueues[alternate] <- c:
+		return true
+	default:
+	}
+
+	for offset := 2; offset < count; offset++ {
+		index := (start + offset) % count
+		if index == best || index == alternate {
+			continue
+		}
 		select {
 		case l.workerQueues[index] <- c:
 			return true
