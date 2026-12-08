@@ -54,13 +54,25 @@ type Handler func(*Conn) error
 // retain buffered bytes and returns true only when a worker task is ready.
 type ReadyHandler func(*Conn) bool
 
-// Loop owns one epoll instance, one event dispatcher, and a bounded worker
-// pool. Read readiness is coalesced per connection: at most one queued/running
-// handler task exists for a connection, regardless of the number of EPOLLIN
-// notifications received while it is active.
-type Loop struct {
+// poller owns an epoll instance and its accepted/registered connections.
+// Each connection belongs to exactly one poller for its entire lifetime.
+type poller struct {
 	epfd         int
 	wakefd       int
+	accepted     chan net.Conn
+	connsMu      sync.RWMutex
+	conns        map[int]*Conn
+	readyMu      sync.Mutex
+	readyPending []*Conn
+	readyBatch   []*Conn
+	wakePending  bool
+}
+
+// Loop owns a set of independent epoll dispatchers and a bounded shared worker
+// pool. Readiness is checked by the owning dispatcher before work is enqueued.
+type Loop struct {
+	pollers      []*poller
+	nextPoller   atomic.Uint64
 	lifecycleMu  sync.RWMutex
 	listener     net.Listener
 	handler      Handler
@@ -78,18 +90,12 @@ type Loop struct {
 	pending      []*Conn
 	pendingHead  int
 	pendingCount atomic.Int64
-	accepted     chan net.Conn
-	connsMu      sync.RWMutex
-	conns        map[int]*Conn
 	closed       atomic.Bool
 	serveDone    chan struct{}
 	workersWG    sync.WaitGroup
+	dispatchWG   sync.WaitGroup
 	acceptWG     sync.WaitGroup
 	closeOnce    sync.Once
-	writeMu      sync.Mutex
-	readyPending []*Conn
-	readyBatch   []*Conn
-	wakePending  bool
 	serveError   error
 }
 
@@ -100,6 +106,7 @@ type connTraceContext struct{ ctx context.Context }
 
 type Conn struct {
 	loop                         *Loop
+	poller                       *poller
 	netConn                      net.Conn
 	fd                           int
 	mu                           sync.Mutex
@@ -131,14 +138,25 @@ type Conn struct {
 // New creates a native event loop. A worker count of zero selects a modest
 // CPU-scaled default; callers may set a limit to control active handler work.
 func New(workers int) (*Loop, error) {
-	fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if err != nil {
-		return nil, fmt.Errorf("epoll create: %w", err)
-	}
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0) * 4
 		if workers < 4 {
 			workers = 4
+		}
+	}
+	pollerCount := runtime.GOMAXPROCS(0)
+	if pollerCount < 1 {
+		pollerCount = 1
+	}
+	if pollerCount > 4 {
+		pollerCount = 4
+	}
+	if pollerCount > workers {
+		pollerCount = workers
+	}
+	if configured := os.Getenv("FRAMEWORK_EPOLL_POLLERS"); configured != "" {
+		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= workers {
+			pollerCount = parsed
 		}
 	}
 	batchSize := 2
@@ -153,16 +171,6 @@ func New(workers int) (*Loop, error) {
 			batchBudget = time.Duration(parsed) * time.Microsecond
 		}
 	}
-	wakefd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
-	if err != nil {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("epoll eventfd: %w", err)
-	}
-	if err := unix.EpollCtl(fd, unix.EPOLL_CTL_ADD, wakefd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(wakefd)}); err != nil {
-		_ = unix.Close(wakefd)
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("epoll register eventfd: %w", err)
-	}
 	queueDepth := 8
 	if configured := os.Getenv("FRAMEWORK_EPOLL_QUEUE_DEPTH"); configured != "" {
 		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 1024 {
@@ -173,13 +181,55 @@ func New(workers int) (*Loop, error) {
 	for i := range workerQueues {
 		workerQueues[i] = make(chan *Conn, queueDepth)
 	}
+	pollers := make([]*poller, 0, pollerCount)
+	for i := 0; i < pollerCount; i++ {
+		fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+		if err != nil {
+			closePollers(pollers)
+			return nil, fmt.Errorf("epoll create: %w", err)
+		}
+		wakefd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
+		if err != nil {
+			_ = unix.Close(fd)
+			closePollers(pollers)
+			return nil, fmt.Errorf("epoll eventfd: %w", err)
+		}
+		if err := unix.EpollCtl(fd, unix.EPOLL_CTL_ADD, wakefd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(wakefd)}); err != nil {
+			_ = unix.Close(wakefd)
+			_ = unix.Close(fd)
+			closePollers(pollers)
+			return nil, fmt.Errorf("epoll register eventfd: %w", err)
+		}
+		pollers = append(pollers, &poller{
+			epfd: fd, wakefd: wakefd, accepted: make(chan net.Conn, workers*4),
+			conns: make(map[int]*Conn), readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
+		})
+	}
 	return &Loop{
-		epfd: fd, wakefd: wakefd, workers: workers, batchSize: batchSize, batchBudget: batchBudget, workerQueues: workerQueues,
+		pollers: pollers, workers: workers, batchSize: batchSize, batchBudget: batchBudget, workerQueues: workerQueues,
 		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth, stopWorkers: make(chan struct{}),
-		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
-		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
 	}, nil
+}
+
+func drainAccepted(p *poller) {
+	for {
+		select {
+		case pending := <-p.accepted:
+			if pending != nil {
+				_ = pending.Close()
+			}
+		default:
+			return
+		}
+	}
+}
+
+func closePollers(pollers []*poller) {
+	for _, p := range pollers {
+		_ = unix.Close(p.epfd)
+		_ = unix.Close(p.wakefd)
+	}
 }
 
 // Serve blocks until the listener is closed or a permanent poller error occurs.
@@ -212,11 +262,31 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
-	err := l.dispatch()
+	dispatchErr := make(chan error, len(l.pollers))
+	for _, p := range l.pollers {
+		l.dispatchWG.Add(1)
+		go func(p *poller) {
+			defer l.dispatchWG.Done()
+			dispatchErr <- l.dispatch(p)
+		}(p)
+	}
+	err := <-dispatchErr
 	l.shutdown()
+	l.dispatchWG.Wait()
 	l.acceptWG.Wait()
 	close(l.stopWorkers)
 	l.workersWG.Wait()
+	for _, p := range l.pollers {
+		drainAccepted(p)
+		p.readyMu.Lock()
+		for i := range p.readyPending {
+			p.readyPending[i] = nil
+		}
+		p.readyPending = p.readyPending[:0]
+		p.readyMu.Unlock()
+		_ = unix.Close(p.epfd)
+		_ = unix.Close(p.wakefd)
+	}
 	close(l.serveDone)
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
 		return nil
@@ -241,11 +311,17 @@ func (l *Loop) acceptLoop() {
 			time.Sleep(time.Millisecond)
 			continue
 		}
+		if l.closed.Load() {
+			_ = conn.Close()
+			return
+		}
+		index := int(l.nextPoller.Add(1)-1) % len(l.pollers)
+		p := l.pollers[index]
 		select {
-		case l.accepted <- conn:
+		case p.accepted <- conn:
 			var one [8]byte
 			one[0] = 1
-			_, _ = unix.Write(l.wakefd, one[:])
+			_, _ = unix.Write(p.wakefd, one[:])
 		case <-l.serveDone:
 			_ = conn.Close()
 			return
@@ -253,11 +329,11 @@ func (l *Loop) acceptLoop() {
 	}
 }
 
-func (l *Loop) dispatch() error {
+func (l *Loop) dispatch(p *poller) error {
 	events := make([]unix.EpollEvent, 256)
 	for !l.closed.Load() {
-		l.registerAccepted()
-		n, err := unix.EpollWait(l.epfd, events, 100)
+		l.registerAccepted(p)
+		n, err := unix.EpollWait(p.epfd, events, 100)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
@@ -266,20 +342,20 @@ func (l *Loop) dispatch() error {
 		}
 		for i := 0; i < n; i++ {
 			fd := int(events[i].Fd)
-			if fd == l.wakefd {
+			if fd == p.wakefd {
 				var counter [8]byte
 				for {
-					if _, err := unix.Read(l.wakefd, counter[:]); err != nil {
+					if _, err := unix.Read(p.wakefd, counter[:]); err != nil {
 						break
 					}
 				}
-				l.registerAccepted()
-				l.drainPendingTasks()
+				l.registerAccepted(p)
+				l.drainPendingTasks(p)
 				continue
 			}
-			l.connsMu.RLock()
-			conn := l.conns[fd]
-			l.connsMu.RUnlock()
+			p.connsMu.RLock()
+			conn := p.conns[fd]
+			p.connsMu.RUnlock()
 			if conn == nil {
 				continue
 			}
@@ -320,45 +396,57 @@ func (l *Loop) dispatch() error {
 	return nil
 }
 
-func (l *Loop) registerAccepted() {
+func (l *Loop) registerAccepted(p *poller) {
 	for {
 		select {
-		case nc := <-l.accepted:
+		case nc := <-p.accepted:
 			if nc == nil {
 				return
 			}
+			l.lifecycleMu.RLock()
+			if l.closed.Load() {
+				l.lifecycleMu.RUnlock()
+				_ = nc.Close()
+				continue
+			}
 			sc, ok := nc.(syscall.Conn)
 			if !ok {
+				l.lifecycleMu.RUnlock()
 				_ = nc.Close()
 				continue
 			}
 			raw, err := sc.SyscallConn()
 			if err != nil {
+				l.lifecycleMu.RUnlock()
 				_ = nc.Close()
 				continue
 			}
 			fd := -1
 			if err = raw.Control(func(v uintptr) { fd = int(v) }); err != nil || fd < 0 {
+				l.lifecycleMu.RUnlock()
 				_ = nc.Close()
 				continue
 			}
-			c := &Conn{loop: l, netConn: nc, fd: fd, input: make([]byte, 0, defaultReadBuffer), wake: make(chan struct{}, 1)}
+			c := &Conn{loop: l, poller: p, netConn: nc, fd: fd, input: make([]byte, 0, defaultReadBuffer), wake: make(chan struct{}, 1)}
 			c.cond = sync.NewCond(&c.mu)
 			ev := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP, Fd: int32(fd)}
-			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
+			if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
+				l.lifecycleMu.RUnlock()
 				_ = nc.Close()
 				continue
 			}
-			l.connsMu.Lock()
+			p.connsMu.Lock()
 			c.registered = true
-			l.conns[fd] = c
-			l.connsMu.Unlock()
+			p.conns[fd] = c
+			p.connsMu.Unlock()
 			if l.onAccept != nil {
 				if err := l.onAccept(c); err != nil {
+					l.lifecycleMu.RUnlock()
 					_ = c.Close()
 					continue
 				}
 			}
+			l.lifecycleMu.RUnlock()
 		default:
 			return
 		}
@@ -798,12 +886,12 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 	}
 	if events == 0 {
 		if c.registered {
-			_ = unix.EpollCtl(c.loop.epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
+			_ = unix.EpollCtl(c.poller.epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
 			c.registered = false
 		}
 		return nil
 	}
-	if err := unix.EpollCtl(c.loop.epfd, op, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
+	if err := unix.EpollCtl(c.poller.epfd, op, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
 		return err
 	}
 	c.registered = true
@@ -816,7 +904,7 @@ func (c *Conn) markReadClosed() {
 	c.mu.Lock()
 	c.closeAfterWrite = true
 	if c.registered {
-		_ = unix.EpollCtl(c.loop.epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
+		_ = unix.EpollCtl(c.poller.epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
 		c.registered = false
 	}
 	c.mu.Unlock()
@@ -967,19 +1055,42 @@ func (c *Conn) writeReady() error {
 }
 
 func (l *Loop) queueReady(c *Conn) {
-	if c == nil || c.closed.Load() {
+	if c == nil || c.closed.Load() || c.poller == nil {
 		return
 	}
-	l.writeMu.Lock()
-	l.readyPending = append(l.readyPending, c)
-	signal := !l.wakePending
-	l.wakePending = true
-	l.writeMu.Unlock()
+	p := c.poller
+	p.readyMu.Lock()
+	p.readyPending = append(p.readyPending, c)
+	signal := !p.wakePending
+	p.wakePending = true
+	p.readyMu.Unlock()
 	if signal {
 		var one [8]byte
 		one[0] = 1
-		_, _ = unix.Write(l.wakefd, one[:])
+		_, _ = unix.Write(p.wakefd, one[:])
 	}
+}
+
+func (l *Loop) drainPendingTasks(p *poller) {
+	p.readyMu.Lock()
+	readyBatch := p.readyBatch[:0]
+	readyBatch = append(readyBatch, p.readyPending...)
+	for i := range p.readyPending {
+		p.readyPending[i] = nil
+	}
+	p.readyPending = p.readyPending[:0]
+	p.readyBatch = readyBatch
+	p.wakePending = false
+	p.readyMu.Unlock()
+	for _, c := range readyBatch {
+		l.dispatchReady(c)
+	}
+	p.readyMu.Lock()
+	for i := range p.readyBatch {
+		p.readyBatch[i] = nil
+	}
+	p.readyBatch = p.readyBatch[:0]
+	p.readyMu.Unlock()
 }
 
 func (l *Loop) dispatchReady(c *Conn) {
@@ -997,28 +1108,6 @@ func (l *Loop) dispatchReady(c *Conn) {
 	if c.ReadError() != nil && !c.closePendingOutput() {
 		_ = c.Close()
 	}
-}
-
-func (l *Loop) drainPendingTasks() {
-	l.writeMu.Lock()
-	readyBatch := l.readyBatch[:0]
-	readyBatch = append(readyBatch, l.readyPending...)
-	for i := range l.readyPending {
-		l.readyPending[i] = nil
-	}
-	l.readyPending = l.readyPending[:0]
-	l.readyBatch = readyBatch
-	l.wakePending = false
-	l.writeMu.Unlock()
-	for _, c := range readyBatch {
-		l.dispatchReady(c)
-	}
-	l.writeMu.Lock()
-	for i := range l.readyBatch {
-		l.readyBatch[i] = nil
-	}
-	l.readyBatch = l.readyBatch[:0]
-	l.writeMu.Unlock()
 }
 
 func (c *Conn) closePendingOutput() bool {
@@ -1102,12 +1191,17 @@ func (c *Conn) Close() error {
 }
 
 func (l *Loop) remove(c *Conn) {
-	l.connsMu.Lock()
-	if l.conns[c.fd] == c {
-		delete(l.conns, c.fd)
+	p := c.poller
+	if p == nil {
+		c.setReadError(net.ErrClosed)
+		return
 	}
-	l.connsMu.Unlock()
-	_ = unix.EpollCtl(l.epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
+	p.connsMu.Lock()
+	if p.conns[c.fd] == c {
+		delete(p.conns, c.fd)
+	}
+	p.connsMu.Unlock()
+	_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
 	c.setReadError(net.ErrClosed)
 }
 
@@ -1124,23 +1218,29 @@ func (l *Loop) Shutdown(ctx context.Context) error {
 
 func (l *Loop) shutdown() {
 	l.closeOnce.Do(func() {
+		l.lifecycleMu.Lock()
 		l.closed.Store(true)
-		l.lifecycleMu.RLock()
 		listener := l.listener
-		l.lifecycleMu.RUnlock()
+		l.lifecycleMu.Unlock()
 		if listener != nil {
 			_ = listener.Close()
 		}
-		l.connsMu.RLock()
-		all := make([]*Conn, 0, len(l.conns))
-		for _, c := range l.conns {
-			all = append(all, c)
+		all := make([]*Conn, 0)
+		for _, p := range l.pollers {
+			p.connsMu.RLock()
+			for _, c := range p.conns {
+				all = append(all, c)
+			}
+			p.connsMu.RUnlock()
 		}
-		l.connsMu.RUnlock()
 		for _, c := range all {
 			_ = c.Close()
 		}
-		_ = unix.Close(l.epfd)
-		_ = unix.Close(l.wakefd)
+		for _, p := range l.pollers {
+			var one [8]byte
+			one[0] = 1
+			_, _ = unix.Write(p.wakefd, one[:])
+		}
+
 	})
 }

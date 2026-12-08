@@ -17,6 +17,78 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestLoopDistributesConnectionsAcrossPollers(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_POLLERS", "2")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loop.pollers) != 2 {
+		t.Fatalf("poller count = %d, want 2", len(loop.pollers))
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			var input [8]byte
+			n, err := c.Read(input[:])
+			if err != nil {
+				return err
+			}
+			_, err = c.Write(input[:n])
+			return err
+		})
+	}()
+
+	const clients = 16
+	conns := make([]net.Conn, 0, clients)
+	for i := 0; i < clients; i++ {
+		client, dialErr := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+		if dialErr != nil {
+			t.Fatalf("dial client %d: %v", i, dialErr)
+		}
+		conns = append(conns, client)
+	}
+	defer func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	}()
+	for i, conn := range conns {
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatalf("write client %d: %v", i, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var response [1]byte
+		if _, err := io.ReadFull(conn, response[:]); err != nil {
+			t.Fatalf("read client %d: %v", i, err)
+		}
+		if response[0] != 'x' {
+			t.Fatalf("client %d response = %q, want x", i, response)
+		}
+	}
+
+	for i, p := range loop.pollers {
+		p.connsMu.RLock()
+		count := len(p.conns)
+		p.connsMu.RUnlock()
+		if count == 0 {
+			t.Errorf("poller %d registered no connections", i)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -400,8 +472,10 @@ func TestWorkerQueuesShardDispatchAndPromoteOverflowFairly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = unix.Close(loop.epfd)
-		_ = unix.Close(loop.wakefd)
+		for _, p := range loop.pollers {
+			_ = unix.Close(p.epfd)
+			_ = unix.Close(p.wakefd)
+		}
 	}()
 
 	for i := 0; i < 8; i++ {
