@@ -462,43 +462,31 @@ func (l *Loop) schedule(c *Conn) {
 // worker counts as one unit even when its channel is empty, so a long-running
 // handler does not attract more work while another worker is idle.
 func (l *Loop) enqueueLeastLoaded(c *Conn) bool {
-	n := len(l.workerQueues)
-	if n == 0 {
+	start := int(l.nextWorker.Add(1)-1) % len(l.workerQueues)
+	best := -1
+	bestLoad := int(^uint(0) >> 1)
+	for offset := 0; offset < len(l.workerQueues); offset++ {
+		index := (start + offset) % len(l.workerQueues)
+		load := len(l.workerQueues[index])
+		if l.workerBusy[index].Load() {
+			load++
+		}
+		if load < bestLoad {
+			best, bestLoad = index, load
+		}
+	}
+	if best < 0 {
 		return false
 	}
-	ticket := l.nextWorker.Add(1) - 1
-	first := int(ticket % uint64(n))
-	second := int((ticket*5 + ticket/uint64(n) + 1) % uint64(n))
-	if second == first {
-		second = (second + 1) % n
-	}
-	load := func(index int) int {
-		value := len(l.workerQueues[index])
-		if l.workerBusy[index].Load() {
-			value++
-		}
-		return value
-	}
-	if load(second) < load(first) {
-		first, second = second, first
-	}
 	select {
-	case l.workerQueues[first] <- c:
+	case l.workerQueues[best] <- c:
 		return true
 	default:
+		// Queue occupancy may change between the load sample and send. Try
+		// the remaining shards in rotating order rather than overflowing early.
 	}
-	select {
-	case l.workerQueues[second] <- c:
-		return true
-	default:
-	}
-	// Both sampled queues may have filled after their load snapshots. Scan
-	// the remaining shards only on this saturated path before overflowing.
-	for offset := 1; offset < n; offset++ {
-		index := (first + offset) % n
-		if index == second {
-			continue
-		}
+	for offset := 1; offset < len(l.workerQueues); offset++ {
+		index := (best + offset) % len(l.workerQueues)
 		select {
 		case l.workerQueues[index] <- c:
 			return true
