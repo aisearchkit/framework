@@ -85,6 +85,8 @@ type reactorConnState struct {
 	pending        []byte
 	headerEnd      int
 	headerScan     int
+	readyFrame     int
+	readyHeaderEnd int
 	mu             sync.Mutex
 	timer          *time.Timer
 	timerMode      int

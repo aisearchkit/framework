@@ -118,6 +118,8 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	if state == nil || state.rejected {
 		return false
 	}
+	state.readyFrame = 0
+	state.readyHeaderEnd = -1
 	fresh := conn.TakeBuffered()
 	if len(state.pending) == 0 {
 		state.pending = fresh
@@ -174,6 +176,8 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 		}
 		return false
 	}
+	state.readyFrame = frame
+	state.readyHeaderEnd = headerEnd
 	if state.traceTask != nil {
 		trace.Log(state.traceCtx, "epoll.queue", "frame-complete")
 		trace.Log(state.traceCtx, "dispatcher-worker", "enqueued")
@@ -205,9 +209,14 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 	}
 
 	for len(state.pending) > 0 {
-		frameRegion := startTraceRegion("reactor.request.frame-validation")
-		frame, complete, headerEnd, frameErr := requestFrameLength(state.pending, maxBody)
-		endTraceRegion(frameRegion)
+		frame, complete, headerEnd, frameErr := state.readyFrame, state.readyFrame > 0, state.readyHeaderEnd, error(nil)
+		state.readyFrame = 0
+		state.readyHeaderEnd = -1
+		if !complete {
+			frameRegion := startTraceRegion("reactor.request.frame-validation")
+			frame, complete, headerEnd, frameErr = requestFrameLength(state.pending, maxBody)
+			endTraceRegion(frameRegion)
+		}
 		if headerEnd >= 0 {
 			state.headerEnd = headerEnd
 			state.headerScan = headerEnd + 4
