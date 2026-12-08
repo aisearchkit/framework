@@ -59,41 +59,38 @@ type ReadyHandler func(*Conn) bool
 // handler task exists for a connection, regardless of the number of EPOLLIN
 // notifications received while it is active.
 type Loop struct {
-	epfd             int
-	wakefd           int
-	lifecycleMu      sync.RWMutex
-	listener         net.Listener
-	handler          Handler
-	ready            ReadyHandler
-	onAccept         func(*Conn) error
-	workers          int
-	batchSize        int
-	batchBudget      time.Duration
-	workerQueues     []chan *Conn
-	workerBusy       []atomic.Bool
-	stopWorkers      chan struct{}
-	queueDepth       int
-	nextWorker       atomic.Uint64
-	pendingMu        sync.Mutex
-	pending          []*Conn
-	pendingHead      int
-	pendingCount     atomic.Int64
-	accepted         chan net.Conn
-	connsMu          sync.RWMutex
-	conns            map[int]*Conn
-	closed           atomic.Bool
-	serveDone        chan struct{}
-	workersWG        sync.WaitGroup
-	acceptWG         sync.WaitGroup
-	closeOnce        sync.Once
-	writeMu          sync.Mutex
-	readyPending     []*Conn
-	readyBatch       []*Conn
-	wakePending      bool
-	pendingWrites    []*Conn
-	writeBatch       []*Conn
-	writeWakePending bool
-	serveError       error
+	epfd         int
+	wakefd       int
+	lifecycleMu  sync.RWMutex
+	listener     net.Listener
+	handler      Handler
+	ready        ReadyHandler
+	onAccept     func(*Conn) error
+	workers      int
+	batchSize    int
+	batchBudget  time.Duration
+	workerQueues []chan *Conn
+	workerBusy   []atomic.Bool
+	stopWorkers  chan struct{}
+	queueDepth   int
+	nextWorker   atomic.Uint64
+	pendingMu    sync.Mutex
+	pending      []*Conn
+	pendingHead  int
+	pendingCount atomic.Int64
+	accepted     chan net.Conn
+	connsMu      sync.RWMutex
+	conns        map[int]*Conn
+	closed       atomic.Bool
+	serveDone    chan struct{}
+	workersWG    sync.WaitGroup
+	acceptWG     sync.WaitGroup
+	closeOnce    sync.Once
+	writeMu      sync.Mutex
+	readyPending []*Conn
+	readyBatch   []*Conn
+	wakePending  bool
+	serveError   error
 }
 
 // Conn is a socket registered in its Loop. The event dispatcher owns socket
@@ -121,7 +118,6 @@ type Conn struct {
 	writeTimer                   *time.Timer
 	clearWriteDeadlineAfterDrain bool
 	writeArmed                   bool
-	writeQueued                  bool // protected by mu; queued for dispatcher-side write attempt
 	registered                   bool
 	closeAfterWrite              bool
 	closed                       atomic.Bool
@@ -182,7 +178,6 @@ func New(workers int) (*Loop, error) {
 		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth, stopWorkers: make(chan struct{}),
 		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
-		pendingWrites: make([]*Conn, 0, workers*4), writeBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
 	}, nil
 }
@@ -280,7 +275,6 @@ func (l *Loop) dispatch() error {
 				}
 				l.registerAccepted()
 				l.drainPendingTasks()
-				l.drainPendingWrites()
 				continue
 			}
 			l.connsMu.RLock()
@@ -760,19 +754,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	endTraceRegion(lockWait)
 	lockHold := startTraceRegion("epoll.output.mutex-held")
+	defer func() { endTraceRegion(lockHold); c.mu.Unlock() }()
 	if c.closed.Load() {
-		endTraceRegion(lockHold)
-		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
 	if !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline) {
-		endTraceRegion(lockHold)
-		c.mu.Unlock()
 		return 0, os.ErrDeadlineExceeded
 	}
 	if total > maxQueuedWriteBytes-c.writeBytes {
-		endTraceRegion(lockHold)
-		c.mu.Unlock()
 		return 0, errors.New("epoll: output queue limit exceeded")
 	}
 	appendRegion := startTraceRegion("epoll.output.append-copy")
@@ -783,14 +772,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeBytes += total
 	c.armWriteTimerLocked()
-	queueWrite := !c.writeArmed && !c.writeQueued
-	if queueWrite {
-		c.writeQueued = true
-	}
-	endTraceRegion(lockHold)
-	c.mu.Unlock()
-	if queueWrite {
-		c.loop.queueWrite(c)
+	if !c.writeArmed {
+		armRegion := startTraceRegion("epoll.output.epoll-ctl-mod")
+		if err := c.modifyEventsLocked(true); err != nil {
+			endTraceRegion(armRegion)
+			return 0, err
+		}
+		endTraceRegion(armRegion)
+		c.writeArmed = true
 	}
 	return total, nil
 }
@@ -991,55 +980,6 @@ func (l *Loop) queueReady(c *Conn) {
 		one[0] = 1
 		_, _ = unix.Write(l.wakefd, one[:])
 	}
-}
-
-// queueWrite coalesces worker output into one eventfd wakeup. The dispatcher
-// attempts a nonblocking write before enabling EPOLLOUT, avoiding two epoll_ctl
-// operations for responses that fit in the socket send buffer.
-func (l *Loop) queueWrite(c *Conn) {
-	if c == nil || c.closed.Load() {
-		return
-	}
-	l.writeMu.Lock()
-	l.pendingWrites = append(l.pendingWrites, c)
-	signal := !l.writeWakePending
-	l.writeWakePending = true
-	l.writeMu.Unlock()
-	if signal {
-		var one [8]byte
-		one[0] = 1
-		_, _ = unix.Write(l.wakefd, one[:])
-	}
-}
-
-func (l *Loop) drainPendingWrites() {
-	l.writeMu.Lock()
-	batch := l.writeBatch[:0]
-	batch = append(batch, l.pendingWrites...)
-	for i := range l.pendingWrites {
-		l.pendingWrites[i] = nil
-	}
-	l.pendingWrites = l.pendingWrites[:0]
-	l.writeBatch = batch
-	l.writeWakePending = false
-	l.writeMu.Unlock()
-	for _, c := range batch {
-		c.mu.Lock()
-		c.writeQueued = false
-		pending := !c.closed.Load() && c.writeBytes > 0 && !c.writeArmed
-		c.mu.Unlock()
-		if pending {
-			if err := c.writeReady(); err != nil {
-				_ = c.Close()
-			}
-		}
-	}
-	l.writeMu.Lock()
-	for i := range l.writeBatch {
-		l.writeBatch[i] = nil
-	}
-	l.writeBatch = l.writeBatch[:0]
-	l.writeMu.Unlock()
 }
 
 func (l *Loop) dispatchReady(c *Conn) {
