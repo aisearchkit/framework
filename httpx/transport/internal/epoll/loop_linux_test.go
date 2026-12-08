@@ -330,6 +330,115 @@ func TestReadyHandlerDefersWorkerUntilFrameComplete(t *testing.T) {
 	}
 }
 
+func TestWriteDirectFastPathAvoidsEPOLLOUT(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			var request [8]byte
+			c.ReadAvailable(request[:])
+			if _, err := c.Write([]byte("direct")); err != nil {
+				return err
+			}
+			c.mu.Lock()
+			armed, queued := c.writeArmed, c.writeBytes
+			c.mu.Unlock()
+			if armed || queued != 0 {
+				return fmt.Errorf("direct write unexpectedly queued: armed=%v bytes=%d", armed, queued)
+			}
+			return nil
+		})
+	}()
+
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "go"); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len("direct"))
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "direct" {
+		t.Fatalf("response = %q, want direct", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteBackpressureFallsBackToEPOLLOUT(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("b"), 8<<20)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithOnAccept(listener, func(c *Conn) error {
+			return unix.SetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+		}, func(c *Conn) error {
+			var request [8]byte
+			c.ReadAvailable(request[:])
+			if _, err := c.Write(payload); err != nil {
+				return err
+			}
+			c.mu.Lock()
+			armed, queued := c.writeArmed, c.writeBytes
+			c.mu.Unlock()
+			if !armed || queued == 0 {
+				return fmt.Errorf("backpressured write did not queue remainder: armed=%v bytes=%d", armed, queued)
+			}
+			return nil
+		})
+	}()
+
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "go"); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatalf("read backpressured response: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("backpressured response was corrupted")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOutputQueueCanAppendWhileDispatcherWrites(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
