@@ -394,8 +394,58 @@ func TestOutputQueueCanAppendWhileDispatcherWrites(t *testing.T) {
 	}
 }
 
+func TestWorkerQueuesShardDispatchAndPromoteOverflowFairly(t *testing.T) {
+	loop, err := New(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = unix.Close(loop.epfd)
+		_ = unix.Close(loop.wakefd)
+	}()
+
+	for i := 0; i < 8; i++ {
+		loop.schedule(&Conn{loop: loop})
+	}
+	for i, queue := range loop.workerQueues {
+		if got := len(queue); got != 2 {
+			t.Fatalf("worker queue %d has %d tasks, want 2", i, got)
+		}
+	}
+
+	for i := 8; i < loop.workers*loop.queueDepth; i++ {
+		loop.schedule(&Conn{loop: loop})
+	}
+	if got := loop.pendingCount.Load(); got != 0 {
+		t.Fatalf("pending tasks after filling worker queues = %d, want 0", got)
+	}
+	overflow := &Conn{loop: loop}
+	loop.schedule(overflow)
+	if got := loop.pendingCount.Load(); got != 1 {
+		t.Fatalf("pending tasks after queue saturation = %d, want 1", got)
+	}
+
+	<-loop.workerQueues[0]
+	loop.promotePending()
+	if got := loop.pendingCount.Load(); got != 0 {
+		t.Fatalf("pending tasks after freeing one slot = %d, want 0", got)
+	}
+	found := false
+	for _, queue := range loop.workerQueues {
+		for len(queue) > 0 {
+			if <-queue == overflow {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("overflow task was not promoted to an available worker queue")
+	}
+}
+
 func TestWorkerBatchDispatchesConcurrentConnections(t *testing.T) {
 	t.Setenv("FRAMEWORK_EPOLL_BATCH", "2")
+	t.Setenv("FRAMEWORK_EPOLL_QUEUE_DEPTH", "8")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +456,9 @@ func TestWorkerBatchDispatchesConcurrentConnections(t *testing.T) {
 	}
 	if loop.batchSize != 2 {
 		t.Fatalf("worker batch size = %d, want 2", loop.batchSize)
+	}
+	if loop.queueDepth != 8 {
+		t.Fatalf("worker queue depth = %d, want 8", loop.queueDepth)
 	}
 	served := make(chan error, 1)
 	go func() {

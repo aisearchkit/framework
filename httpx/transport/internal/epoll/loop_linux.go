@@ -69,7 +69,11 @@ type Loop struct {
 	workers      int
 	batchSize    int
 	batchBudget  time.Duration
-	jobs         chan *Conn
+	workerQueues []chan *Conn
+	workerBusy   []atomic.Bool
+	stopWorkers  chan struct{}
+	queueDepth   int
+	nextWorker   atomic.Uint64
 	pendingMu    sync.Mutex
 	pending      []*Conn
 	pendingHead  int
@@ -159,8 +163,19 @@ func New(workers int) (*Loop, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("epoll register eventfd: %w", err)
 	}
+	queueDepth := 8
+	if configured := os.Getenv("FRAMEWORK_EPOLL_QUEUE_DEPTH"); configured != "" {
+		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 1024 {
+			queueDepth = parsed
+		}
+	}
+	workerQueues := make([]chan *Conn, workers)
+	for i := range workerQueues {
+		workerQueues[i] = make(chan *Conn, queueDepth)
+	}
 	return &Loop{
-		epfd: fd, wakefd: wakefd, workers: workers, batchSize: batchSize, batchBudget: batchBudget, jobs: make(chan *Conn, workers*16),
+		epfd: fd, wakefd: wakefd, workers: workers, batchSize: batchSize, batchBudget: batchBudget, workerQueues: workerQueues,
+		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth, stopWorkers: make(chan struct{}),
 		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
@@ -193,14 +208,14 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	l.lifecycleMu.Unlock()
 	for i := 0; i < l.workers; i++ {
 		l.workersWG.Add(1)
-		go l.worker()
+		go l.worker(i, l.workerQueues[i])
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
 	err := l.dispatch()
 	l.shutdown()
 	l.acceptWG.Wait()
-	close(l.jobs)
+	close(l.stopWorkers)
 	l.workersWG.Wait()
 	close(l.serveDone)
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
@@ -422,43 +437,98 @@ func (l *Loop) readReady(c *Conn) error {
 }
 
 func (l *Loop) schedule(c *Conn) {
-	if c.closed.Load() || !c.scheduled.CompareAndSwap(false, true) {
+	if c.closed.Load() || l.closed.Load() || !c.scheduled.CompareAndSwap(false, true) {
 		return
 	}
 	traceCtx := c.currentTraceContext()
-	select {
-	case l.jobs <- c:
-		if traceCtx != nil {
-			trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
+	if l.pendingCount.Load() == 0 {
+		if l.enqueueLeastLoaded(c) {
+			if traceCtx != nil {
+				trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
+			}
+			return
 		}
-	default:
-		if traceCtx != nil {
-			trace.Log(traceCtx, "epoll.queue", "overflow-enqueued")
-		}
-		// Preserve the scheduled bit: this connection is now owned by the
-		// overflow queue and will be promoted by a worker as capacity opens.
-		l.pendingMu.Lock()
-		l.pending = append(l.pending, c)
-		l.pendingCount.Add(1)
-		l.pendingMu.Unlock()
+	}
+	l.pendingMu.Lock()
+	l.pending = append(l.pending, c)
+	l.pendingCount.Add(1)
+	l.pendingMu.Unlock()
+	if traceCtx != nil {
+		trace.Log(traceCtx, "epoll.queue", "overflow-enqueued")
 	}
 }
 
-func (l *Loop) worker() {
+// enqueueLeastLoaded directs a task to the least-loaded worker shard. A busy
+// worker counts as one unit even when its channel is empty, so a long-running
+// handler does not attract more work while another worker is idle.
+func (l *Loop) enqueueLeastLoaded(c *Conn) bool {
+	start := int(l.nextWorker.Add(1)-1) % len(l.workerQueues)
+	best := -1
+	bestLoad := int(^uint(0) >> 1)
+	for offset := 0; offset < len(l.workerQueues); offset++ {
+		index := (start + offset) % len(l.workerQueues)
+		load := len(l.workerQueues[index])
+		if l.workerBusy[index].Load() {
+			load++
+		}
+		if load < bestLoad {
+			best, bestLoad = index, load
+		}
+	}
+	if best < 0 {
+		return false
+	}
+	select {
+	case l.workerQueues[best] <- c:
+		return true
+	default:
+		// Queue occupancy may change between the load sample and send. Try
+		// the remaining shards in rotating order rather than overflowing early.
+	}
+	for offset := 1; offset < len(l.workerQueues); offset++ {
+		index := (best + offset) % len(l.workerQueues)
+		select {
+		case l.workerQueues[index] <- c:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+func (l *Loop) worker(index int, queue <-chan *Conn) {
 	defer l.workersWG.Done()
-	for first := range l.jobs {
+	for {
+		if l.closed.Load() {
+			return
+		}
+		var first *Conn
+		select {
+		case <-l.stopWorkers:
+			return
+		case first = <-queue:
+		}
+		if l.closed.Load() {
+			return
+		}
+		l.workerBusy[index].Store(true)
 		batchDeadline := time.Now().Add(l.batchBudget)
 		l.processWorkerConn(first)
-		for n := 1; n < l.batchSize && time.Now().Before(batchDeadline); n++ {
+		stop := false
+		for n := 1; n < l.batchSize && time.Now().Before(batchDeadline) && !l.closed.Load(); n++ {
 			select {
-			case next, ok := <-l.jobs:
-				if !ok {
-					return
-				}
+			case <-l.stopWorkers:
+				stop = true
+				n = l.batchSize
+			case next := <-queue:
 				l.processWorkerConn(next)
 			default:
 				n = l.batchSize
 			}
+		}
+		l.workerBusy[index].Store(false)
+		if stop || l.closed.Load() {
+			return
 		}
 	}
 }
@@ -497,32 +567,39 @@ func (l *Loop) processWorkerConn(c *Conn) {
 }
 
 func (l *Loop) promotePending() {
-	if l.pendingCount.Load() == 0 {
+	if l.closed.Load() || l.pendingCount.Load() == 0 {
 		return
 	}
 	l.pendingMu.Lock()
 	defer l.pendingMu.Unlock()
+	if l.closed.Load() {
+		return
+	}
 	for l.pendingHead < len(l.pending) {
 		c := l.pending[l.pendingHead]
-		select {
-		case l.jobs <- c:
-			if traceCtx := c.currentTraceContext(); traceCtx != nil {
-				trace.Log(traceCtx, "epoll.queue", "overflow-promoted")
-			}
+		if c == nil || c.closed.Load() {
 			l.pending[l.pendingHead] = nil
 			l.pendingHead++
 			l.pendingCount.Add(-1)
-			if l.pendingHead > 1024 && l.pendingHead*2 >= len(l.pending) {
-				l.pending = append(l.pending[:0], l.pending[l.pendingHead:]...)
-				l.pendingHead = 0
-			}
-			return
-		default:
-			return
+			continue
 		}
+		if !l.enqueueLeastLoaded(c) {
+			break
+		}
+		if traceCtx := c.currentTraceContext(); traceCtx != nil {
+			trace.Log(traceCtx, "epoll.queue", "overflow-promoted")
+		}
+		l.pending[l.pendingHead] = nil
+		l.pendingHead++
+		l.pendingCount.Add(-1)
 	}
-	l.pending = l.pending[:0]
-	l.pendingHead = 0
+	if l.pendingHead == len(l.pending) {
+		l.pending = l.pending[:0]
+		l.pendingHead = 0
+	} else if l.pendingHead > 1024 && l.pendingHead*2 >= len(l.pending) {
+		l.pending = append(l.pending[:0], l.pending[l.pendingHead:]...)
+		l.pendingHead = 0
+	}
 }
 
 // SetTraceContext associates an optional runtime-trace task with this connection.

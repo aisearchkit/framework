@@ -29,7 +29,7 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	if maxBody <= 0 {
 		maxBody = fasthttp.DefaultMaxRequestBodySize
 	}
-	workers := runtime.GOMAXPROCS(0) * 8
+	workers := runtime.GOMAXPROCS(0) * 4
 	if workers < 4 {
 		workers = 4
 	}

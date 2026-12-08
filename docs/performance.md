@@ -836,8 +836,9 @@ sharding on a genuinely multi-core saturated host before adding it back.
 
 The scheduler and response path were then adjusted:
 
-- The bounded worker job queue is now 16 entries per worker instead of 4, so
-  ordinary bursts do not fall into the overflow queue as quickly.
+- Worker dispatch now uses one bounded queue per worker instead of a shared
+  jobs channel. The default queue depth is 8 per worker; saturation falls back
+  to a FIFO overflow queue that is promoted into the least-loaded shard.
 - A pending-count atomic fast path avoids taking `pendingMu` after every task
   when there is no overflow backlog.
 - `Conn.Read` condition broadcasts occur only when a compatibility reader is
@@ -869,9 +870,10 @@ buffered uploads, no TLS. Results are medians:
 
 The performance gate remains failed. The 4,096-connection upload result is near
 parity, but ordinary request throughput and tail latency are not acceptable.
-Worker-count sweeps (8, 16, 32, 64) did not show a stable monotonic benefit;
-16 is retained as the current default for this 2-GOMAXPROCS environment, not as
-a claimed optimum for all machines. Do not merge or switch the default transport.
+Worker-count sweeps did not show a stable monotonic benefit. The later
+per-worker-queue experiment changed the Linux default from 16 to 8 workers for
+GOMAXPROCS=2; this is a measured tuning choice for the tested configuration,
+not a claimed optimum for all machines. Do not switch the default transport.
 
 ## Request-path phase tracing
 
@@ -937,7 +939,7 @@ or reset semantics.
 | RequestCtx lifecycle | `acquireCtx` once per connection; Request/Response Reset between keep-alive requests; `releaseCtx` once on connection exit | `acquireRequestContext` + `Init2` per request; Reset and pool Put after every response | `reactor.requestctx.acquire-init`, `reactor.requestctx.reset-release` |
 | Middleware + handler | `Server.Handler(ctx)` in `serveConnCounted` | Same `Server.Handler(ctx)` call in `serveNativeRequest`; framework middleware is inside that handler | `reactor.middleware-handler` |
 | Response serialization + output | `Response.Write(bw)` into fasthttp's pooled buffered writer, then flush to `net.Conn` | `Response.Write` into pooled native writer, then adapter/output queue; dispatcher drains `EPOLLOUT` | `reactor.response.serialize`, `reactor.response.output-queue`, `epoll.socket-write` |
-| Dispatcher/worker queue | `workerPool.Serve(c)` hands accepted connections to fasthttp workers; the worker owns the blocking connection loop | Dispatcher schedules a connection only after a complete frame; `Loop.schedule` uses the jobs channel or overflow queue, with one scheduled task per connection | `dispatcher-worker` enqueue/start events measure Reactor queue wait; Standard worker-pool scheduling and goroutine runnable delays are visible in its runtime trace timeline |
+| Dispatcher/worker queue | `workerPool.Serve(c)` hands accepted connections to fasthttp workers; the worker owns the blocking connection loop | Dispatcher schedules a connection only after a complete frame; `Loop.schedule` targets one worker-local queue, falling back to a FIFO overflow queue when all shards are full; one scheduled task per connection | `epoll.queue` enqueue/start events measure Reactor shard/overflow wait; Standard worker-pool scheduling and goroutine runnable delays are visible in its runtime trace timeline |
 
 This mapping is intentionally explicit about the body-path difference: the
 Reactor's Content-Length fast path references the frame-owned bytes directly,
@@ -983,9 +985,9 @@ process A/B stress test without `-trace-profile` for acceptance.
 
 The runtime-trace queue instrumentation now distinguishes:
 
-- `jobs-enqueued` -> `worker-started`: time waiting in the buffered jobs channel
+- `jobs-enqueued` -> `worker-started`: time waiting in the selected worker-local queue
 - `overflow-enqueued` -> `overflow-promoted`: time in the overflow slice
-- `overflow-promoted` -> `worker-started`: time in the jobs channel after promotion
+- `overflow-promoted` -> `worker-started`: time in the selected worker-local queue after promotion
 - `worker-started` -> `worker-finished`: worker handler service time
 
 The response path now has separate regions for output mutex wait/hold, append
@@ -1228,3 +1230,67 @@ are separate traced runs, not a controlled comparison. Together they show that
 Go runtime runnable scheduling is a substantial component of pre-handler delay,
 not merely buffered-channel queue accumulation. State-transition metrics are
 collected only in diagnostic traces and are not performance-gate measurements.
+
+
+### Per-worker queues and load-aware dispatch (2026-12-08)
+
+The shared `jobs` channel was replaced with one bounded channel per worker.
+`Loop.schedule` selects a target using the queue length plus a busy-worker
+penalty, starting from a rotating index to break ties. This directs work to a
+specific worker and wakes only that queue's consumer; it avoids waking or
+contending with every worker on a shared receive channel. If the target queue is
+full, the scheduler tries the other shards before appending to the FIFO overflow
+queue. Pending tasks are promoted into the least-loaded available shard. A
+worker processes its first task immediately and uses the existing short
+25-µs/maximum-batch time quantum for any additional local tasks. Per-worker
+queue depth is controlled by `FRAMEWORK_EPOLL_QUEUE_DEPTH` (default 8, range
+1-1024); batch count remains controlled by `FRAMEWORK_EPOLL_BATCH` (default 2),
+and the time quantum by `FRAMEWORK_EPOLL_BATCH_BUDGET_US` (default 25 µs).
+
+The queue architecture was compared directly against commit `91b33a1` (shared
+jobs channel) using three independent process pairs at 4,096 idle connections,
+GOMAXPROCS=2, 16 workers, 64 concurrent clients, 3,000 configured requests,
+300 churn cycles, and 64 KiB buffered uploads. Medians:
+
+| Scheduler | Request req/s | Request p95 | Request p99 |
+|---|---:|---:|---:|
+| Shared channel | 37,095 | 3,209 µs | 4,378 µs |
+| Sharded, load-aware queues (depth 8) | 38,437 | 2,429 µs | 4,938 µs |
+
+The sharded scheduler improved throughput by 3.6% and p95 by 24.3%, but p99
+regressed by 12.8%. This is not a uniformly better result and does not establish
+that queue sharding alone resolves tail latency.
+
+Queue-depth and worker-count sweeps used three independent Standard/Reactor
+process pairs per completed setting. At 16 workers and batch 2, depth 8 was the
+best of the completed depth settings:
+
+| Queue depth | Standard req/s | Reactor req/s | Reactor p95 | Reactor p99 |
+|---:|---:|---:|---:|---:|
+| 4 | 63,040 | 34,935 | 3,064 µs | 5,222 µs |
+| 8 | 60,170 | 38,753 | 2,624 µs | 4,265 µs |
+| 16 | 61,007 | 35,304 | 2,985 µs | 5,042 µs |
+
+At depth 8 and batch 2, 8 workers produced 38.1k req/s, 2.45 ms p95, and
+4.04 ms p99; 16 workers produced 38.8k req/s, 2.62 ms p95, and 4.27 ms p99;
+32 workers regressed to 33.4k req/s, 2.61 ms p95, and 4.55 ms p99. These are
+separate paired runs with host variation; they do not prove a universal worker
+count optimum. A depth-8 batch-1 run brought p95/p99 closer to its Standard
+pair, but request throughput was still 25% lower. Batch 4 regressed throughput
+and tail latency. Larger local batches are not retained.
+
+The default was changed to 8 workers per 2 GOMAXPROCS, queue depth 8, batch 2,
+and a 25-µs time quantum. A final no-override, no-Trace three-pair run verified
+the defaults at 4,096 idle connections:
+
+| Metric | Standard | Reactor | Reactor vs Standard |
+|---|---:|---:|---:|
+| Throughput | 56,056 req/s | 37,568 req/s | -33.0% |
+| p95 | 1,965 µs | 2,892 µs | +47.2% |
+| p99 | 3,879 µs | 5,058 µs | +30.4% |
+
+This confirms that the current sharded worker scheduler still fails all three
+acceptance dimensions. The implementation and tests are retained for review as
+an incremental scheduling experiment, not as a performance-gate pass. Continue
+with Worker wakeup/runnable scheduling and fairness; do not start the 64-KiB
+upload-path refactor until request throughput, p95, and p99 all reach Standard.
