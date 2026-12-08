@@ -23,6 +23,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"runtime/trace"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,26 +32,20 @@ import (
 	"time"
 
 	"github.com/aisearchkit/framework/httpx/transport"
-	cloudwegoPool "github.com/cloudwego/gopkg/concurrency/gopool"
-	"github.com/cloudwego/netpoll"
 	"github.com/valyala/fasthttp"
 )
 
 type config struct {
-	backend              string
-	connections          []int
-	hold                 time.Duration
-	churn                int
-	requests             int
-	concurrency          int
-	uploadSize           int
-	tls                  bool
-	heapProfile          string
-	netpollBufferSize    int
-	netpollLinkBufferCap int
-	netpollRunner        string
-	netpollPollers       int
-	netpollWorkers       int
+	backend      string
+	connections  []int
+	hold         time.Duration
+	churn        int
+	requests     int
+	concurrency  int
+	uploadSize   int
+	tls          bool
+	heapProfile  string
+	traceProfile string
 }
 
 type snapshot struct {
@@ -79,23 +74,26 @@ type latencyResult struct {
 }
 
 type report struct {
-	Backend       string        `json:"backend"`
-	GoVersion     string        `json:"go_version"`
-	GOOS          string        `json:"goos"`
-	GOARCH        string        `json:"goarch"`
-	NumCPU        int           `json:"num_cpu"`
-	GOMAXPROCS    int           `json:"gomaxprocs"`
-	CPUModel      string        `json:"cpu_model"`
-	TLS           bool          `json:"tls"`
-	Idle          []snapshot    `json:"idle_snapshots"`
-	HoldSeconds   float64       `json:"hold_seconds"`
-	ChurnCycles   int           `json:"churn_cycles"`
-	ChurnDuration float64       `json:"churn_duration_seconds"`
-	Latency       latencyResult `json:"latency"`
-	TLSLatency    latencyResult `json:"tls_latency"`
-	Streaming     latencyResult `json:"concurrent_streaming_upload"`
-	TLSStreaming  latencyResult `json:"tls_concurrent_streaming_upload"`
-	Notes         []string      `json:"notes"`
+	Backend         string        `json:"backend"`
+	GoVersion       string        `json:"go_version"`
+	GOOS            string        `json:"goos"`
+	GOARCH          string        `json:"goarch"`
+	NumCPU          int           `json:"num_cpu"`
+	GOMAXPROCS      int           `json:"gomaxprocs"`
+	CPUModel        string        `json:"cpu_model"`
+	UploadSizeBytes int           `json:"upload_size_bytes"`
+	EpollWorkers    int           `json:"epoll_workers,omitempty"`
+	TLS             bool          `json:"tls"`
+	Idle            []snapshot    `json:"idle_snapshots"`
+	HoldSeconds     float64       `json:"hold_seconds"`
+	ChurnCycles     int           `json:"churn_cycles"`
+	ChurnDuration   float64       `json:"churn_duration_seconds"`
+	Latency         latencyResult `json:"latency"`
+	TLSLatency      latencyResult `json:"tls_latency"`
+	Streaming       latencyResult `json:"concurrent_streaming_upload"`
+	BufferedUpload  latencyResult `json:"buffered_upload"`
+	TLSStreaming    latencyResult `json:"tls_concurrent_streaming_upload"`
+	Notes           []string      `json:"notes"`
 }
 
 func main() {
@@ -110,43 +108,8 @@ func main() {
 	flag.IntVar(&cfg.uploadSize, "upload-size", 1<<20, "streaming upload bytes per request")
 	flag.BoolVar(&cfg.tls, "tls", true, "also run the request workload over TLS")
 	flag.StringVar(&cfg.heapProfile, "heap-profile", "", "write a heap profile after the idle-connection snapshot")
-	flag.IntVar(&cfg.netpollBufferSize, "netpoll-buffer-size", 0, "set Netpoll initial per-connection buffer size in this isolated process")
-	flag.IntVar(&cfg.netpollLinkBufferCap, "netpoll-link-buffer-cap", 0, "set Netpoll minimum LinkBuffer node capacity")
-	flag.StringVar(&cfg.netpollRunner, "netpoll-runner", "default", "Netpoll callback runner: default, goroutine, or cloudwego")
-	flag.IntVar(&cfg.netpollPollers, "netpoll-pollers", 0, "set the Netpoll poller count in this isolated process")
-	flag.IntVar(&cfg.netpollWorkers, "netpoll-workers", 0, "worker count for the experimental fixed callback runner")
+	flag.StringVar(&cfg.traceProfile, "trace-profile", "", "write a Go execution trace with Reactor request phase regions")
 	flag.Parse()
-	if cfg.netpollRunner != "default" && cfg.netpollRunner != "goroutine" && cfg.netpollRunner != "cloudwego" && cfg.netpollRunner != "fixed" {
-		fatalf("netpoll-runner must be default, goroutine, cloudwego, or fixed")
-	}
-	if cfg.netpollRunner == "fixed" && cfg.netpollWorkers < 1 {
-		fatalf("netpoll-workers must be positive with the fixed runner")
-	}
-	if cfg.netpollBufferSize > 0 || cfg.netpollLinkBufferCap > 0 || cfg.netpollRunner != "default" || cfg.netpollPollers > 0 {
-		config := netpoll.Config{LoadBalance: -1, PollerNum: cfg.netpollPollers}
-		if cfg.netpollBufferSize > 0 {
-			linkBufferCap := cfg.netpollLinkBufferCap
-			if linkBufferCap <= 0 {
-				linkBufferCap = cfg.netpollBufferSize
-			}
-			if err := transport.ConfigureNetpollBuffers(cfg.netpollBufferSize, linkBufferCap); err != nil {
-				fatalf("configure netpoll buffers: %v", err)
-			}
-		} else if cfg.netpollLinkBufferCap > 0 {
-			fatalf("netpoll-link-buffer-cap requires netpoll-buffer-size")
-		}
-		switch cfg.netpollRunner {
-		case "goroutine":
-			config.Runner = func(_ context.Context, task func()) { go task() }
-		case "cloudwego":
-			config.Runner = cloudwegoPool.CtxGo
-		case "fixed":
-			config.Runner = newFixedNetpollRunner(cfg.netpollWorkers, cfg.netpollWorkers*256)
-		}
-		if err := netpoll.Configure(config); err != nil {
-			fatalf("configure netpoll: %v", err)
-		}
-	}
 	for _, raw := range strings.Split(sizes, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
 		if err != nil || n < 1 {
@@ -161,7 +124,24 @@ func main() {
 		fatalf("invalid workload parameters")
 	}
 
+	var traceFile *os.File
+	if cfg.traceProfile != "" {
+		var err error
+		traceFile, err = os.Create(cfg.traceProfile)
+		if err != nil {
+			fatalf("create trace profile: %v", err)
+		}
+		if err := trace.Start(traceFile); err != nil {
+			fatalf("start runtime trace: %v", err)
+		}
+	}
 	r, err := run(cfg)
+	if traceFile != nil {
+		trace.Stop()
+		if closeErr := traceFile.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
 	if err != nil {
 		fatalf("%v", err)
 	}
@@ -177,10 +157,23 @@ func run(cfg config) (report, error) {
 	out.Backend, out.TLS = cfg.backend, cfg.tls
 	out.GoVersion, out.GOOS, out.GOARCH = runtime.Version(), runtime.GOOS, runtime.GOARCH
 	out.NumCPU, out.GOMAXPROCS, out.CPUModel = runtime.NumCPU(), runtime.GOMAXPROCS(0), readCPUModel()
+	out.UploadSizeBytes = cfg.uploadSize
+	if cfg.backend == "reactor" {
+		out.EpollWorkers = runtime.GOMAXPROCS(0) * 8
+		if out.EpollWorkers < 4 {
+			out.EpollWorkers = 4
+		}
+		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
+			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
+				out.EpollWorkers = value
+			}
+		}
+	}
 	out.Notes = []string{
 		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
 		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
 		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
+		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
 	}
 	addr, shutdown, err := startServer(cfg.backend, false, false)
 	if err != nil {
@@ -191,7 +184,7 @@ func run(cfg config) (report, error) {
 		conns := make([]net.Conn, 0, n)
 		readers := make([]*bufio.Reader, 0, n)
 		for i := 0; i < n; i++ {
-			c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+			c, err := net.DialTimeout("tcp", addr, 30*time.Second)
 			if err != nil {
 				closeAll(conns)
 				shutdown()
@@ -271,8 +264,9 @@ func run(cfg config) (report, error) {
 	out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
 	plainStop()
 	out.Streaming = runStreaming(cfg, false)
-	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 {
-		return out, fmt.Errorf("plain workload errors: requests=%d uploads=%d", out.Latency.Errors, out.Streaming.Errors)
+	out.BufferedUpload = runBufferedUpload(cfg)
+	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 || out.BufferedUpload.Errors != 0 {
+		return out, fmt.Errorf("plain workload errors: requests=%d streaming_uploads=%d buffered_uploads=%d", out.Latency.Errors, out.Streaming.Errors, out.BufferedUpload.Errors)
 	}
 	if cfg.tls {
 		tlsAddr, tlsStop, err := startServer(cfg.backend, true, false)
@@ -458,6 +452,48 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 	return latencyResult{Requests: requests, Duration: elapsed.Seconds(), RPS: float64(requests) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load()}
 }
 
+func runBufferedUpload(cfg config) latencyResult {
+	addr, stop, err := startServer(cfg.backend, false, false)
+	if err != nil {
+		return latencyResult{Errors: 1}
+	}
+	defer stop()
+	tr := &http.Transport{MaxIdleConns: cfg.concurrency * 2, MaxIdleConnsPerHost: cfg.concurrency * 2, MaxConnsPerHost: cfg.concurrency * 2}
+	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
+	defer tr.CloseIdleConnections()
+	body := bytes.Repeat([]byte("b"), cfg.uploadSize)
+	latencies := make([]int64, cfg.concurrency)
+	var count, errs atomic.Int64
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.concurrency; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			begin := time.Now()
+			req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/", bytes.NewReader(body))
+			resp, err := client.Do(req)
+			if err == nil {
+				_, err = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusNoContent {
+					err = fmt.Errorf("status %d", resp.StatusCode)
+				}
+			}
+			latencies[i] = time.Since(begin).Microseconds()
+			if err != nil {
+				errs.Add(1)
+			} else {
+				count.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	return latencyResult{Requests: int(count.Load()), Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load()}
+}
+
 func runStreaming(cfg config, useTLS bool) latencyResult {
 	addr, stop, err := startServer(cfg.backend, useTLS, true)
 	if err != nil {
@@ -553,31 +589,4 @@ func writeHeapProfile(path string) error {
 		return err
 	}
 	return f.Close()
-}
-
-func newFixedNetpollRunner(workers, queueSize int) func(context.Context, func()) {
-	queue := make(chan func(), queueSize)
-	for i := 0; i < workers; i++ {
-		go func() {
-			for task := range queue {
-				runNetpollTask(task)
-			}
-		}()
-	}
-	return func(_ context.Context, task func()) {
-		select {
-		case queue <- task:
-		default:
-			go runNetpollTask(task)
-		}
-	}
-}
-
-func runNetpollTask(task func()) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			fmt.Fprintf(os.Stderr, "netpoll callback panic: %v\n", recovered)
-		}
-	}()
-	task()
 }

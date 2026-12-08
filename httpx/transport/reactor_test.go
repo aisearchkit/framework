@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"runtime"
@@ -85,7 +86,7 @@ func TestReactorFallsBackForStreamingBodies(t *testing.T) {
 		}
 		backend.mu.Lock()
 		defer backend.mu.Unlock()
-		if backend.loop != nil {
+		if backend.nativeLoop != nil {
 			t.Fatal("streaming request mode must bypass the reactor")
 		}
 	case <-time.After(3 * time.Second):
@@ -114,7 +115,7 @@ func TestReactorFallsBackForTLSListener(t *testing.T) {
 		}
 		backend.mu.Lock()
 		defer backend.mu.Unlock()
-		if backend.loop != nil {
+		if backend.nativeLoop != nil {
 			t.Fatal("TLS listener must bypass the reactor")
 		}
 	case <-time.After(3 * time.Second):
@@ -583,12 +584,12 @@ func TestReactorHonorsMaxConnsPerIP(t *testing.T) {
 	}
 }
 
-func TestReactorWritesLargeResponsesWithoutReusingNetpollBuffersEarly(t *testing.T) {
+func TestReactorWritesLargeResponsesWithoutReusingWriterBuffersEarly(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := bytes.Repeat([]byte("native-netpoll-response-"), 1<<15)
+	body := bytes.Repeat([]byte("native-epoll-response-"), 1<<15)
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetBody(body) }}
 	backend := NewReactor()
 	serveErr := make(chan error, 1)
@@ -934,5 +935,228 @@ func TestReactorRejectsOversizedBodyAndHeaders(t *testing.T) {
 				t.Fatal("serve did not stop")
 			}
 		})
+	}
+}
+
+func TestReactorIncompleteUploadDoesNotBlockOtherRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Concurrency: 4, Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBodyString("ok")
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	slow, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	if _, err := io.WriteString(slow, "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial"); err != nil {
+		t.Fatal(err)
+	}
+
+	fast, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fast.Close()
+	_ = fast.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(fast, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := io.ReadAll(fast)
+	if err != nil {
+		t.Fatalf("fast request blocked behind incomplete upload: %v", err)
+	}
+	if !bytes.Contains(response, []byte("200 OK")) || !bytes.Contains(response, []byte("ok")) {
+		t.Fatalf("unexpected response: %q", response)
+	}
+	_ = backend.Shutdown(context.Background(), server)
+	if err := <-serveErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReactorReleasesConnectionLimitAfterClose(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Concurrency: 1, Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) }}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+	first, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // allow the epoll disconnect callback to release the slot
+	second, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_ = second.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(second, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := io.ReadAll(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(resp, []byte("204 No Content")) {
+		t.Fatalf("connection slot was not released: %q", resp)
+	}
+	_ = backend.Shutdown(context.Background(), server)
+	if err := <-serveErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReactorCompletesBufferedRequestBeforePeerHalfClose(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBodyString("half-close-ok")
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp := conn.(*net.TCPConn)
+	if _, err := io.WriteString(tcp, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcp.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = tcp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response, err := io.ReadAll(tcp)
+	_ = tcp.Close()
+	if err != nil {
+		t.Fatalf("read response after half-close: %v", err)
+	}
+	if !bytes.Contains(response, []byte("200 OK")) || !bytes.HasSuffix(response, []byte("half-close-ok")) {
+		t.Fatalf("unexpected response after half-close: %q", response)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReactorRejectsUnsupportedTransferEncoding(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusNoContent)
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nbody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response, err := io.ReadAll(conn)
+	_ = conn.Close()
+	if err != nil {
+		t.Fatalf("read rejection response: %v", err)
+	}
+	if !bytes.Contains(response, []byte("400 Bad Request")) {
+		t.Fatalf("unsupported transfer encoding was not rejected: %q", response)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReactorPreservesMultipartFormPreParsing(t *testing.T) {
+	var body bytes.Buffer
+	multipartWriter := multipart.NewWriter(&body)
+	if err := multipartWriter.WriteField("field", "multipart-value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := multipartWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetBody(ctx.FormValue("field"))
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	request := fmt.Sprintf("POST /multipart HTTP/1.1\r\nHost: localhost\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", multipartWriter.FormDataContentType(), body.Len())
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(body.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "multipart-value" {
+		t.Fatalf("multipart form value = %q", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatal(err)
 	}
 }

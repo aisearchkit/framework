@@ -43,7 +43,7 @@ Files include CPU, heap, block, mutex pprof data, top reports, raw symbolized
 stacks, self-contained SVG flame graphs, and pprof call graphs. Heap profiles
 include both in-use and alloc-space flame graphs to distinguish retained memory
 from allocation churn.
-Open *.cpu.flamegraph.svg or *.mem.flamegraph.svg in a browser. For interactive
-analysis run: go tool pprof -http=:0 <binary> <profile>.
+Open flamegraphs.html to browse every generated SVG embedded in one standalone HTML report. Individual *.cpu.flamegraph.svg and *.mem.flamegraph.svg files are also retained. For interactive analysis run: go tool pprof -http=:0 <binary> <profile>.
 EOF
+python3 "$ROOT/scripts/build-flamegraph-report.py" "$OUT_DIR"
 printf 'Profiles written to %s\n' "$OUT_DIR"
