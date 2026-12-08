@@ -394,6 +394,34 @@ func TestOutputQueueCanAppendWhileDispatcherWrites(t *testing.T) {
 	}
 }
 
+func TestWriteQueuesDispatcherAttemptBeforeArmingEPOLLOUT(t *testing.T) {
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = unix.Close(loop.epfd)
+		_ = unix.Close(loop.wakefd)
+	}()
+
+	conn := &Conn{loop: loop}
+	if n, err := conn.Write([]byte("response")); err != nil || n != len("response") {
+		t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, len("response"))
+	}
+	conn.mu.Lock()
+	queued, armed, pendingBytes := conn.writeQueued, conn.writeArmed, conn.writeBytes
+	conn.mu.Unlock()
+	if !queued || armed || pendingBytes != len("response") {
+		t.Fatalf("write state queued=%v armed=%v bytes=%d; want queued, not armed, %d bytes", queued, armed, pendingBytes, len("response"))
+	}
+	loop.writeMu.Lock()
+	pendingWrites := len(loop.pendingWrites)
+	loop.writeMu.Unlock()
+	if pendingWrites != 1 {
+		t.Fatalf("pending dispatcher writes = %d, want 1", pendingWrites)
+	}
+}
+
 func TestWorkerQueuesShardDispatchAndPromoteOverflowFairly(t *testing.T) {
 	loop, err := New(4)
 	if err != nil {
