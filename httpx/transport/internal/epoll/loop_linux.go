@@ -893,23 +893,16 @@ func (c *Conn) writeReady() error {
 			c.writeBuf = c.writeSpare[:0]
 			c.writeSpare = nil
 		}
-		remaining := c.writeInFlight[c.writeInFlightOff:]
-		endTraceRegion(lockHold)
-		c.mu.Unlock()
 
+		// Accepted sockets are nonblocking. Keep the connection lock across
+		// this single write so queue offsets and the in-flight buffer can be
+		// updated without a second lock/unlock round trip. EAGAIN releases the
+		// lock before waiting for the next EPOLLOUT notification.
+		remaining := c.writeInFlight[c.writeInFlightOff:]
 		writeRegion := startTraceRegion("epoll.write.syscall")
 		n, err := unix.Write(c.fd, remaining)
 		endTraceRegion(writeRegion)
 
-		lockWait = startTraceRegion("epoll.write.mutex-wait")
-		c.mu.Lock()
-		endTraceRegion(lockWait)
-		lockHold = startTraceRegion("epoll.write.mutex-held")
-		if c.closed.Load() {
-			endTraceRegion(lockHold)
-			c.mu.Unlock()
-			return net.ErrClosed
-		}
 		if n > 0 {
 			if n < len(remaining) {
 				shortWriteRegion := startTraceRegion("epoll.write.short-write")
