@@ -764,36 +764,13 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if total > maxQueuedWriteBytes-c.writeBytes {
 		return 0, errors.New("epoll: output queue limit exceeded")
 	}
-
-	// With no older output pending, try the nonblocking socket directly. The
-	// connection lock serializes concurrent writers so a later response can
-	// never overtake a partially written response.
-	if c.writeBytes == 0 && len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 && !c.writeArmed {
-		for {
-			writeRegion := startTraceRegion("epoll.output.direct-write")
-			n, err := unix.Write(c.fd, p)
-			endTraceRegion(writeRegion)
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			if err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
-				return n, err
-			}
-			if n == total {
-				return total, nil
-			}
-			p = p[n:]
-			break
-		}
-	}
-
 	appendRegion := startTraceRegion("epoll.output.append-copy")
 	c.writeBuf = append(c.writeBuf, p...)
 	endTraceRegion(appendRegion)
 	if traceCtx != nil {
-		trace.Logf(traceCtx, "epoll.output", "queued-bytes=%d", len(p))
+		trace.Logf(traceCtx, "epoll.output", "queued-bytes=%d", total)
 	}
-	c.writeBytes += len(p)
+	c.writeBytes += total
 	c.armWriteTimerLocked()
 	if !c.writeArmed {
 		armRegion := startTraceRegion("epoll.output.epoll-ctl-mod")
