@@ -86,6 +86,10 @@ type Loop struct {
 	workersWG    sync.WaitGroup
 	acceptWG     sync.WaitGroup
 	closeOnce    sync.Once
+	writeMu      sync.Mutex
+	readyPending []*Conn
+	readyBatch   []*Conn
+	wakePending  bool
 	serveError   error
 }
 
@@ -105,9 +109,8 @@ type Conn struct {
 	readOff                      int
 	readErr                      error
 	readWaiters                  atomic.Int32
-	readPending                  atomic.Bool // an EPOLLIN edge arrived while this connection was scheduled
-	writeBuf                     []byte      // worker-owned append queue under mu
-	writeInFlight                []byte      // immutable while dispatcher writes outside mu
+	writeBuf                     []byte // worker-owned append queue under mu
+	writeInFlight                []byte // immutable while dispatcher writes outside mu
 	writeInFlightOff             int
 	writeSpare                   []byte // reusable buffer returned after in-flight drain
 	writeBytes                   int
@@ -174,6 +177,7 @@ func New(workers int) (*Loop, error) {
 		epfd: fd, wakefd: wakefd, workers: workers, batchSize: batchSize, batchBudget: batchBudget, workerQueues: workerQueues,
 		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth, stopWorkers: make(chan struct{}),
 		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
+		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
 	}, nil
 }
@@ -270,6 +274,7 @@ func (l *Loop) dispatch() error {
 					}
 				}
 				l.registerAccepted()
+				l.drainPendingTasks()
 				continue
 			}
 			l.connsMu.RLock()
@@ -284,6 +289,21 @@ func (l *Loop) dispatch() error {
 				continue
 			}
 			if events[i].Events&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
+				if err := l.readReady(conn); err != nil {
+					if errors.Is(err, io.EOF) {
+						// A level-triggered RDHUP remains readable forever. Remove
+						// the half-closed socket from epoll, deliver EOF to its
+						// serialized protocol task, and let that task finish any
+						// complete request already buffered before closing it.
+						conn.markReadClosed()
+						conn.setReadError(io.EOF)
+						l.dispatchReady(conn)
+						continue
+					}
+					conn.setReadError(err)
+					_ = conn.Close()
+					continue
+				}
 				l.dispatchReady(conn)
 			}
 			if events[i].Events&unix.EPOLLOUT != 0 {
@@ -324,7 +344,7 @@ func (l *Loop) registerAccepted() {
 			}
 			c := &Conn{loop: l, netConn: nc, fd: fd, input: make([]byte, 0, defaultReadBuffer), wake: make(chan struct{}, 1)}
 			c.cond = sync.NewCond(&c.mu)
-			ev := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: int32(fd)}
+			ev := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP, Fd: int32(fd)}
 			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
 				_ = nc.Close()
 				continue
@@ -345,8 +365,6 @@ func (l *Loop) registerAccepted() {
 	}
 }
 
-// readReady drains an edge-triggered socket to EAGAIN. It runs on the
-// connection's serialized worker, not on the event dispatcher.
 func (l *Loop) readReady(c *Conn) error {
 	var region *trace.Region
 	if trace.IsEnabled() {
@@ -521,45 +539,21 @@ func (l *Loop) processWorkerConn(c *Conn) {
 		trace.Log(traceCtx, "epoll.queue", "worker-started")
 	}
 	if !c.closed.Load() {
-		// Clear before draining. An edge arriving after this point is recorded
-		// and causes a second worker pass after the current one completes.
-		c.readPending.Store(false)
-		if err := l.readReady(c); err != nil {
-			if errors.Is(err, io.EOF) {
-				c.markReadClosed()
-				c.setReadError(io.EOF)
-			} else {
-				c.setReadError(err)
-				_ = c.Close()
-			}
+		handlerRegion := startTraceRegion("epoll.worker-handler")
+		err := l.handler(c)
+		endTraceRegion(handlerRegion)
+		if traceCtx != nil {
+			trace.Log(traceCtx, "epoll.queue", "worker-finished")
 		}
-		if !c.closed.Load() {
-			ready := c.Buffered() > 0 || c.ReadError() != nil
-			if ready && l.ready != nil {
-				ready = l.ready(c)
-			}
-			if ready {
-				handlerRegion := startTraceRegion("epoll.worker-handler")
-				err := l.handler(c)
-				endTraceRegion(handlerRegion)
-				if traceCtx != nil {
-					trace.Log(traceCtx, "epoll.queue", "worker-finished")
-				}
-				if err != nil && !errors.Is(err, ErrWouldBlock) {
-					_ = c.Close()
-				}
-			} else if c.ReadError() != nil && !c.closePendingOutput() {
-				_ = c.Close()
-			}
+		if err != nil && !errors.Is(err, ErrWouldBlock) {
+			_ = c.Close()
 		}
 	}
 	c.scheduled.Store(false)
 	if !c.closed.Load() {
-		if c.readPending.Swap(false) {
-			l.schedule(c)
-		} else if l.ready != nil {
+		if l.ready != nil {
 			if c.ReadError() != nil || c.hasBufferedInput() {
-				l.schedule(c)
+				l.queueReady(c)
 			}
 		} else if c.ReadError() != nil {
 			if !c.closePendingOutput() {
@@ -793,7 +787,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 func (c *Conn) modifyEventsLocked(writable bool) error {
 	events := uint32(0)
 	if !c.closeAfterWrite {
-		events = unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET
+		events = unix.EPOLLIN | unix.EPOLLRDHUP
 	}
 	if writable {
 		events |= unix.EPOLLOUT
@@ -972,12 +966,59 @@ func (c *Conn) writeReady() error {
 	}
 }
 
-func (l *Loop) dispatchReady(c *Conn) {
+func (l *Loop) queueReady(c *Conn) {
 	if c == nil || c.closed.Load() {
 		return
 	}
-	c.readPending.Store(true)
-	l.schedule(c)
+	l.writeMu.Lock()
+	l.readyPending = append(l.readyPending, c)
+	signal := !l.wakePending
+	l.wakePending = true
+	l.writeMu.Unlock()
+	if signal {
+		var one [8]byte
+		one[0] = 1
+		_, _ = unix.Write(l.wakefd, one[:])
+	}
+}
+
+func (l *Loop) dispatchReady(c *Conn) {
+	if c == nil || c.closed.Load() || c.scheduled.Load() {
+		return
+	}
+	if l.ready == nil {
+		l.schedule(c)
+		return
+	}
+	if l.ready(c) {
+		l.schedule(c)
+		return
+	}
+	if c.ReadError() != nil && !c.closePendingOutput() {
+		_ = c.Close()
+	}
+}
+
+func (l *Loop) drainPendingTasks() {
+	l.writeMu.Lock()
+	readyBatch := l.readyBatch[:0]
+	readyBatch = append(readyBatch, l.readyPending...)
+	for i := range l.readyPending {
+		l.readyPending[i] = nil
+	}
+	l.readyPending = l.readyPending[:0]
+	l.readyBatch = readyBatch
+	l.wakePending = false
+	l.writeMu.Unlock()
+	for _, c := range readyBatch {
+		l.dispatchReady(c)
+	}
+	l.writeMu.Lock()
+	for i := range l.readyBatch {
+		l.readyBatch[i] = nil
+	}
+	l.readyBatch = l.readyBatch[:0]
+	l.writeMu.Unlock()
 }
 
 func (c *Conn) closePendingOutput() bool {
