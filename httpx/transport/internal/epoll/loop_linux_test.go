@@ -633,3 +633,71 @@ func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLoopGroupDistributesConnectionsAcrossIndependentPollers(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := NewGroup(4, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	seen := make(map[*Loop]int)
+	served := make(chan error, 1)
+	go func() {
+		served <- group.ServeWithHandlers(listener, nil, nil, func(c *Conn) error {
+			data := c.TakeBuffered()
+			if len(data) == 0 {
+				return ErrWouldBlock
+			}
+			mu.Lock()
+			seen[c.loop]++
+			mu.Unlock()
+			_, err := c.Write(data)
+			return err
+		})
+	}()
+
+	for i := 0; i < 8; i++ {
+		conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		want := []byte{byte('a' + i)}
+		if _, err := conn.Write(want); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("echo = %q, want %q", got, want)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := group.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("connections reached %d pollers, want 2", len(seen))
+	}
+}

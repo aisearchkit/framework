@@ -59,36 +59,37 @@ type ReadyHandler func(*Conn) bool
 // handler task exists for a connection, regardless of the number of EPOLLIN
 // notifications received while it is active.
 type Loop struct {
-	epfd          int
-	wakefd        int
-	lifecycleMu   sync.RWMutex
-	listener      net.Listener
-	handler       Handler
-	ready         ReadyHandler
-	onAccept      func(*Conn) error
-	workers       int
-	workerOwnedIO bool
-	workerQueue   chan *Conn
-	queueDepth    int
-	pendingMu     sync.Mutex
-	pending       []*Conn
-	pendingHead   int
-	pendingCount  atomic.Int64
-	accepted      chan net.Conn
-	connsMu       sync.RWMutex
-	conns         map[int]*Conn
-	closed        atomic.Bool
-	serveDone     chan struct{}
-	workersWG     sync.WaitGroup
-	acceptWG      sync.WaitGroup
-	closeOnce     sync.Once
-	writeMu       sync.Mutex
-	readyPending  []*Conn
-	readyBatch    []*Conn
-	writePending  []*Conn
-	writeBatch    []*Conn
-	wakePending   bool
-	serveError    error
+	epfd              int
+	wakefd            int
+	lifecycleMu       sync.RWMutex
+	listener          net.Listener
+	acceptDistributor func(net.Conn) error
+	handler           Handler
+	ready             ReadyHandler
+	onAccept          func(*Conn) error
+	workers           int
+	workerOwnedIO     bool
+	workerQueue       chan *Conn
+	queueDepth        int
+	pendingMu         sync.Mutex
+	pending           []*Conn
+	pendingHead       int
+	pendingCount      atomic.Int64
+	accepted          chan net.Conn
+	connsMu           sync.RWMutex
+	conns             map[int]*Conn
+	closed            atomic.Bool
+	serveDone         chan struct{}
+	workersWG         sync.WaitGroup
+	acceptWG          sync.WaitGroup
+	closeOnce         sync.Once
+	writeMu           sync.Mutex
+	readyPending      []*Conn
+	readyBatch        []*Conn
+	writePending      []*Conn
+	writeBatch        []*Conn
+	wakePending       bool
+	serveError        error
 }
 
 // Conn is a socket registered in its Loop. The default mode assigns socket
@@ -185,8 +186,11 @@ func (l *Loop) ServeWithOnAccept(listener net.Listener, onAccept func(*Conn) err
 // ServeWithHandlers separates dispatcher-owned readiness checks from worker
 // execution. ready must be nonblocking and returns true only for complete work.
 func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) error, ready ReadyHandler, handler Handler) error {
-	if listener == nil || handler == nil {
-		return errors.New("epoll: listener and handler are required")
+	if l.closed.Load() {
+		return net.ErrClosed
+	}
+	if handler == nil {
+		return errors.New("epoll: handler is required")
 	}
 	if l.handler != nil {
 		return errors.New("epoll: loop already serving")
@@ -198,8 +202,10 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 		l.workersWG.Add(1)
 		go l.worker(l.workerQueue)
 	}
-	l.acceptWG.Add(1)
-	go l.acceptLoop()
+	if listener != nil {
+		l.acceptWG.Add(1)
+		go l.acceptLoop()
+	}
 	err := l.dispatch()
 	l.shutdown()
 	l.acceptWG.Wait()
@@ -231,15 +237,31 @@ func (l *Loop) acceptLoop() {
 			time.Sleep(time.Millisecond)
 			continue
 		}
-		select {
-		case l.accepted <- conn:
-			var one [8]byte
-			one[0] = 1
-			_, _ = unix.Write(l.wakefd, one[:])
-		case <-l.serveDone:
+		if l.acceptDistributor != nil {
+			if err := l.acceptDistributor(conn); err != nil {
+				_ = conn.Close()
+			}
+			continue
+		}
+		if err := l.enqueueAccepted(conn); err != nil {
 			_ = conn.Close()
 			return
 		}
+	}
+}
+
+// enqueueAccepted transfers an accepted socket to this poller's dispatcher.
+// The eventfd wakeup is coalesced by the dispatcher when it drains the batch.
+func (l *Loop) enqueueAccepted(conn net.Conn) error {
+	if conn == nil || l.closed.Load() {
+		return net.ErrClosed
+	}
+	select {
+	case l.accepted <- conn:
+		l.wakeDispatcher()
+		return nil
+	case <-l.serveDone:
+		return net.ErrClosed
 	}
 }
 
