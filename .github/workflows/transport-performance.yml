@@ -28,7 +28,7 @@ jobs:
         connections: [512, 1024, 4096]
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKERS: '16'
+      FRAMEWORK_EPOLL_WORKERS: '4'
       FRAMEWORK_EPOLL_WORKER_IO: '1'
       CONNECTIONS: ${{ matrix.connections }}
       RUNS: '3'
@@ -81,7 +81,7 @@ jobs:
     timeout-minutes: 30
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKERS: '16'
+      FRAMEWORK_EPOLL_WORKERS: '4'
       FRAMEWORK_EPOLL_WORKER_IO: '1'
       PARALLELISM: '32'
     steps:

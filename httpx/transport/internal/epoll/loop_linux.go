@@ -1386,6 +1386,13 @@ func (l *Loop) drainPendingTasks() {
 		if c.closed.Load() {
 			continue
 		}
+		if l.workerOwnedIO && len(l.workerQueues) > 0 {
+			// The dispatcher only transfers deferred output to the connection's
+			// owner shard. Socket writes remain serialized with that worker's
+			// read/handler turn, including EAGAIN and EPOLLOUT retries.
+			l.schedule(c)
+			continue
+		}
 		if err := c.writeReady(); err != nil {
 			_ = c.Close()
 		}
