@@ -80,6 +80,19 @@ type Reactor struct {
 func NewReactor() *Reactor    { return &Reactor{} }
 func (*Reactor) Name() string { return "reactor" }
 
+// IOUringEnabled reports whether the active Linux Reactor successfully
+// initialized its optional batched socket-write engine. It is false when the
+// backend is not running or the host/container blocks io_uring.
+func (r *Reactor) IOUringEnabled() bool {
+	r.mu.Lock()
+	loop := r.nativeLoop
+	r.mu.Unlock()
+	if state, ok := loop.(interface{ IOUringEnabled() bool }); ok {
+		return state.IOUringEnabled()
+	}
+	return false
+}
+
 type reactorConnState struct {
 	context.Context
 	pending        []byte

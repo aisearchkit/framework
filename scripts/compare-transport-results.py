@@ -59,6 +59,7 @@ def build_snapshot(standard_path, reactor_path, commit, run_url):
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "upload_size_bytes": standard_upload_size or reactor_upload_size,
         "epoll_workers": next((run.get("epoll_workers", 0) for run in reactor["runs"] if run.get("epoll_workers")), 0),
+        "epoll_io_uring": all(run.get("epoll_io_uring", False) for run in reactor["runs"]),
         "gomaxprocs": next((run.get("gomaxprocs", 0) for run in reactor["runs"] if run.get("gomaxprocs")), 0),
         "commit": commit,
         "run_url": run_url,
@@ -92,7 +93,7 @@ def make_markdown(snapshot):
     upload_name = upload_label(snapshot)
     lines = [
         "# HTTP transport performance comparison", "",
-        f"Sample: {snapshot['timestamp']} · commit `{snapshot['commit']}` · GOMAXPROCS={snapshot.get('gomaxprocs', 0)} · Reactor workers={snapshot.get('epoll_workers', 0)}", "",
+        f"Sample: {snapshot['timestamp']} · commit `{snapshot['commit']}` · GOMAXPROCS={snapshot.get('gomaxprocs', 0)} · Reactor workers={snapshot.get('epoll_workers', 0)} · io_uring={snapshot.get('epoll_io_uring', False)}", "",
         "Medians of independent Standard/Reactor OS-process runs. Hosted-runner results are observational; inspect repeated trends before treating small differences as regressions.", "",
         "| Idle connections | Metric | Standard | Reactor | Reactor vs Standard |", "|---:|---|---:|---:|---:|",
     ]

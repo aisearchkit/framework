@@ -35,7 +35,7 @@ continue to use Standard fallback. Automatic selection will only promote a
 backend after it is implemented, supported on the current platform, and passes
 the same isolated performance acceptance suite; kernel feature detection alone
 is not treated as proof that a backend is faster.
-Invalid environments, transports, negative timeouts, and negative body limits are rejected. The HTTP composition helper maps runtime settings into a fasthttp server and selects the requested transport. Supported values are `auto`, `standard`, and `reactor`; `auto` never selects an experimental backend solely because the operating system exposes its syscalls.
+Invalid environments, transports, negative timeouts, and negative body limits are rejected. The HTTP composition helper maps runtime settings into a fasthttp server and selects the requested transport. Supported values are `auto`, `standard`, and `reactor`; `auto` never selects an experimental backend solely because the operating system exposes its syscalls. On Linux Reactor, `FRAMEWORK_EPOLL_IO_URING=auto|on|off` controls the optional batched response-write engine: `auto` (default) detects runtime availability and falls back to epoll writes, `on` requires io_uring and fails startup when unavailable, and `off` forces the epoll write path.
 
 pprof is disabled by default. When enabled without an address, it binds to
 127.0.0.1:6060. Explicit non-loopback addresses are rejected; remote access

@@ -1314,3 +1314,21 @@ This is an experiment, not a claimed performance win. It must pass the normal
 correctness/Race CI and the isolated three-run Standard/Reactor performance
 gate before being retained. In particular, throughput and p95/p99 at 512,
 1024, and 4096 connections must meet the existing Standard thresholds.
+
+
+### io_uring batched response writes (2026-12-09)
+
+Linux Reactor now attempts to initialize an optional io_uring send ring at
+startup. The dispatcher batches writes from independent connections into one
+`io_uring_enter` submission and reaps each short-write/EAGAIN result. The ring
+uses nonblocking sends; a full socket is returned to the existing EPOLLOUT
+path rather than blocking the dispatcher. This is a write-side acceleration,
+not a claim that reads or the complete HTTP stack are zero-copy.
+
+`FRAMEWORK_EPOLL_IO_URING=auto` (default) selects the ring when the kernel and
+execution environment allow it, otherwise it falls back to the existing
+nonblocking `write(2)` path. `on` requires io_uring and fails startup if it is
+unavailable; `off` disables it. The performance artifact records whether the
+ring was actually initialized, so fallback runs cannot be mistaken for
+io_uring measurements. Docker seccomp, `kernel.io_uring_disabled`, old kernels,
+and restricted sandboxes can all prevent setup.

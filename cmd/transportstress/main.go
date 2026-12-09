@@ -83,6 +83,7 @@ type report struct {
 	CPUModel        string        `json:"cpu_model"`
 	UploadSizeBytes int           `json:"upload_size_bytes"`
 	EpollWorkers    int           `json:"epoll_workers,omitempty"`
+	EpollIOUring    bool          `json:"epoll_io_uring,omitempty"`
 	TLS             bool          `json:"tls"`
 	Idle            []snapshot    `json:"idle_snapshots"`
 	HoldSeconds     float64       `json:"hold_seconds"`
@@ -175,7 +176,7 @@ func run(cfg config) (report, error) {
 		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
 		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
 	}
-	addr, shutdown, err := startServer(cfg.backend, false, false)
+	addr, shutdown, ioUringEnabled, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
 	}
@@ -210,6 +211,9 @@ func run(cfg config) (report, error) {
 				return out, fmt.Errorf("write heap profile: %w", err)
 			}
 		}
+		if n == cfg.connections[0] && ioUringEnabled != nil {
+			out.EpollIOUring = ioUringEnabled()
+		}
 		current := takeSnapshot(cfg.backend, n)
 		current.HeapDelta = int64(current.HeapAlloc) - int64(base.HeapAlloc)
 		current.RSSDelta = int64(current.RSS) - int64(base.RSS)
@@ -235,7 +239,7 @@ func run(cfg config) (report, error) {
 	shutdown()
 	out.HoldSeconds = cfg.hold.Seconds()
 
-	churnAddr, churnStop, err := startServer(cfg.backend, false, false)
+	churnAddr, churnStop, _, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
 	}
@@ -257,7 +261,7 @@ func run(cfg config) (report, error) {
 	}
 	out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
 
-	plainAddr, plainStop, err := startServer(cfg.backend, false, false)
+	plainAddr, plainStop, _, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
 	}
@@ -269,7 +273,7 @@ func run(cfg config) (report, error) {
 		return out, fmt.Errorf("plain workload errors: requests=%d streaming_uploads=%d buffered_uploads=%d", out.Latency.Errors, out.Streaming.Errors, out.BufferedUpload.Errors)
 	}
 	if cfg.tls {
-		tlsAddr, tlsStop, err := startServer(cfg.backend, true, false)
+		tlsAddr, tlsStop, _, err := startServer(cfg.backend, true, false)
 		if err != nil {
 			return out, err
 		}
@@ -285,16 +289,16 @@ func run(cfg config) (report, error) {
 	return out, nil
 }
 
-func startServer(backend string, useTLS, streamBody bool) (string, func(), error) {
+func startServer(backend string, useTLS, streamBody bool) (string, func(), func() bool, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if useTLS {
 		cert, err := selfSignedCertificate()
 		if err != nil {
 			_ = ln.Close()
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
 	}
@@ -312,6 +316,10 @@ func startServer(backend string, useTLS, streamBody bool) (string, func(), error
 		}
 	}}
 	selected := makeTransport(backend)
+	var ioUringEnabled func() bool
+	if reactor, ok := selected.(*transport.Reactor); ok {
+		ioUringEnabled = reactor.IOUringEnabled
+	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- selected.Serve(server, ln) }()
 	stop := func() {
@@ -323,7 +331,7 @@ func startServer(backend string, useTLS, streamBody bool) (string, func(), error
 		case <-ctx.Done():
 		}
 	}
-	return ln.Addr().String(), stop, nil
+	return ln.Addr().String(), stop, ioUringEnabled, nil
 }
 
 func makeTransport(name string) transport.Transport {
@@ -453,7 +461,7 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 }
 
 func runBufferedUpload(cfg config) latencyResult {
-	addr, stop, err := startServer(cfg.backend, false, false)
+	addr, stop, _, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return latencyResult{Errors: 1}
 	}
@@ -495,7 +503,7 @@ func runBufferedUpload(cfg config) latencyResult {
 }
 
 func runStreaming(cfg config, useTLS bool) latencyResult {
-	addr, stop, err := startServer(cfg.backend, useTLS, true)
+	addr, stop, _, err := startServer(cfg.backend, useTLS, true)
 	if err != nil {
 		return latencyResult{Errors: 1}
 	}
