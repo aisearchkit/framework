@@ -580,8 +580,9 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn reactorConn, 
 		return true, writeErr
 	}
 	releaseNativeWriter(writer, pooled)
+	// RequestCtx.SetWriteDeadline already clears the connection deadline.
+	// Calling SetWriteTimeout(0) here would repeat the same lock/timer work.
 	_ = ctx.SetWriteDeadline(time.Time{})
-	_ = conn.SetWriteTimeout(0)
 	return ctx.Response.Header.ConnectionClose(), nil
 }
 

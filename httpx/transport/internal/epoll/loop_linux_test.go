@@ -5,9 +5,11 @@ package epoll
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +59,62 @@ func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestReadDeadlineIsOwnedByNativeLoop(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readResult := make(chan error, 1)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			var first [1]byte
+			if _, err := c.Read(first[:]); err != nil {
+				return err
+			}
+			if err := c.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+				return err
+			}
+			_, err := c.Read(first[:])
+			readResult <- err
+			return err
+		})
+	}()
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readResult:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked read error = %v, want deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read deadline did not wake the blocked reader")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := loop.Shutdown(ctx); err != nil {
 		t.Fatal(err)

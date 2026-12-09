@@ -104,6 +104,8 @@ type Conn struct {
 	input                        byteRing
 	spare                        []byte
 	readErr                      error
+	readDeadline                 time.Time
+	readTimer                    *time.Timer
 	readWaiters                  atomic.Int32
 	writeBuf                     []byte // worker-owned append queue under mu
 	writeInFlight                []byte // immutable while dispatcher writes outside mu
@@ -986,7 +988,52 @@ func (c *Conn) SetDeadline(t time.Time) error {
 	}
 	return c.SetWriteDeadline(t)
 }
-func (c *Conn) SetReadDeadline(t time.Time) error { return c.netConn.SetReadDeadline(t) }
+
+// SetReadDeadline is owned by the native loop rather than the Go runtime
+// poller. Accepted sockets are read exclusively through epoll, so registering
+// a second runtime-poller deadline for every RequestCtx would add needless
+// poller bookkeeping and split deadline ownership across two event loops.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	c.readDeadline = t
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	expired := !t.IsZero() && !time.Now().Before(t)
+	if expired {
+		if c.readErr == nil {
+			c.readErr = os.ErrDeadlineExceeded
+		}
+		c.cond.Broadcast()
+	} else if !t.IsZero() {
+		delay := time.Until(t)
+		c.readTimer = time.AfterFunc(delay, func() {
+			c.mu.Lock()
+			expired := !c.closed.Load() && !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline)
+			if expired {
+				if c.readErr == nil {
+					c.readErr = os.ErrDeadlineExceeded
+				}
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			if expired {
+				_ = c.Close()
+			}
+		})
+	}
+	c.mu.Unlock()
+	if expired {
+		_ = c.Close()
+	}
+	return nil
+}
+
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	if t.IsZero() && c.writeBytes > 0 {
@@ -1013,7 +1060,13 @@ func (c *Conn) Close() error {
 	}
 	c.loop.remove(c)
 	c.mu.Lock()
-	c.readErr = net.ErrClosed
+	if c.readErr == nil {
+		c.readErr = net.ErrClosed
+	}
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
 	if c.writeTimer != nil {
 		c.writeTimer.Stop()
 		c.writeTimer = nil
