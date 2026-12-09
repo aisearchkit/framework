@@ -525,8 +525,10 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn reactorConn, 
 	if ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	if err := ctx.SetReadDeadline(time.Time{}); errors.Is(err, fasthttp.ErrDeadlineUpdatesDisabled) {
-		return true, errors.New("transport: RequestCtx timeout handling is not supported by native reactor")
+	if deadlines, ok := conn.(interface{ ReadDeadlineActive() bool }); !ok || deadlines.ReadDeadlineActive() {
+		if err := ctx.SetReadDeadline(time.Time{}); errors.Is(err, fasthttp.ErrDeadlineUpdatesDisabled) {
+			return true, errors.New("transport: RequestCtx timeout handling is not supported by native reactor")
+		}
 	}
 	if closeAfterResponse {
 		ctx.Response.Header.SetConnectionClose()
@@ -582,7 +584,9 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn reactorConn, 
 	releaseNativeWriter(writer, pooled)
 	// RequestCtx.SetWriteDeadline already clears the connection deadline.
 	// Calling SetWriteTimeout(0) here would repeat the same lock/timer work.
-	_ = ctx.SetWriteDeadline(time.Time{})
+	if deadlines, ok := conn.(interface{ WriteDeadlineActive() bool }); !ok || deadlines.WriteDeadlineActive() {
+		_ = ctx.SetWriteDeadline(time.Time{})
+	}
 	return ctx.Response.Header.ConnectionClose(), nil
 }
 

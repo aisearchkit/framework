@@ -472,6 +472,8 @@ func (c epollReactorConn) Writer() reactorConnWriter  { return epollReactorWrite
 func (c epollReactorConn) TakeBuffered() []byte       { return c.Conn.TakeBuffered() }
 func (c epollReactorConn) RecycleBuffer(p []byte)     { c.Conn.RecycleBuffer(p) }
 func (c epollReactorConn) ReadError() error           { return c.Conn.ReadError() }
+func (c epollReactorConn) ReadDeadlineActive() bool   { return c.Conn.ReadDeadlineActive() }
+func (c epollReactorConn) WriteDeadlineActive() bool  { return c.Conn.WriteDeadlineActive() }
 func (c epollReactorConn) Context() any               { return c.Conn.Context() }
 func (c epollReactorConn) SetContext(v any)           { c.Conn.SetContext(v) }
 func (c epollReactorConn) SetCloseCallback(fn func()) { c.Conn.SetCloseCallback(fn) }

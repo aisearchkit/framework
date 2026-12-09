@@ -106,6 +106,7 @@ type Conn struct {
 	spare                        []byte
 	readErr                      error
 	readDeadline                 time.Time
+	readDeadlineActive           atomic.Bool
 	readTimer                    *time.Timer
 	readWaiters                  atomic.Int32
 	writeBuf                     []byte // worker-owned append queue under mu
@@ -114,6 +115,7 @@ type Conn struct {
 	writeSpare                   []byte // reusable buffer returned after in-flight drain
 	writeBytes                   int
 	writeDeadline                time.Time
+	writeDeadlineActive          atomic.Bool
 	writeTimer                   *time.Timer
 	clearWriteDeadlineAfterDrain bool
 	writeArmed                   bool
@@ -908,6 +910,7 @@ func (c *Conn) writeReady() error {
 				if c.writeBytes == 0 {
 					if c.clearWriteDeadlineAfterDrain {
 						c.writeDeadline = time.Time{}
+						c.writeDeadlineActive.Store(false)
 						c.clearWriteDeadlineAfterDrain = false
 					}
 					if c.writeTimer != nil {
@@ -1009,6 +1012,7 @@ func (c *Conn) writeReady() error {
 			closeAfterWrite := c.closeAfterWrite
 			if c.clearWriteDeadlineAfterDrain {
 				c.writeDeadline = time.Time{}
+				c.writeDeadlineActive.Store(false)
 				c.clearWriteDeadlineAfterDrain = false
 			}
 			if c.writeTimer != nil {
@@ -1177,6 +1181,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 		return net.ErrClosed
 	}
 	c.readDeadline = t
+	c.readDeadlineActive.Store(!t.IsZero())
 	if c.readTimer != nil {
 		c.readTimer.Stop()
 		c.readTimer = nil
@@ -1211,6 +1216,11 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+// ReadDeadlineActive and WriteDeadlineActive let the HTTP adapter avoid
+// taking the connection mutex merely to clear a deadline that was never set.
+func (c *Conn) ReadDeadlineActive() bool  { return c.readDeadlineActive.Load() }
+func (c *Conn) WriteDeadlineActive() bool { return c.writeDeadlineActive.Load() }
+
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	if t.IsZero() && c.writeBytes > 0 {
@@ -1221,6 +1231,7 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 		c.writeDeadline = t
 		c.clearWriteDeadlineAfterDrain = false
 	}
+	c.writeDeadlineActive.Store(!c.writeDeadline.IsZero())
 	if c.writeTimer != nil {
 		c.writeTimer.Stop()
 		c.writeTimer = nil
