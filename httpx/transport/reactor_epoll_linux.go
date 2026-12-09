@@ -18,14 +18,20 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// defaultReactorWorkers keeps one P available for dispatcher-side readiness,
-// framing and queue work while bounding concurrent request handlers. At least
-// one worker is retained when GOMAXPROCS is one.
+// defaultReactorWorkers keeps enough request workers available to overlap
+// socket progress and handler execution while bounding runnable goroutines.
+// The dispatcher spends most of its time in EpollWait; reserving a P for it
+// leaves too little request parallelism on small machines. Cap the pool so
+// large hosts do not create an unbounded number of worker goroutines.
 func defaultReactorWorkers(procs int) int {
-	if procs <= 1 {
+	if procs < 1 {
 		return 1
 	}
-	return procs - 1
+	workers := procs * 2
+	if workers > 64 {
+		workers = 64
+	}
+	return workers
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {

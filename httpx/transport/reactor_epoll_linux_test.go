@@ -4,14 +4,15 @@ package transport
 
 import "testing"
 
-func TestDefaultReactorWorkersReservesDispatcherP(t *testing.T) {
+func TestDefaultReactorWorkersScalesWithAvailablePs(t *testing.T) {
 	tests := []struct{ procs, want int }{
 		{procs: 0, want: 1},
-		{procs: 1, want: 1},
-		{procs: 2, want: 1},
-		{procs: 3, want: 2},
-		{procs: 4, want: 3},
-		{procs: 16, want: 15},
+		{procs: 1, want: 2},
+		{procs: 2, want: 4},
+		{procs: 3, want: 6},
+		{procs: 4, want: 8},
+		{procs: 16, want: 32},
+		{procs: 64, want: 64},
 	}
 	for _, tt := range tests {
 		if got := defaultReactorWorkers(tt.procs); got != tt.want {
