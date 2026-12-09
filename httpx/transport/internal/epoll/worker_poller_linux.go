@@ -83,14 +83,15 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 
 	pollerErrors := make(chan error, len(pollers))
+	var pollersWG sync.WaitGroup
 	for i := 0; i < l.workers; i++ {
 		l.workersWG.Add(1)
 		go l.worker(l.workerQueue)
 	}
 	for _, poller := range pollers {
-		l.workersWG.Add(1)
+		pollersWG.Add(1)
 		go func(p *workerPoller) {
-			defer l.workersWG.Done()
+			defer pollersWG.Done()
 			if err := p.run(); err != nil && !l.closed.Load() {
 				select {
 				case pollerErrors <- err:
@@ -110,6 +111,8 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 	l.shutdown()
 	l.acceptWG.Wait()
+	// Stop all poller producers before closing the shared worker queue.
+	pollersWG.Wait()
 	// Wake shared workers blocked on the global queue before waiting for them.
 	close(l.workerQueue)
 	l.workersWG.Wait()
