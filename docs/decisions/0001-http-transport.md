@@ -2,7 +2,7 @@
 
 - Status: Accepted; native Reactor remains experimental
 - Original date: 2026-12-07
-- Revised: 2026-12-08
+- Revised: 2026-12-09
 
 ## Context
 
@@ -23,11 +23,15 @@ That adapter has been replaced.
 Keep the transport boundary accepting `*fasthttp.Server` and `net.Listener`:
 
 - `transport.Standard` delegates to `fasthttp.Server.Serve` and remains the
-  default, portable compatibility implementation.
+  portable compatibility implementation. The default `auto` policy currently
+  selects Standard because Reactor has not met the performance acceptance gate.
 - On Linux, `transport.Reactor` owns a native `epoll` loop, connection input
   buffers, and a bounded worker scheduler. It does not depend on
   `github.com/cloudwego/netpoll`.
-- The epoll dispatcher owns incremental HTTP/1.x frame readiness. It buffers
+- The epoll dispatcher owns incremental HTTP/1.x frame readiness. Its socket
+  input uses a circular buffer to avoid repeated unread-byte compaction; when
+  the ring wraps, it linearizes only at the existing contiguous parser boundary.
+  This removes one class of buffer movement but is not end-to-end zero-copy. It buffers
   headers and Content-Length/chunked bodies per connection and only submits a
   complete frame to the bounded worker pool; an incomplete upload does not
   schedule a worker on every read event.
@@ -38,7 +42,8 @@ Keep the transport boundary accepting `*fasthttp.Server` and `net.Listener`:
   drained with `unix.Write`/`EPOLLOUT`. No HTTP socket I/O uses the Go runtime
   network poller.
 - macOS and other non-Linux platforms explicitly fall back to Standard. A
-  native kqueue backend has not been implemented.
+  native kqueue backend has not been implemented. io_uring is also not yet
+  implemented; kernel capability detection alone is insufficient to select it.
 - Idle keep-alive connections do not retain one blocked worker goroutine.
 - The current Linux implementation intentionally uses one dispatcher. A
   multi-epoll shard prototype was measured with fixed total worker budgets and
@@ -95,10 +100,12 @@ complete.
 
 Therefore:
 
-- Standard remains the default and general-purpose recommendation.
-- Reactor remains opt-in/experimental; do not automatically merge or promote
-  it until throughput and p95/p99 meet the Standard baseline and upload
-  performance is no longer materially worse.
+- Auto currently resolves to Standard, which remains the general-purpose
+  recommendation.
+- Reactor remains opt-in/experimental; do not promote it from Auto until
+  throughput and p95/p99 meet the Standard baseline. The 64 KiB upload path is
+  a separate follow-up gate and must be addressed before claiming full feature
+  and performance parity.
 - CI enforces throughput within 3% of Standard, p95/p99 within 5%, buffered
   upload throughput within 5%, upload p95/p99 within 5%, no errors, and no
   higher HeapAlloc/RSS. A failing gate keeps the PR from being mergeable.

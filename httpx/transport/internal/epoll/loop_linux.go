@@ -105,9 +105,8 @@ type Conn struct {
 	fd                           int
 	mu                           sync.Mutex
 	cond                         *sync.Cond
-	input                        []byte
+	input                        byteRing
 	spare                        []byte
-	readOff                      int
 	readErr                      error
 	readWaiters                  atomic.Int32
 	writeBuf                     []byte // worker-owned append queue under mu
@@ -351,7 +350,7 @@ func (l *Loop) registerAccepted() {
 				_ = nc.Close()
 				continue
 			}
-			c := &Conn{loop: l, netConn: nc, fd: fd, input: make([]byte, 0, defaultReadBuffer), wake: make(chan struct{}, 1)}
+			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
 			c.cond = sync.NewCond(&c.mu)
 			ev := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP, Fd: int32(fd)}
 			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
@@ -375,56 +374,20 @@ func (l *Loop) registerAccepted() {
 }
 
 func (l *Loop) readReady(c *Conn) error {
-	var region *trace.Region
-	if trace.IsEnabled() {
-		region = trace.StartRegion(context.Background(), "epoll.socket-read")
-	}
-	defer func() {
-		if region != nil {
-			region.End()
-		}
-	}()
+	region := startTraceRegion("epoll.socket-read")
+	defer endTraceRegion(region)
 	for {
 		c.mu.Lock()
-		if c.readOff > 0 {
-			if c.readOff == len(c.input) {
-				c.input = c.input[:0]
-				c.readOff = 0
-			} else if c.readOff >= len(c.input)/2 || len(c.input) == cap(c.input) {
-				compactRegion := startTraceRegion("epoll.read-buffer.compact")
-				copy(c.input, c.input[c.readOff:])
-				endTraceRegion(compactRegion)
-				c.input = c.input[:len(c.input)-c.readOff]
-				c.readOff = 0
-			}
-		}
-		if len(c.input) == 0 && cap(c.input) == 0 && cap(c.spare) > 0 {
-			c.input = c.spare[:0]
+		if len(c.input.data) == 0 && cap(c.spare) > 0 {
+			c.input = newByteRing(c.spare)
 			c.spare = nil
 		}
-		if len(c.input) == cap(c.input) {
-			growRegion := startTraceRegion("epoll.read-buffer.grow")
-			newCap := cap(c.input) * 2
-			if newCap < defaultReadBuffer {
-				newCap = defaultReadBuffer
-			}
-			if newCap == 0 {
-				newCap = defaultReadBuffer
-			}
-			next := make([]byte, len(c.input), newCap)
-			copy(next, c.input)
-			c.input = next
-			endTraceRegion(growRegion)
-		}
-		if cap(c.input) == 0 {
-			c.input = make([]byte, 0, defaultReadBuffer)
-		}
-		free := c.input[len(c.input):cap(c.input)]
+		free := c.input.writable()
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
 		n, err := unix.Read(c.fd, free)
 		endTraceRegion(readRegion)
 		if n > 0 {
-			c.input = c.input[:len(c.input)+n]
+			c.input.commitWrite(n)
 			if c.readWaiters.Load() > 0 {
 				c.cond.Broadcast()
 			}
@@ -636,7 +599,7 @@ func (c *Conn) setReadError(err error) {
 
 func (c *Conn) hasBufferedInput() bool {
 	c.mu.Lock()
-	ok := c.readOff < len(c.input)
+	ok := c.input.size > 0
 	c.mu.Unlock()
 	return ok
 }
@@ -648,19 +611,13 @@ func (c *Conn) Read(p []byte) (int, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for c.readOff == len(c.input) && c.readErr == nil && !c.closed.Load() {
+	for c.input.size == 0 && c.readErr == nil && !c.closed.Load() {
 		c.readWaiters.Add(1)
 		c.cond.Wait()
 		c.readWaiters.Add(-1)
 	}
-	if c.readOff < len(c.input) {
-		n := copy(p, c.input[c.readOff:])
-		c.readOff += n
-		if c.readOff == len(c.input) {
-			c.input = c.input[:0]
-			c.readOff = 0
-		}
-		return n, nil
+	if c.input.size > 0 {
+		return c.input.readInto(p), nil
 	}
 	if c.readErr != nil {
 		return 0, c.readErr
@@ -668,23 +625,18 @@ func (c *Conn) Read(p []byte) (int, error) {
 	return 0, net.ErrClosed
 }
 
-// TakeBuffered transfers ownership of all currently buffered bytes to the
-// serialized protocol worker without copying. The previous worker buffer can
-// be returned with RecycleBuffer for reuse by the next socket read cycle.
+// TakeBuffered transfers buffered input to the serialized protocol worker.
+// Contiguous data is transferred without copying; wrapped ring data is
+// linearized once because the current HTTP parser consumes a contiguous slice.
+// Returned storage can be passed to RecycleBuffer for reuse.
 func (c *Conn) TakeBuffered() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.readOff == 0 {
-		out := c.input
-		c.input = c.spare[:0]
+	out := c.input.take()
+	if len(c.input.data) == 0 && cap(c.spare) > 0 {
+		c.input = newByteRing(c.spare)
 		c.spare = nil
-		return out
 	}
-	copyRegion := startTraceRegion("epoll.read-buffer.take-copy")
-	out := append([]byte(nil), c.input[c.readOff:]...)
-	endTraceRegion(copyRegion)
-	c.input = c.input[:0]
-	c.readOff = 0
 	return out
 }
 
@@ -702,12 +654,7 @@ func (c *Conn) RecycleBuffer(buf []byte) {
 // ReadAvailable copies currently buffered bytes without blocking.
 func (c *Conn) ReadAvailable(dst []byte) int {
 	c.mu.Lock()
-	n := copy(dst, c.input[c.readOff:])
-	c.readOff += n
-	if c.readOff == len(c.input) {
-		c.input = c.input[:0]
-		c.readOff = 0
-	}
+	n := c.input.readInto(dst)
 	c.mu.Unlock()
 	return n
 }
@@ -733,17 +680,14 @@ func (c *Conn) ReadError() error { c.mu.Lock(); err := c.readErr; c.mu.Unlock();
 
 func (c *Conn) Buffered() int {
 	c.mu.Lock()
-	n := len(c.input) - c.readOff
+	n := c.input.size
 	c.mu.Unlock()
 	return n
 }
 
 func (c *Conn) appendBuffered(dst []byte) []byte {
 	c.mu.Lock()
-	dst = append(dst, c.input[c.readOff:]...)
-	c.readOff = len(c.input)
-	c.input = c.input[:0]
-	c.readOff = 0
+	dst = c.input.appendTo(dst)
 	c.mu.Unlock()
 	return dst
 }
