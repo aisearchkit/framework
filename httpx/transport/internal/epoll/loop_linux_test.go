@@ -607,7 +607,8 @@ func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := io.WriteString(conn, "hel"); err != nil {
+	first := "hel" + strings.Repeat("x", 8<<10)
+	if _, err := io.WriteString(conn, first); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
@@ -615,12 +616,13 @@ func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	got := make([]byte, 5)
+	want := strings.ToUpper(first + "lo")
+	got := make([]byte, len(want))
 	if _, err := io.ReadFull(conn, got); err != nil {
 		t.Fatalf("read response: %v", err)
 	}
-	if string(got) != "HELLO" {
-		t.Fatalf("response = %q, want HELLO", got)
+	if string(got) != want {
+		t.Fatalf("response length = %d, want %d", len(got), len(want))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

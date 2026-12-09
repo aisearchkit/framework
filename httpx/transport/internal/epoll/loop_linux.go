@@ -366,6 +366,41 @@ func (l *Loop) registerAccepted() {
 	}
 }
 
+// readReadyOnce consumes at most one successful nonblocking read. It is
+// used only by the EPOLLONESHOT worker-owned path: rearming EPOLLIN guarantees
+// another readiness notification when unread socket data remains.
+func (l *Loop) readReadyOnce(c *Conn) error {
+	c.mu.Lock()
+	if len(c.input.data) == 0 && cap(c.spare) > 0 {
+		c.input = newByteRing(c.spare)
+		c.spare = nil
+	}
+	free := c.input.writable()
+	for {
+		n, err := unix.Read(c.fd, free)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if n > 0 {
+			c.input.commitWrite(n)
+			if c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+		}
+		c.mu.Unlock()
+		if err != nil {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.EOF
+		}
+		return nil
+	}
+}
+
 func (l *Loop) readReady(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
@@ -497,7 +532,11 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 			c.loop.queueWrite(c)
 		}
 	}()
-	if err := l.readReady(c); err != nil {
+	// EPOLLONESHOT gives this worker exclusive ownership until rearm. Read
+	// once rather than issuing a second syscall solely to observe EAGAIN; if
+	// bytes remain in the socket, rearming level-triggered EPOLLIN delivers
+	// another event after this request has been processed.
+	if err := l.readReadyOnce(c); err != nil {
 		if errors.Is(err, io.EOF) {
 			c.markReadClosed()
 			c.setReadError(io.EOF)
