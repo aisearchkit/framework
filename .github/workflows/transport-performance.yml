@@ -110,7 +110,19 @@ jobs:
           git add history/*.json
           if ! git diff --cached --quiet; then
             git commit -m "perf: record transport benchmark $GITHUB_RUN_ID"
-            git push origin HEAD:performance-data
+            # Different refs can run the benchmark concurrently. Rebase the
+            # unique snapshot commit onto the latest history before retrying
+            # the shared performance-data push.
+            for attempt in 1 2 3 4 5; do
+              git fetch origin performance-data
+              git rebase origin/performance-data
+              if git push origin HEAD:performance-data; then
+                exit 0
+              fi
+              sleep $((attempt * 2))
+            done
+            echo "Unable to persist benchmark history after 5 attempts" >&2
+            exit 1
           fi
       - name: Upload HTML report, flame graphs and raw data
         if: always()
