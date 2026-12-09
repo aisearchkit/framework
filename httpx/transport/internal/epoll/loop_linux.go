@@ -72,6 +72,8 @@ type Loop struct {
 	workerPollers      []*workerPoller
 	nextWorkerPoller   atomic.Uint64
 	nextWorkerShard    atomic.Uint64
+	nextEventKey       atomic.Uint32
+	connsFast          []atomic.Pointer[Conn]
 	workerQueue        chan *Conn
 	workerQueues       []chan *Conn
 	workerPending      [][]*Conn
@@ -129,6 +131,7 @@ type Conn struct {
 	localAddr                    net.Addr
 	remoteAddr                   net.Addr
 	pollKey                      int32
+	eventKey                     uint32
 	fd                           int
 	mu                           sync.Mutex
 	cond                         *sync.Cond
@@ -202,6 +205,7 @@ func New(workers int) (*Loop, error) {
 		workerPollerMode: workerPollerMode,
 		statsEnabled:     os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		accepted:         make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
+		connsFast:    make([]atomic.Pointer[Conn], 1<<16),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		stopCh: make(chan struct{}), serveDone: make(chan struct{}),
 	}, nil
@@ -345,10 +349,15 @@ func (l *Loop) dispatch() error {
 				l.drainPendingTasks()
 				continue
 			}
-			l.connsMu.RLock()
-			conn := l.conns[fd]
-			l.connsMu.RUnlock()
-			if conn == nil {
+			var conn *Conn
+			if fd >= 0 && fd < len(l.connsFast) {
+				conn = l.connsFast[fd].Load()
+			} else {
+				l.connsMu.RLock()
+				conn = l.conns[fd]
+				l.connsMu.RUnlock()
+			}
+			if conn == nil || conn.eventKey != uint32(events[i].Pad) {
 				continue
 			}
 			if l.workerOwnedIO {
@@ -420,6 +429,10 @@ func (l *Loop) registerAccepted() {
 				continue
 			}
 			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			c.eventKey = l.nextEventKey.Add(1)
+			if c.eventKey == 0 {
+				c.eventKey = l.nextEventKey.Add(1)
+			}
 			if l.workerOwnedIO && len(l.workerQueues) > 0 {
 				c.workerShard = int((l.nextWorkerShard.Add(1) - 1) % uint64(len(l.workerQueues)))
 			}
@@ -428,7 +441,7 @@ func (l *Loop) registerAccepted() {
 			if l.workerOwnedIO {
 				events |= unix.EPOLLET
 			}
-			ev := &unix.EpollEvent{Events: events, Fd: int32(fd)}
+			ev := &unix.EpollEvent{Events: events, Fd: int32(fd), Pad: int32(c.eventKey)}
 			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
 				_ = nc.Close()
 				continue
@@ -436,6 +449,9 @@ func (l *Loop) registerAccepted() {
 			l.connsMu.Lock()
 			c.registered = true
 			l.conns[fd] = c
+			if fd >= 0 && fd < len(l.connsFast) {
+				l.connsFast[fd].Store(c)
+			}
 			l.connsMu.Unlock()
 			if l.onAccept != nil {
 				if err := l.onAccept(c); err != nil {
@@ -1071,10 +1087,16 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 		}
 		return nil
 	}
+	eventFD := int32(c.fd)
+	eventPad := int32(c.eventKey)
+	if c.poller != nil {
+		eventFD = c.pollKey
+		eventPad = 0
+	}
 	if c.loop.statsEnabled {
 		c.loop.epollCtlCalls.Add(1)
 	}
-	if err := unix.EpollCtl(epfd, op, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
+	if err := unix.EpollCtl(epfd, op, c.fd, &unix.EpollEvent{Events: events, Fd: eventFD, Pad: eventPad}); err != nil {
 		return err
 	}
 	c.registered = true
@@ -1554,6 +1576,9 @@ func (l *Loop) remove(c *Conn) {
 	l.connsMu.Lock()
 	if l.conns[c.fd] == c {
 		delete(l.conns, c.fd)
+	}
+	if c.poller == nil && c.fd >= 0 && c.fd < len(l.connsFast) && l.connsFast[c.fd].Load() == c {
+		l.connsFast[c.fd].Store(nil)
 	}
 	l.connsMu.Unlock()
 	epfd := l.epfd
