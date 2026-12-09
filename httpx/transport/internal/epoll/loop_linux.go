@@ -58,45 +58,37 @@ type ReadyHandler func(*Conn) bool
 // pool. Read readiness is coalesced per connection: at most one queued/running
 // handler task exists for a connection, regardless of the number of EPOLLIN
 // notifications received while it is active.
-const writeQueueShardCount = 16
-
-type writeQueueShard struct {
-	mu      sync.Mutex
-	pending []*Conn
-	batch   []*Conn
-}
-
 type Loop struct {
-	epfd             int
-	wakefd           int
-	lifecycleMu      sync.RWMutex
-	listener         net.Listener
-	handler          Handler
-	ready            ReadyHandler
-	onAccept         func(*Conn) error
-	workers          int
-	workerOwnedIO    bool
-	workerQueue      chan *Conn
-	queueDepth       int
-	pendingMu        sync.Mutex
-	pending          []*Conn
-	pendingHead      int
-	pendingCount     atomic.Int64
-	accepted         chan net.Conn
-	connsMu          sync.RWMutex
-	conns            map[int]*Conn
-	closed           atomic.Bool
-	serveDone        chan struct{}
-	workersWG        sync.WaitGroup
-	acceptWG         sync.WaitGroup
-	closeOnce        sync.Once
-	writeMu          sync.Mutex
-	readyPending     []*Conn
-	readyBatch       []*Conn
-	writeShards      [writeQueueShardCount]writeQueueShard
-	writeWakePending atomic.Bool
-	wakePending      bool
-	serveError       error
+	epfd          int
+	wakefd        int
+	lifecycleMu   sync.RWMutex
+	listener      net.Listener
+	handler       Handler
+	ready         ReadyHandler
+	onAccept      func(*Conn) error
+	workers       int
+	workerOwnedIO bool
+	workerQueue   chan *Conn
+	queueDepth    int
+	pendingMu     sync.Mutex
+	pending       []*Conn
+	pendingHead   int
+	pendingCount  atomic.Int64
+	accepted      chan net.Conn
+	connsMu       sync.RWMutex
+	conns         map[int]*Conn
+	closed        atomic.Bool
+	serveDone     chan struct{}
+	workersWG     sync.WaitGroup
+	acceptWG      sync.WaitGroup
+	closeOnce     sync.Once
+	writeMu       sync.Mutex
+	readyPending  []*Conn
+	readyBatch    []*Conn
+	writePending  []*Conn
+	writeBatch    []*Conn
+	wakePending   bool
+	serveError    error
 }
 
 // Conn is a socket registered in its Loop. The default mode assigns socket
@@ -1035,11 +1027,12 @@ func (l *Loop) queueWrite(c *Conn) {
 	if c == nil || c.closed.Load() || !c.writeQueued.CompareAndSwap(false, true) {
 		return
 	}
-	shard := &l.writeShards[uint(c.fd)%uint(len(l.writeShards))]
-	shard.mu.Lock()
-	shard.pending = append(shard.pending, c)
-	shard.mu.Unlock()
-	if !l.writeWakePending.Swap(true) {
+	l.writeMu.Lock()
+	l.writePending = append(l.writePending, c)
+	signal := !l.wakePending
+	l.wakePending = true
+	l.writeMu.Unlock()
+	if signal {
 		l.wakeDispatcher()
 	}
 }
@@ -1068,48 +1061,45 @@ func (l *Loop) dispatchReady(c *Conn) {
 }
 
 func (l *Loop) drainPendingTasks() {
-	// Clear the write wake flag before taking shard snapshots. A producer
-	// racing after its shard is detached will observe false and signal another
-	// eventfd wake, so no queued connection can be stranded between batches.
-	l.writeWakePending.Store(false)
-
+	// Swap the pending slices with the previous batch buffers instead of
+	// copying every queued connection into a second slice. Producers append to
+	// the now-detached pending buffers while the dispatcher drains this batch.
 	l.writeMu.Lock()
 	readyBatch := l.readyPending
 	l.readyPending = l.readyBatch[:0]
 	l.readyBatch = readyBatch
+	writeBatch := l.writePending
+	l.writePending = l.writeBatch[:0]
+	l.writeBatch = writeBatch
 	l.wakePending = false
 	l.writeMu.Unlock()
 
-	for i := range l.writeShards {
-		shard := &l.writeShards[i]
-		shard.mu.Lock()
-		writeBatch := shard.pending
-		shard.pending = shard.batch[:0]
-		shard.batch = writeBatch
-		shard.mu.Unlock()
-
-		for _, c := range writeBatch {
-			c.writeQueued.Store(false)
-			if c.closed.Load() {
-				continue
-			}
-			if err := c.writeReady(); err != nil {
-				_ = c.Close()
-			}
+	for _, c := range writeBatch {
+		c.writeQueued.Store(false)
+		if c.closed.Load() {
+			continue
 		}
-		for j := range writeBatch {
-			writeBatch[j] = nil
+		if err := c.writeReady(); err != nil {
+			_ = c.Close()
 		}
-		shard.batch = writeBatch[:0]
 	}
-
 	for _, c := range readyBatch {
 		l.dispatchReady(c)
 	}
+
+	// Clear pointer slots only after processing, then make these buffers
+	// available for the next swap. This also prevents completed connections
+	// from being retained by the reusable batch capacity.
 	for i := range readyBatch {
 		readyBatch[i] = nil
 	}
+	for i := range writeBatch {
+		writeBatch[i] = nil
+	}
+	// Batch buffers are dispatcher-owned; producers only touch the pending
+	// slices under writeMu, so resetting these detached buffers needs no lock.
 	l.readyBatch = readyBatch[:0]
+	l.writeBatch = writeBatch[:0]
 }
 
 func (c *Conn) closePendingOutput() bool {
