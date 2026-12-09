@@ -78,7 +78,6 @@ type Loop struct {
 	conns        map[int]*Conn
 	closed       atomic.Bool
 	serveDone    chan struct{}
-	started      chan struct{}
 	workersWG    sync.WaitGroup
 	acceptWG     sync.WaitGroup
 	closeOnce    sync.Once
@@ -161,14 +160,9 @@ func New(workers int) (*Loop, error) {
 		queueDepth: queueDepth,
 		accepted:   make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
-		serveDone: make(chan struct{}), started: make(chan struct{}),
+		serveDone: make(chan struct{}),
 	}, nil
 }
-
-// Started is closed after ServeWithHandlers has installed its listener and
-// started its accept loop. It allows a supervisor to safely shut down a loop
-// immediately after starting it in another goroutine.
-func (l *Loop) Started() <-chan struct{} { return l.started }
 
 // Serve blocks until the listener is closed or a permanent poller error occurs.
 func (l *Loop) Serve(listener net.Listener, handler Handler) error {
@@ -200,7 +194,6 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
-	close(l.started)
 	err := l.dispatch()
 	l.shutdown()
 	l.acceptWG.Wait()

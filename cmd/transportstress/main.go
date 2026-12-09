@@ -83,7 +83,6 @@ type report struct {
 	CPUModel        string        `json:"cpu_model"`
 	UploadSizeBytes int           `json:"upload_size_bytes"`
 	EpollWorkers    int           `json:"epoll_workers,omitempty"`
-	EpollPollers    int           `json:"epoll_pollers,omitempty"`
 	TLS             bool          `json:"tls"`
 	Idle            []snapshot    `json:"idle_snapshots"`
 	HoldSeconds     float64       `json:"hold_seconds"`
@@ -168,13 +167,6 @@ func run(cfg config) (report, error) {
 			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 				out.EpollWorkers = value
 			}
-		}
-		out.EpollPollers = runtime.GOMAXPROCS(0)
-		if out.EpollPollers > 4 {
-			out.EpollPollers = 4
-		}
-		if out.EpollPollers > out.EpollWorkers {
-			out.EpollPollers = out.EpollWorkers
 		}
 	}
 	out.Notes = []string{
