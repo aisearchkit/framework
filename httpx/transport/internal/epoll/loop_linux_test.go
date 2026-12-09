@@ -633,3 +633,101 @@ func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWorkerOwnedIOConsumesEdgeArrivingDuringHandler(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_IO", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	accepted := make(chan *Conn, 1)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, func(c *Conn) error {
+			accepted <- c
+			return nil
+		}, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{'\n'})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			index := bytes.IndexByte(line, '\n')
+			if index < 0 {
+				mu.Unlock()
+				return errors.New("worker invoked before a complete line")
+			}
+			request := append([]byte(nil), line[:index]...)
+			partial[c] = append(partial[c][:0], line[index+1:]...)
+			mu.Unlock()
+			if bytes.Equal(request, []byte("one")) {
+				close(started)
+				<-release
+			}
+			response := bytes.ToUpper(request)
+			response = append(response, '\n')
+			_, err := c.Write(response)
+			return err
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var acceptedConn *Conn
+	select {
+	case acceptedConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection was not accepted")
+	}
+	if _, err := io.WriteString(conn, "one\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not reach its handler")
+	}
+	if _, err := io.WriteString(conn, "two\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the dispatcher has observed the ET edge while the worker
+	// owns the connection; the pending-edge handoff must not lose this request.
+	deadline := time.Now().Add(2 * time.Second)
+	for !acceptedConn.pendingReady.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !acceptedConn.pendingReady.Load() {
+		t.Fatal("dispatcher did not record the edge while the worker was active")
+	}
+	close(release)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response := make([]byte, len("ONE\nTWO\n"))
+	if _, err := io.ReadFull(conn, response); err != nil {
+		t.Fatalf("read pipelined responses: %v", err)
+	}
+	if string(response) != "ONE\nTWO\n" {
+		t.Fatalf("responses = %q", response)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
