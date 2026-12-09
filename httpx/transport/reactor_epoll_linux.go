@@ -20,10 +20,11 @@ import (
 )
 
 type reactorLoopSet struct {
-	mu       sync.Mutex
-	listener net.Listener
-	loops    []*epoll.Loop
-	closed   bool
+	mu         sync.Mutex
+	listener   net.Listener
+	loops      []*epoll.Loop
+	closed     bool
+	acceptDone chan struct{}
 }
 
 func (s *reactorLoopSet) add(loop *epoll.Loop) bool {
@@ -36,7 +37,7 @@ func (s *reactorLoopSet) add(loop *epoll.Loop) bool {
 	return true
 }
 
-func (s *reactorLoopSet) Shutdown(ctx context.Context) error {
+func (s *reactorLoopSet) stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
@@ -49,8 +50,6 @@ func (s *reactorLoopSet) Shutdown(ctx context.Context) error {
 
 	var firstErr error
 	for _, loop := range loops {
-		// A loop may have been added to the set just before its Serve goroutine
-		// was launched. Wait until it owns its listener before shutting it down.
 		<-loop.Started()
 		if err := loop.Shutdown(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -59,12 +58,49 @@ func (s *reactorLoopSet) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
+func (s *reactorLoopSet) Shutdown(ctx context.Context) error {
+	firstErr := s.stop(ctx)
+	select {
+	case <-s.acceptDone:
+	case <-ctx.Done():
+		if firstErr == nil {
+			firstErr = ctx.Err()
+		}
+	}
+	return firstErr
+}
+
+func (s *reactorLoopSet) acceptAndDistribute() error {
+	next := 0
+	for {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		loops := append([]*epoll.Loop(nil), s.loops...)
+		s.mu.Unlock()
+		accepted := false
+		for attempt := 0; attempt < len(loops); attempt++ {
+			index := (next + attempt) % len(loops)
+			if err := loops[index].SubmitAccepted(conn); err == nil {
+				next = (index + 1) % len(loops)
+				accepted = true
+				break
+			}
+		}
+		if !accepted {
+			_ = conn.Close()
+			return net.ErrClosed
+		}
+	}
+}
+
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
 	if requiresStandardTransport(server) {
 		return false, nil
 	}
-	tcpListener, ok := listener.(*net.TCPListener)
-	if !ok {
+	if _, ok := listener.(*net.TCPListener); !ok {
 		return false, nil
 	}
 	maxBody := server.MaxRequestBodySize
@@ -91,28 +127,6 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 		pollers = totalWorkers
 	}
 
-	// A duplicated TCP listener descriptor refers to the same kernel listening
-	// socket. Independent accept loops can therefore distribute accepted
-	// connections to independent epoll instances without sharing an epoll fd.
-	listeners := []net.Listener{listener}
-	if pollers > 1 {
-		file, fileErr := tcpListener.File()
-		if fileErr == nil {
-			for i := 1; i < pollers; i++ {
-				clone, cloneErr := net.FileListener(file)
-				if cloneErr != nil {
-					for _, created := range listeners[1:] {
-						_ = created.Close()
-					}
-					listeners = listeners[:1]
-					break
-				}
-				listeners = append(listeners, clone)
-			}
-			_ = file.Close()
-		}
-	}
-	pollers = len(listeners)
 	workersPerPoller := (totalWorkers + pollers - 1) / pollers
 
 	r.mu.Lock()
@@ -120,7 +134,8 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 		r.ipCounts = make(map[string]int)
 	}
 	r.mu.Unlock()
-	set := &reactorLoopSet{listener: listener, loops: make([]*epoll.Loop, 0, pollers)}
+	set := &reactorLoopSet{listener: listener, loops: make([]*epoll.Loop, 0, pollers), acceptDone: make(chan struct{})}
+	defer close(set.acceptDone)
 	r.mu.Lock()
 	r.nativeLoop = set
 	r.fallback = false
@@ -128,13 +143,10 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 
 	serveErrors := make(chan error, pollers)
 	startedLoops := 0
-	for i, subListener := range listeners {
+	for i := 0; i < pollers; i++ {
 		loop, err := epoll.New(workersPerPoller)
 		if err != nil {
-			for _, unstarted := range listeners[i:] {
-				_ = unstarted.Close()
-			}
-			_ = set.Shutdown(context.Background())
+			_ = set.stop(context.Background())
 			for j := 0; j < startedLoops; j++ {
 				<-serveErrors
 			}
@@ -146,14 +158,10 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 			return true, err
 		}
 		if !set.add(loop) {
-			_ = subListener.Close()
-			for _, unstarted := range listeners[i+1:] {
-				_ = unstarted.Close()
-			}
 			break
 		}
-		go func(loop *epoll.Loop, subListener net.Listener) {
-			serveErrors <- loop.ServeWithHandlers(subListener, func(c *epoll.Conn) error {
+		go func(loop *epoll.Loop) {
+			serveErrors <- loop.ServeAccepted(func(c *epoll.Conn) error {
 				return r.serveEpollAccept(server, epollReactorConn{Conn: c})
 			}, func(c *epoll.Conn) bool {
 				return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
@@ -164,11 +172,12 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 				}
 				return requestErr
 			})
-		}(loop, subListener)
+		}(loop)
 		<-loop.Started()
 		startedLoops++
 	}
 	if startedLoops == 0 {
+		_ = set.stop(context.Background())
 		r.mu.Lock()
 		if r.nativeLoop == set {
 			r.nativeLoop = nil
@@ -177,13 +186,24 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 		return true, nil
 	}
 
-	// Any sub-reactor exiting ends the set. This propagates external listener
-	// closure and permanent poller errors to every other independent loop.
-	firstErr := <-serveErrors
-	_ = set.Shutdown(context.Background())
+	// The main acceptor assigns sockets round-robin. A sub-reactor failure
+	// closes the listener, which unblocks Accept and shuts down the whole set.
+	firstSubError := make(chan error, 1)
+	go func() {
+		err := <-serveErrors
+		firstSubError <- err
+		_ = listener.Close()
+	}()
+	acceptErr := set.acceptAndDistribute()
+	_ = set.stop(context.Background())
+	firstErr := <-firstSubError
 	for i := 1; i < startedLoops; i++ {
 		<-serveErrors
 	}
+	if acceptErr != nil && !errors.Is(acceptErr, net.ErrClosed) && firstErr == nil {
+		firstErr = acceptErr
+	}
+
 	r.mu.Lock()
 	if r.nativeLoop == set {
 		r.nativeLoop = nil

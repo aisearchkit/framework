@@ -1320,10 +1320,10 @@ gate before being retained. In particular, throughput and p95/p99 at 512,
 
 The single-dispatcher design remains a throughput bottleneck even after
 simplifying the worker scheduler. The Linux Reactor now creates independent
-epoll loops, each with its own eventfd, accept loop, connection map, and bounded
-shared FIFO worker queue. The loops accept from duplicated descriptors of the
-same TCP listening socket, so the kernel distributes connections among them.
-No epoll fd is waited on concurrently by multiple dispatcher goroutines.
+epoll loops, each with its own eventfd, connection map, and bounded shared FIFO
+worker queue. A single main acceptor distributes accepted sockets round-robin
+to the sub-reactors. No epoll fd is waited on concurrently by multiple
+dispatcher goroutines.
 
 The default poller count follows `GOMAXPROCS`, capped at four and at the total
 worker count. Workers are distributed across pollers. The performance report

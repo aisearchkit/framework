@@ -165,8 +165,8 @@ func New(workers int) (*Loop, error) {
 	}, nil
 }
 
-// Started is closed after ServeWithHandlers has installed its listener and
-// started its accept loop. It allows a supervisor to safely shut down a loop
+// Started is closed after a Serve method has installed its handlers and
+// started the dispatcher. It allows a supervisor to safely shut down a loop
 // immediately after starting it in another goroutine.
 func (l *Loop) Started() <-chan struct{} { return l.started }
 
@@ -194,12 +194,34 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	l.lifecycleMu.Lock()
 	l.listener, l.handler, l.ready, l.onAccept = listener, handler, ready, onAccept
 	l.lifecycleMu.Unlock()
+	return l.serve(true)
+}
+
+// ServeAccepted runs a sub-reactor without its own accept loop. A main reactor
+// submits accepted sockets through SubmitAccepted, keeping each sub-reactor's
+// epoll instance and connection set independent.
+func (l *Loop) ServeAccepted(onAccept func(*Conn) error, ready ReadyHandler, handler Handler) error {
+	if handler == nil {
+		return errors.New("epoll: handler is required")
+	}
+	if l.handler != nil {
+		return errors.New("epoll: loop already serving")
+	}
+	l.lifecycleMu.Lock()
+	l.listener, l.handler, l.ready, l.onAccept = nil, handler, ready, onAccept
+	l.lifecycleMu.Unlock()
+	return l.serve(false)
+}
+
+func (l *Loop) serve(accept bool) error {
 	for i := 0; i < l.workers; i++ {
 		l.workersWG.Add(1)
 		go l.worker(l.workerQueue)
 	}
-	l.acceptWG.Add(1)
-	go l.acceptLoop()
+	if accept {
+		l.acceptWG.Add(1)
+		go l.acceptLoop()
+	}
 	close(l.started)
 	err := l.dispatch()
 	l.shutdown()
@@ -213,6 +235,31 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 		return nil
 	}
 	return err
+}
+
+// SubmitAccepted transfers an accepted socket to this sub-reactor. It blocks
+// only when the bounded registration queue is full and returns when the loop
+// shuts down, providing backpressure to the main acceptor.
+func (l *Loop) SubmitAccepted(conn net.Conn) error {
+	if conn == nil {
+		return errors.New("epoll: accepted connection is nil")
+	}
+	if l.closed.Load() {
+		_ = conn.Close()
+		return net.ErrClosed
+	}
+	select {
+	case l.accepted <- conn:
+		if l.closed.Load() {
+			_ = conn.Close()
+			return net.ErrClosed
+		}
+		l.wakeDispatcher()
+		return nil
+	case <-l.serveDone:
+		_ = conn.Close()
+		return net.ErrClosed
+	}
 }
 
 func (l *Loop) acceptLoop() {
@@ -1065,6 +1112,17 @@ func (l *Loop) Shutdown(ctx context.Context) error {
 func (l *Loop) shutdown() {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
+		for {
+			select {
+			case conn := <-l.accepted:
+				if conn != nil {
+					_ = conn.Close()
+				}
+			default:
+				goto acceptedDrained
+			}
+		}
+	acceptedDrained:
 		l.lifecycleMu.RLock()
 		listener := l.listener
 		l.lifecycleMu.RUnlock()
