@@ -159,9 +159,9 @@ func run(cfg config) (report, error) {
 	out.NumCPU, out.GOMAXPROCS, out.CPUModel = runtime.NumCPU(), runtime.GOMAXPROCS(0), readCPUModel()
 	out.UploadSizeBytes = cfg.uploadSize
 	if cfg.backend == "reactor" {
-		out.EpollWorkers = runtime.GOMAXPROCS(0) * 4
-		if out.EpollWorkers < 4 {
-			out.EpollWorkers = 4
+		out.EpollWorkers = runtime.GOMAXPROCS(0)
+		if out.EpollWorkers < 1 {
+			out.EpollWorkers = 1
 		}
 		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {

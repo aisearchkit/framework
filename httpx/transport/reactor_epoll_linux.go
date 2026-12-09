@@ -29,9 +29,9 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	if maxBody <= 0 {
 		maxBody = fasthttp.DefaultMaxRequestBodySize
 	}
-	workers := runtime.GOMAXPROCS(0) * 4
-	if workers < 4 {
-		workers = 4
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
 	}
 	if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 		if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {

@@ -1294,3 +1294,23 @@ acceptance dimensions. The implementation and tests are retained for review as
 an incremental scheduling experiment, not as a performance-gate pass. Continue
 with Worker wakeup/runnable scheduling and fairness; do not start the 64-KiB
 upload-path refactor until request throughput, p95, and p99 all reach Standard.
+
+### Shared FIFO worker queue and CPU-scaled worker count (2026-12-09)
+
+The previous scheduler allocated one bounded channel per worker and scanned
+all shards on every dispatch to estimate queue depth and worker activity. The
+performance CI runs with `GOMAXPROCS=2`, while the old default created eight
+workers. This introduced avoidable queue selection, atomics, and excess
+runnable workers on a two-P CPU budget.
+
+The current experiment replaces the per-worker channels with one bounded FIFO
+queue consumed by the worker pool. The dispatcher performs one nonblocking
+send; workers naturally take the next task when available. Overflow remains
+bounded and FIFO in a separate pending list. The default worker count now
+tracks `GOMAXPROCS` rather than multiplying it by four. Explicit
+`FRAMEWORK_EPOLL_WORKERS` remains available for controlled CI comparisons.
+
+This is an experiment, not a claimed performance win. It must pass the normal
+correctness/Race CI and the isolated three-run Standard/Reactor performance
+gate before being retained. In particular, throughput and p95/p99 at 512,
+1024, and 4096 connections must meet the existing Standard thresholds.

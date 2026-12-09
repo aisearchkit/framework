@@ -67,12 +67,8 @@ type Loop struct {
 	ready        ReadyHandler
 	onAccept     func(*Conn) error
 	workers      int
-	batchSize    int
-	batchBudget  time.Duration
-	workerQueues []chan *Conn
-	workerBusy   []atomic.Bool
+	workerQueue  chan *Conn
 	queueDepth   int
-	nextWorker   atomic.Uint64
 	pendingMu    sync.Mutex
 	pending      []*Conn
 	pendingHead  int
@@ -137,21 +133,9 @@ func New(workers int) (*Loop, error) {
 		return nil, fmt.Errorf("epoll create: %w", err)
 	}
 	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0) * 4
-		if workers < 4 {
-			workers = 4
-		}
-	}
-	batchSize := 2
-	if configured := os.Getenv("FRAMEWORK_EPOLL_BATCH"); configured != "" {
-		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 32 {
-			batchSize = parsed
-		}
-	}
-	batchBudget := 25 * time.Microsecond
-	if configured := os.Getenv("FRAMEWORK_EPOLL_BATCH_BUDGET_US"); configured != "" {
-		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 1000 {
-			batchBudget = time.Duration(parsed) * time.Microsecond
+		workers = runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
 		}
 	}
 	wakefd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
@@ -170,14 +154,11 @@ func New(workers int) (*Loop, error) {
 			queueDepth = parsed
 		}
 	}
-	workerQueues := make([]chan *Conn, workers)
-	for i := range workerQueues {
-		workerQueues[i] = make(chan *Conn, queueDepth)
-	}
+	workerQueue := make(chan *Conn, workers*queueDepth)
 	return &Loop{
-		epfd: fd, wakefd: wakefd, workers: workers, batchSize: batchSize, batchBudget: batchBudget, workerQueues: workerQueues,
-		workerBusy: make([]atomic.Bool, workers), queueDepth: queueDepth,
-		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
+		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
+		queueDepth: queueDepth,
+		accepted:   make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
 	}, nil
@@ -209,21 +190,16 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	l.lifecycleMu.Unlock()
 	for i := 0; i < l.workers; i++ {
 		l.workersWG.Add(1)
-		go l.worker(i, l.workerQueues[i])
+		go l.worker(l.workerQueue)
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
 	err := l.dispatch()
 	l.shutdown()
 	l.acceptWG.Wait()
-	for _, queue := range l.workerQueues {
-		// Wake idle workers without putting a select on their steady-state
-		// receive path. Busy workers observe l.closed after their current task.
-		select {
-		case queue <- nil:
-		default:
-		}
-	}
+	// Closing the single shared queue wakes idle workers. Busy workers
+	// observe l.closed after their current task and leave without draining it.
+	close(l.workerQueue)
 	l.workersWG.Wait()
 	close(l.serveDone)
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
@@ -414,11 +390,13 @@ func (l *Loop) schedule(c *Conn) {
 	}
 	traceCtx := c.currentTraceContext()
 	if l.pendingCount.Load() == 0 {
-		if l.enqueueLeastLoaded(c) {
+		select {
+		case l.workerQueue <- c:
 			if traceCtx != nil {
 				trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
 			}
 			return
+		default:
 		}
 	}
 	l.pendingMu.Lock()
@@ -430,75 +408,20 @@ func (l *Loop) schedule(c *Conn) {
 	}
 }
 
-// enqueueLeastLoaded directs a task to the least-loaded worker shard. A busy
-// worker counts as one unit even when its channel is empty, so a long-running
-// handler does not attract more work while another worker is idle.
-func (l *Loop) enqueueLeastLoaded(c *Conn) bool {
-	start := int(l.nextWorker.Add(1)-1) % len(l.workerQueues)
-	best := -1
-	bestLoad := int(^uint(0) >> 1)
-	for offset := 0; offset < len(l.workerQueues); offset++ {
-		index := (start + offset) % len(l.workerQueues)
-		load := len(l.workerQueues[index])
-		if l.workerBusy[index].Load() {
-			load++
-		}
-		if load < bestLoad {
-			best, bestLoad = index, load
-		}
-	}
-	if best < 0 {
-		return false
-	}
-	select {
-	case l.workerQueues[best] <- c:
-		return true
-	default:
-		// Queue occupancy may change between the load sample and send. Try
-		// the remaining shards in rotating order rather than overflowing early.
-	}
-	for offset := 1; offset < len(l.workerQueues); offset++ {
-		index := (best + offset) % len(l.workerQueues)
-		select {
-		case l.workerQueues[index] <- c:
-			return true
-		default:
-		}
-	}
-	return false
-}
-
-func (l *Loop) worker(index int, queue <-chan *Conn) {
+// worker consumes the shared bounded FIFO queue. A shared queue avoids the
+// per-request scan of worker shards and naturally assigns the next task to the
+// first worker that becomes available.
+func (l *Loop) worker(queue <-chan *Conn) {
 	defer l.workersWG.Done()
 	for {
 		if l.closed.Load() {
 			return
 		}
-		first := <-queue
-		if first == nil || l.closed.Load() {
+		first, ok := <-queue
+		if !ok || first == nil || l.closed.Load() {
 			return
 		}
-		l.workerBusy[index].Store(true)
-		batchDeadline := time.Now().Add(l.batchBudget)
 		l.processWorkerConn(first)
-		stop := false
-		for n := 1; n < l.batchSize && time.Now().Before(batchDeadline) && !l.closed.Load(); n++ {
-			// This worker is the queue's only receiver, so a positive len is a
-			// stable indication that the following receive will not block.
-			if len(queue) == 0 {
-				break
-			}
-			next := <-queue
-			if next == nil || l.closed.Load() {
-				stop = true
-				break
-			}
-			l.processWorkerConn(next)
-		}
-		l.workerBusy[index].Store(false)
-		if stop || l.closed.Load() {
-			return
-		}
 	}
 }
 
@@ -552,8 +475,10 @@ func (l *Loop) promotePending() {
 			l.pendingCount.Add(-1)
 			continue
 		}
-		if !l.enqueueLeastLoaded(c) {
-			break
+		select {
+		case l.workerQueue <- c:
+		default:
+			return
 		}
 		if traceCtx := c.currentTraceContext(); traceCtx != nil {
 			trace.Log(traceCtx, "epoll.queue", "overflow-promoted")
