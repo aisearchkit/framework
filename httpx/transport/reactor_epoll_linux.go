@@ -51,11 +51,7 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 			workers = value
 		}
 	}
-	pollers := runtime.GOMAXPROCS(0)
-	if pollers > 8 {
-		pollers = 8
-	}
-	group, err := epoll.NewGroup(workers, pollers)
+	loop, err := epoll.New(workers)
 	if err != nil {
 		return true, err
 	}
@@ -65,10 +61,10 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	}
 	r.mu.Unlock()
 	r.mu.Lock()
-	r.nativeLoop = group
+	r.nativeLoop = loop
 	r.fallback = false
 	r.mu.Unlock()
-	err = group.ServeWithHandlers(listener, func(c *epoll.Conn) error {
+	err = loop.ServeWithHandlers(listener, func(c *epoll.Conn) error {
 		return r.serveEpollAccept(server, epollReactorConn{Conn: c})
 	}, func(c *epoll.Conn) bool {
 		return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
@@ -80,7 +76,7 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 		return requestErr
 	})
 	r.mu.Lock()
-	if r.nativeLoop == group {
+	if r.nativeLoop == loop {
 		r.nativeLoop = nil
 	}
 	r.mu.Unlock()
