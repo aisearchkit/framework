@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -60,13 +59,13 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 }
 
 func (l *Loop) serveWorkerPollers() error {
-	pollerCount := min(l.workers, runtime.GOMAXPROCS(0))
+	pollerCount := l.workers
 	if pollerCount < 1 {
 		pollerCount = 1
 	}
-	// Spread the configured connection workers evenly across CPU-local
-	// pollers. Each poller keeps independent task queues for its workers.
-	workersPerPoller := (l.workers + pollerCount - 1) / pollerCount
+	// Keep one worker with each independent poller so each shard has a
+	// bounded, single-consumer connection queue and no cross-shard handoff.
+	workersPerPoller := 1
 	pollers := make([]*workerPoller, 0, pollerCount)
 	for i := 0; i < pollerCount; i++ {
 		poller, err := newWorkerPoller(l, l.queueDepth*8)
