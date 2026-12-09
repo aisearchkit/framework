@@ -58,6 +58,9 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 		conns:      make(map[int]*Conn),
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
+		tasks:      make(chan *Conn, queueSize),
+		completed:  make(chan pollerTaskResult, queueSize),
+		pending:    make([]*Conn, 0, queueSize),
 	}, nil
 }
 
@@ -98,6 +101,11 @@ func (l *Loop) serveWorkerPollers() error {
 				default:
 				}
 			}
+		}(poller)
+		l.workersWG.Add(1)
+		go func(p *workerPoller) {
+			defer l.workersWG.Done()
+			p.runWorker()
 		}(poller)
 	}
 	l.acceptWG.Add(1)
