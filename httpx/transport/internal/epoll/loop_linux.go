@@ -957,6 +957,36 @@ func (c *Conn) writeReady() error {
 			c.mu.Unlock()
 			return io.ErrNoProgress
 		}
+
+		// The common case is a single successful write that drains the entire
+		// response. Finish that transition while still holding the lock instead
+		// of unlocking and immediately reacquiring it just to discover an empty
+		// queue and remove EPOLLOUT interest.
+		if len(c.writeInFlight) == 0 && len(c.writeBuf) == 0 && c.writeBytes == 0 {
+			closeAfterWrite := c.closeAfterWrite
+			if c.clearWriteDeadlineAfterDrain {
+				c.writeDeadline = time.Time{}
+				c.clearWriteDeadlineAfterDrain = false
+			}
+			if c.writeTimer != nil {
+				c.writeTimer.Stop()
+				c.writeTimer = nil
+			}
+			if c.writeArmed {
+				if err := c.modifyEventsLocked(false); err != nil {
+					endTraceRegion(lockHold)
+					c.mu.Unlock()
+					return err
+				}
+				c.writeArmed = false
+			}
+			endTraceRegion(lockHold)
+			c.mu.Unlock()
+			if closeAfterWrite {
+				return c.Close()
+			}
+			return nil
+		}
 		endTraceRegion(lockHold)
 		c.mu.Unlock()
 	}
