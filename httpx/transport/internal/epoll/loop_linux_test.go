@@ -845,6 +845,12 @@ func TestWorkerPollerConsumesEdgeWhileConnectionOwned(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("connection was not accepted")
 	}
+	if serverConn.netConn != nil {
+		t.Fatal("worker-poller connection still owns a runtime net.Conn")
+	}
+	if serverConn.LocalAddr() == nil || serverConn.RemoteAddr() == nil {
+		t.Fatal("detached connection lost its socket addresses")
+	}
 	if _, err := io.WriteString(conn, "one\n"); err != nil {
 		t.Fatal(err)
 	}

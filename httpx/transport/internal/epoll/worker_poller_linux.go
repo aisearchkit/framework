@@ -27,7 +27,7 @@ type workerPoller struct {
 	workersWG  sync.WaitGroup
 	workers    int
 	connsMu    sync.RWMutex
-	conns      map[int]*Conn
+	conns      map[int32]*Conn
 	writeMu    sync.Mutex
 	writeQueue []*Conn
 	writeBatch []*Conn
@@ -52,7 +52,7 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 	return &workerPoller{
 		loop: loop, epfd: epfd, wakefd: wakefd,
 		accepted:   make(chan net.Conn, queueSize),
-		conns:      make(map[int]*Conn),
+		conns:      make(map[int32]*Conn),
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
 	}, nil
@@ -166,15 +166,15 @@ func (p *workerPoller) run() error {
 			return fmt.Errorf("worker epoll wait: %w", err)
 		}
 		for i := 0; i < n; i++ {
-			fd := int(events[i].Fd)
-			if fd == p.wakefd {
+			key := events[i].Fd
+			if int(key) == p.wakefd {
 				p.drainWake()
 				p.registerAccepted()
 				p.drainPendingWrites()
 				continue
 			}
 			p.connsMu.RLock()
-			conn := p.conns[fd]
+			conn := p.conns[key]
 			p.connsMu.RUnlock()
 			if conn == nil || conn.closed.Load() {
 				continue
@@ -212,14 +212,34 @@ func (p *workerPoller) registerAccepted() {
 				continue
 			}
 			fd := -1
-			if err := raw.Control(func(value uintptr) { fd = int(value) }); err != nil || fd < 0 {
+			var dupErr error
+			controlErr := raw.Control(func(value uintptr) {
+				fd, dupErr = unix.Dup(int(value))
+			})
+			if controlErr != nil || dupErr != nil || fd < 0 {
+				if fd >= 0 {
+					_ = unix.Close(fd)
+				}
 				_ = nc.Close()
 				continue
 			}
-			conn := &Conn{loop: p.loop, poller: p, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			unix.CloseOnExec(fd)
+			if err := unix.SetNonblock(fd, true); err != nil {
+				_ = unix.Close(fd)
+				_ = nc.Close()
+				continue
+			}
+			localAddr, remoteAddr := nc.LocalAddr(), nc.RemoteAddr()
+			// The duplicate is now the sole socket descriptor owned by this
+			// poller. Closing the original net.Conn unregisters its FD from the
+			// Go runtime netpoller; pollKey prevents stale events from matching a
+			// later connection when the numeric socket FD is reused.
+			key := int32(p.nextKey.Add(1) | (1 << 31))
+			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
 			conn.cond = sync.NewCond(&conn.mu)
-			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: int32(fd)}
+			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: key}
 			if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, event); err != nil {
+				_ = unix.Close(fd)
 				_ = nc.Close()
 				continue
 			}
@@ -227,9 +247,10 @@ func (p *workerPoller) registerAccepted() {
 			p.loop.connsMu.Lock()
 			p.connsMu.Lock()
 			p.loop.conns[fd] = conn
-			p.conns[fd] = conn
+			p.conns[key] = conn
 			p.connsMu.Unlock()
 			p.loop.connsMu.Unlock()
+			_ = nc.Close()
 
 			conn.workerActive.Store(true)
 			if p.loop.onAccept != nil {
@@ -336,8 +357,8 @@ func (p *workerPoller) wake() {
 
 func (p *workerPoller) remove(conn *Conn) {
 	p.connsMu.Lock()
-	if p.conns[conn.fd] == conn {
-		delete(p.conns, conn.fd)
+	if p.conns[conn.pollKey] == conn {
+		delete(p.conns, conn.pollKey)
 	}
 	p.connsMu.Unlock()
 }

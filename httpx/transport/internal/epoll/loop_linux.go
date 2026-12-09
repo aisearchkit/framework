@@ -110,6 +110,9 @@ type Conn struct {
 	loop                         *Loop
 	poller                       *workerPoller
 	netConn                      net.Conn
+	localAddr                    net.Addr
+	remoteAddr                   net.Addr
+	pollKey                      int32
 	fd                           int
 	mu                           sync.Mutex
 	cond                         *sync.Cond
@@ -1269,8 +1272,25 @@ func (c *Conn) CloseAfterWrite() error {
 	return nil
 }
 
-func (c *Conn) LocalAddr() net.Addr  { return c.netConn.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr { return c.netConn.RemoteAddr() }
+func (c *Conn) LocalAddr() net.Addr {
+	if c.localAddr != nil {
+		return c.localAddr
+	}
+	if c.netConn != nil {
+		return c.netConn.LocalAddr()
+	}
+	return nil
+}
+
+func (c *Conn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
+	if c.netConn != nil {
+		return c.netConn.RemoteAddr()
+	}
+	return nil
+}
 func (c *Conn) SetDeadline(t time.Time) error {
 	if err := c.SetReadDeadline(t); err != nil {
 		return err
@@ -1378,7 +1398,12 @@ func (c *Conn) Close() error {
 	c.onClose = nil
 	c.cond.Broadcast()
 	c.mu.Unlock()
-	err := c.netConn.Close()
+	var err error
+	if c.netConn != nil {
+		err = c.netConn.Close()
+	} else {
+		err = unix.Close(c.fd)
+	}
 	if callback != nil {
 		callback()
 	}
