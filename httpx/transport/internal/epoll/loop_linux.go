@@ -59,46 +59,57 @@ type ReadyHandler func(*Conn) bool
 // connection to one of several independent epoll loops that execute its I/O
 // and handler inline without a per-request dispatcher handoff.
 type Loop struct {
-	epfd             int
-	wakefd           int
-	lifecycleMu      sync.RWMutex
-	listener         net.Listener
-	handler          Handler
-	ready            ReadyHandler
-	onAccept         func(*Conn) error
-	workers          int
-	workerOwnedIO    bool
-	workerPollerMode bool
-	workerPollers    []*workerPoller
-	nextWorkerPoller atomic.Uint64
-	workerQueue      chan *Conn
-	queueDepth       int
-	pendingMu        sync.Mutex
-	pending          []*Conn
-	pendingHead      int
-	pendingCount     atomic.Int64
-	accepted         chan net.Conn
-	connsMu          sync.RWMutex
-	conns            map[int]*Conn
-	closed           atomic.Bool
-	stopCh           chan struct{}
-	serveDone        chan struct{}
-	workersWG        sync.WaitGroup
-	acceptWG         sync.WaitGroup
-	closeOnce        sync.Once
-	writeMu          sync.Mutex
-	readyPending     []*Conn
-	readyBatch       []*Conn
-	writePending     []*Conn
-	writeBatch       []*Conn
-	wakePending      bool
-	serveError       error
-	waitCalls        atomic.Uint64
-	waitEvents       atomic.Uint64
-	emptyWaits       atomic.Uint64
-	maxBatch         atomic.Uint64
-	tasksScheduled   atomic.Uint64
-	coalescedEdges   atomic.Uint64
+	epfd              int
+	wakefd            int
+	lifecycleMu       sync.RWMutex
+	listener          net.Listener
+	handler           Handler
+	ready             ReadyHandler
+	onAccept          func(*Conn) error
+	workers           int
+	workerOwnedIO     bool
+	workerPollerMode  bool
+	workerPollers     []*workerPoller
+	nextWorkerPoller  atomic.Uint64
+	workerQueue       chan *Conn
+	queueDepth        int
+	pendingMu         sync.Mutex
+	pending           []*Conn
+	pendingHead       int
+	pendingCount      atomic.Int64
+	accepted          chan net.Conn
+	connsMu           sync.RWMutex
+	conns             map[int]*Conn
+	closed            atomic.Bool
+	stopCh            chan struct{}
+	serveDone         chan struct{}
+	workersWG         sync.WaitGroup
+	acceptWG          sync.WaitGroup
+	closeOnce         sync.Once
+	writeMu           sync.Mutex
+	readyPending      []*Conn
+	readyBatch        []*Conn
+	writePending      []*Conn
+	writeBatch        []*Conn
+	wakePending       bool
+	serveError        error
+	waitCalls         atomic.Uint64
+	waitEvents        atomic.Uint64
+	emptyWaits        atomic.Uint64
+	maxBatch          atomic.Uint64
+	tasksScheduled    atomic.Uint64
+	coalescedEdges    atomic.Uint64
+	statsEnabled      bool
+	readCalls         atomic.Uint64
+	readBytes         atomic.Uint64
+	writeCalls        atomic.Uint64
+	writeBytes        atomic.Uint64
+	writeShort        atomic.Uint64
+	writeEAGAIN       atomic.Uint64
+	directWriteCalls  atomic.Uint64
+	directWriteShort  atomic.Uint64
+	directWriteEAGAIN atomic.Uint64
+	epollCtlCalls     atomic.Uint64
 }
 
 // Conn is a socket registered in its Loop. Depending on the selected mode,
@@ -183,6 +194,7 @@ func New(workers int) (*Loop, error) {
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
 		workerPollerMode: workerPollerMode,
+		statsEnabled:     os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		accepted:         make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		stopCh: make(chan struct{}), serveDone: make(chan struct{}),
@@ -420,9 +432,15 @@ func (l *Loop) readReady(c *Conn) error {
 		}
 		free := c.input.writable()
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
+		if l.statsEnabled {
+			l.readCalls.Add(1)
+		}
 		n, err := unix.Read(c.fd, free)
 		endTraceRegion(readRegion)
 		if n > 0 {
+			if l.statsEnabled {
+				l.readBytes.Add(uint64(n))
+			}
 			c.input.commitWrite(n)
 			if c.readWaiters.Load() > 0 {
 				c.cond.Broadcast()
@@ -460,9 +478,15 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 		}
 		free := c.input.writable()
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
+		if l.statsEnabled {
+			l.readCalls.Add(1)
+		}
 		n, err := unix.Read(c.fd, free)
 		endTraceRegion(readRegion)
 		if n > 0 {
+			if l.statsEnabled {
+				l.readBytes.Add(uint64(n))
+			}
 			c.input.commitWrite(n)
 			readAny = true
 		}
@@ -513,7 +537,7 @@ func (l *Loop) recordEpollWait(n int) {
 }
 
 func (l *Loop) reportStats() {
-	if os.Getenv("FRAMEWORK_EPOLL_STATS") != "1" {
+	if !l.statsEnabled {
 		return
 	}
 	waits := l.waitCalls.Load()
@@ -522,8 +546,9 @@ func (l *Loop) reportStats() {
 	if waits > 0 {
 		average = float64(events) / float64(waits)
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d\n",
-		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load())
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d\n",
+		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
+		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load())
 }
 
 func (l *Loop) schedule(c *Conn) {
@@ -874,8 +899,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 		len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 {
 		for {
 			writeRegion := startTraceRegion("epoll.output.direct-write")
+			if c.loop.statsEnabled {
+				c.loop.directWriteCalls.Add(1)
+				c.loop.writeCalls.Add(1)
+			}
 			n, writeErr := unix.Write(c.fd, p)
 			endTraceRegion(writeRegion)
+			if n > 0 && c.loop.statsEnabled {
+				c.loop.writeBytes.Add(uint64(n))
+			}
 			if errors.Is(writeErr, unix.EINTR) {
 				continue
 			}
@@ -888,10 +920,18 @@ func (c *Conn) Write(p []byte) (int, error) {
 			if writeErr != nil && !errors.Is(writeErr, unix.EAGAIN) && !errors.Is(writeErr, unix.EWOULDBLOCK) {
 				return n, writeErr
 			}
+			if writeErr != nil && c.loop.statsEnabled {
+				c.loop.directWriteEAGAIN.Add(1)
+				c.loop.writeEAGAIN.Add(1)
+			}
 			if n == 0 && writeErr == nil {
 				return 0, io.ErrNoProgress
 			}
 			remaining := p[n:]
+			if n > 0 && n < total && c.loop.statsEnabled {
+				c.loop.directWriteShort.Add(1)
+				c.loop.writeShort.Add(1)
+			}
 			appendRegion := startTraceRegion("epoll.output.append-copy")
 			c.writeBuf = append(c.writeBuf, remaining...)
 			endTraceRegion(appendRegion)
@@ -945,6 +985,9 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 			c.registered = false
 		}
 		return nil
+	}
+	if c.loop.statsEnabled {
+		c.loop.epollCtlCalls.Add(1)
 	}
 	if err := unix.EpollCtl(epfd, op, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
 		return err
@@ -1052,11 +1095,20 @@ func (c *Conn) writeReady() error {
 		// lock before waiting for the next EPOLLOUT notification.
 		remaining := c.writeInFlight[c.writeInFlightOff:]
 		writeRegion := startTraceRegion("epoll.write.syscall")
+		if c.loop.statsEnabled {
+			c.loop.writeCalls.Add(1)
+		}
 		n, err := unix.Write(c.fd, remaining)
 		endTraceRegion(writeRegion)
 
 		if n > 0 {
+			if c.loop.statsEnabled {
+				c.loop.writeBytes.Add(uint64(n))
+			}
 			if n < len(remaining) {
+				if c.loop.statsEnabled {
+					c.loop.writeShort.Add(1)
+				}
 				shortWriteRegion := startTraceRegion("epoll.write.short-write")
 				endTraceRegion(shortWriteRegion)
 				if traceCtx := c.currentTraceContext(); traceCtx != nil {
@@ -1080,6 +1132,9 @@ func (c *Conn) writeReady() error {
 				continue
 			}
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				if c.loop.statsEnabled {
+					c.loop.writeEAGAIN.Add(1)
+				}
 				eagainRegion := startTraceRegion("epoll.write.eagain")
 				endTraceRegion(eagainRegion)
 				if traceCtx := c.currentTraceContext(); traceCtx != nil {
