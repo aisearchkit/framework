@@ -163,7 +163,7 @@ jobs:
           python3 scripts/build-flamegraph-report.py artifacts/transport-profiles
           test -s artifacts/transport-profiles/flamegraphs.html
       - name: Enforce complete transport performance acceptance
-        if: always() && hashFiles('artifacts/transport-performance/snapshot.json') != ''
+        if: always()
         run: python3 scripts/check-transport-performance.py artifacts/transport-performance/snapshot.json
       - name: Persist trend history
         if: always() && hashFiles('artifacts/transport-performance/snapshot.json') != ''
