@@ -1315,6 +1315,15 @@ correctness/Race CI and the isolated three-run Standard/Reactor performance
 gate before being retained. In particular, throughput and p95/p99 at 512,
 1024, and 4096 connections must meet the existing Standard thresholds.
 
+### Experimental worker-owned epoll I/O (2026-12-09)
+
+The Linux reactor has an opt-in `FRAMEWORK_EPOLL_WORKER_IO=1` path for the
+worker-owned I/O experiment. It registers sockets with `EPOLLONESHOT` and moves
+nonblocking reads, request framing, handler execution, and response draining
+onto the same worker task. The dispatcher only waits for readiness and queues
+the connection. The worker rearms read/write interest after the complete task,
+including the `EAGAIN` path. The normal runtime default remains unchanged until
+correctness CI and the isolated Standard-vs-Reactor performance gate both pass.
 
 ### Reserve a P for the epoll dispatcher (2026-12-09)
 

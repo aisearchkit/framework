@@ -50,8 +50,8 @@ var ErrWouldBlock = errors.New("epoll: more input required")
 // must not be used for request parsing or body reads.
 type Handler func(*Conn) error
 
-// ReadyHandler runs on the event dispatcher after input is drained. It may
-// retain buffered bytes and returns true only when a worker task is ready.
+// ReadyHandler runs after input is drained. It may retain buffered bytes and
+// returns true only when a request is ready for the handler.
 type ReadyHandler func(*Conn) bool
 
 // Loop owns one epoll instance, one event dispatcher, and a bounded worker
@@ -59,40 +59,41 @@ type ReadyHandler func(*Conn) bool
 // handler task exists for a connection, regardless of the number of EPOLLIN
 // notifications received while it is active.
 type Loop struct {
-	epfd         int
-	wakefd       int
-	lifecycleMu  sync.RWMutex
-	listener     net.Listener
-	handler      Handler
-	ready        ReadyHandler
-	onAccept     func(*Conn) error
-	workers      int
-	workerQueue  chan *Conn
-	queueDepth   int
-	pendingMu    sync.Mutex
-	pending      []*Conn
-	pendingHead  int
-	pendingCount atomic.Int64
-	accepted     chan net.Conn
-	connsMu      sync.RWMutex
-	conns        map[int]*Conn
-	closed       atomic.Bool
-	serveDone    chan struct{}
-	workersWG    sync.WaitGroup
-	acceptWG     sync.WaitGroup
-	closeOnce    sync.Once
-	writeMu      sync.Mutex
-	readyPending []*Conn
-	readyBatch   []*Conn
-	writePending []*Conn
-	writeBatch   []*Conn
-	wakePending  bool
-	serveError   error
+	epfd          int
+	wakefd        int
+	lifecycleMu   sync.RWMutex
+	listener      net.Listener
+	handler       Handler
+	ready         ReadyHandler
+	onAccept      func(*Conn) error
+	workers       int
+	workerOwnedIO bool
+	workerQueue   chan *Conn
+	queueDepth    int
+	pendingMu     sync.Mutex
+	pending       []*Conn
+	pendingHead   int
+	pendingCount  atomic.Int64
+	accepted      chan net.Conn
+	connsMu       sync.RWMutex
+	conns         map[int]*Conn
+	closed        atomic.Bool
+	serveDone     chan struct{}
+	workersWG     sync.WaitGroup
+	acceptWG      sync.WaitGroup
+	closeOnce     sync.Once
+	writeMu       sync.Mutex
+	readyPending  []*Conn
+	readyBatch    []*Conn
+	writePending  []*Conn
+	writeBatch    []*Conn
+	wakePending   bool
+	serveError    error
 }
 
-// Conn is a socket registered in its Loop. The event dispatcher owns socket
-// reads and writes; application workers consume buffered input and enqueue
-// output without waiting for peer backpressure.
+// Conn is a socket registered in its Loop. The default mode assigns socket
+// reads and writes to the dispatcher; the experimental worker-owned mode uses
+// EPOLLONESHOT to keep each connection's nonblocking I/O on its worker.
 type connTraceContext struct{ ctx context.Context }
 
 type Conn struct {
@@ -121,6 +122,7 @@ type Conn struct {
 	closeAfterWrite              bool
 	closed                       atomic.Bool
 	scheduled                    atomic.Bool
+	workerActive                 atomic.Bool
 	wake                         chan struct{}
 	userData                     any
 	traceContext                 atomic.Pointer[connTraceContext]
@@ -159,8 +161,8 @@ func New(workers int) (*Loop, error) {
 	workerQueue := make(chan *Conn, workers*queueDepth)
 	return &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
-		queueDepth: queueDepth,
-		accepted:   make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
+		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1",
+		accepted: make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		serveDone: make(chan struct{}),
 	}, nil
@@ -269,6 +271,15 @@ func (l *Loop) dispatch() error {
 			if conn == nil {
 				continue
 			}
+			if l.workerOwnedIO {
+				if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
+					conn.setReadError(net.ErrClosed)
+					_ = conn.Close()
+					continue
+				}
+				l.schedule(conn)
+				continue
+			}
 			if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
 				conn.setReadError(net.ErrClosed)
 				_ = conn.Close()
@@ -330,7 +341,11 @@ func (l *Loop) registerAccepted() {
 			}
 			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
 			c.cond = sync.NewCond(&c.mu)
-			ev := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP, Fd: int32(fd)}
+			events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
+			if l.workerOwnedIO {
+				events |= unix.EPOLLONESHOT
+			}
+			ev := &unix.EpollEvent{Events: events, Fd: int32(fd)}
 			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
 				_ = nc.Close()
 				continue
@@ -428,6 +443,10 @@ func (l *Loop) worker(queue <-chan *Conn) {
 }
 
 func (l *Loop) processWorkerConn(c *Conn) {
+	if l.workerOwnedIO {
+		l.processWorkerOwnedConn(c)
+		return
+	}
 	traceCtx := c.currentTraceContext()
 	if traceCtx != nil {
 		trace.Log(traceCtx, "epoll.queue", "worker-started")
@@ -458,6 +477,78 @@ func (l *Loop) processWorkerConn(c *Conn) {
 		}
 	}
 	l.promotePending()
+}
+
+// processWorkerOwnedConn keeps the complete nonblocking socket-I/O cycle on
+// the worker that owns the connection task. EPOLLONESHOT prevents another
+// readiness notification from racing this task; the worker rearms only after
+// reads, protocol work and queued writes have reached a stable state.
+func (l *Loop) processWorkerOwnedConn(c *Conn) {
+	if c.closed.Load() || l.closed.Load() {
+		return
+	}
+	c.workerActive.Store(true)
+	defer func() {
+		c.workerActive.Store(false)
+		c.mu.Lock()
+		pending := c.writeBytes > 0 && !c.writeArmed
+		c.mu.Unlock()
+		if pending {
+			c.loop.queueWrite(c)
+		}
+	}()
+	if err := l.readReady(c); err != nil {
+		if errors.Is(err, io.EOF) {
+			c.markReadClosed()
+			c.setReadError(io.EOF)
+		} else {
+			c.setReadError(err)
+			_ = c.Close()
+			return
+		}
+	}
+	if !c.closed.Load() {
+		ready := l.ready == nil
+		if l.ready != nil {
+			ready = l.ready(c)
+		}
+		if ready {
+			err := l.handler(c)
+			if err != nil && !errors.Is(err, ErrWouldBlock) {
+				_ = c.Close()
+				return
+			}
+		} else if c.ReadError() != nil && !c.closePendingOutput() {
+			_ = c.Close()
+			return
+		}
+	}
+	if !c.closed.Load() {
+		if err := c.writeReady(); err != nil {
+			_ = c.Close()
+			return
+		}
+	}
+	if !c.closed.Load() {
+		c.scheduled.Store(false)
+		c.rearmWorkerOwned()
+	}
+	l.promotePending()
+}
+
+func (c *Conn) rearmWorkerOwned() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() || !c.registered {
+		return
+	}
+	events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLONESHOT)
+	if c.writeArmed {
+		events |= unix.EPOLLOUT
+	}
+	if err := unix.EpollCtl(c.loop.epfd, unix.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
+		go c.Close()
+	}
 }
 
 func (l *Loop) promotePending() {
@@ -649,9 +740,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeBytes += total
 	c.armWriteTimerLocked()
-	// Wake the dispatcher through the loop's coalesced eventfd path. Only
-	// arm EPOLLOUT if the socket actually applies backpressure (EAGAIN).
-	c.loop.queueWrite(c)
+	// Worker-owned I/O drains this queue before rearming EPOLLONESHOT.
+	// The legacy mode uses the coalesced dispatcher wakeup path.
+	if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+		c.loop.queueWrite(c)
+	}
 	return total, nil
 }
 
@@ -659,6 +752,9 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 	events := uint32(0)
 	if !c.closeAfterWrite {
 		events = unix.EPOLLIN | unix.EPOLLRDHUP
+	}
+	if c.loop.workerOwnedIO {
+		events |= unix.EPOLLONESHOT
 	}
 	if writable {
 		events |= unix.EPOLLOUT
@@ -693,8 +789,8 @@ func (c *Conn) markReadClosed() {
 	c.mu.Unlock()
 }
 
-// writeReady is called only by the event dispatcher. It handles short writes
-// and EAGAIN, and removes EPOLLOUT interest once the queue has drained.
+// writeReady handles short writes and EAGAIN. In the default mode it runs on
+// the dispatcher; worker-owned mode runs it before rearming EPOLLONESHOT.
 func (c *Conn) armWriteTimerLocked() {
 	if c.writeDeadline.IsZero() || c.writeBytes == 0 {
 		return
@@ -744,10 +840,12 @@ func (c *Conn) writeReady() error {
 						c.writeTimer = nil
 					}
 					if c.writeArmed {
-						if err := c.modifyEventsLocked(false); err != nil {
-							endTraceRegion(lockHold)
-							c.mu.Unlock()
-							return err
+						if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+							if err := c.modifyEventsLocked(false); err != nil {
+								endTraceRegion(lockHold)
+								c.mu.Unlock()
+								return err
+							}
 						}
 						c.writeArmed = false
 					}
@@ -805,10 +903,12 @@ func (c *Conn) writeReady() error {
 					trace.Log(traceCtx, "epoll.output", "write-eagain")
 				}
 				if !c.writeArmed {
-					if armErr := c.modifyEventsLocked(true); armErr != nil {
-						endTraceRegion(lockHold)
-						c.mu.Unlock()
-						return armErr
+					if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+						if armErr := c.modifyEventsLocked(true); armErr != nil {
+							endTraceRegion(lockHold)
+							c.mu.Unlock()
+							return armErr
+						}
 					}
 					c.writeArmed = true
 				}
@@ -841,10 +941,12 @@ func (c *Conn) writeReady() error {
 				c.writeTimer = nil
 			}
 			if c.writeArmed {
-				if err := c.modifyEventsLocked(false); err != nil {
-					endTraceRegion(lockHold)
-					c.mu.Unlock()
-					return err
+				if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+					if err := c.modifyEventsLocked(false); err != nil {
+						endTraceRegion(lockHold)
+						c.mu.Unlock()
+						return err
+					}
 				}
 				c.writeArmed = false
 			}
