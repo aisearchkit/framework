@@ -24,6 +24,7 @@ type workerPoller struct {
 	accepted   chan net.Conn
 	taskQueues []chan *Conn
 	nextWorker atomic.Uint32
+	nextKey    atomic.Uint32
 	workersWG  sync.WaitGroup
 	workers    int
 	connsMu    sync.RWMutex
