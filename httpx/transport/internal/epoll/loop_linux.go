@@ -819,6 +819,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 			c.writeBuf = append(c.writeBuf, remaining...)
 			endTraceRegion(appendRegion)
 			c.writeBytes += len(remaining)
+			c.writePending.Store(true)
 			c.armWriteTimerLocked()
 			if traceCtx != nil {
 				trace.Logf(traceCtx, "epoll.output", "direct-partial=%d/%d", n, total)
