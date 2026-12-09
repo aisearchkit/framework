@@ -8,6 +8,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -21,7 +22,8 @@ type workerPoller struct {
 	epfd       int
 	wakefd     int
 	accepted   chan net.Conn
-	tasks      chan *Conn
+	taskQueues []chan *Conn
+	nextWorker atomic.Uint32
 	workersWG  sync.WaitGroup
 	workers    int
 	connsMu    sync.RWMutex
@@ -50,7 +52,6 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 	return &workerPoller{
 		loop: loop, epfd: epfd, wakefd: wakefd,
 		accepted:   make(chan net.Conn, queueSize),
-		tasks:      make(chan *Conn, queueSize),
 		conns:      make(map[int]*Conn),
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
@@ -76,6 +77,14 @@ func (l *Loop) serveWorkerPollers() error {
 			return err
 		}
 		poller.workers = workersPerPoller
+		poller.taskQueues = make([]chan *Conn, workersPerPoller)
+		for worker := range poller.taskQueues {
+			capacity := l.queueDepth * 8 / workersPerPoller
+			if capacity < 1 {
+				capacity = 1
+			}
+			poller.taskQueues[worker] = make(chan *Conn, capacity)
+		}
 		pollers = append(pollers, poller)
 	}
 	l.workerPollers = pollers
@@ -92,9 +101,9 @@ func (l *Loop) serveWorkerPollers() error {
 	pollerErrors := make(chan error, len(pollers))
 	var pollersWG sync.WaitGroup
 	for _, poller := range pollers {
-		for i := 0; i < poller.workers; i++ {
+		for _, queue := range poller.taskQueues {
 			poller.workersWG.Add(1)
-			go poller.worker()
+			go poller.worker(queue)
 		}
 		pollersWG.Add(1)
 		go func(p *workerPoller) {
@@ -133,7 +142,11 @@ func (l *Loop) serveWorkerPollers() error {
 }
 
 func (p *workerPoller) run() error {
-	defer close(p.tasks)
+	defer func() {
+		for _, queue := range p.taskQueues {
+			close(queue)
+		}
+	}()
 	defer unix.Close(p.wakefd)
 	defer unix.Close(p.epfd)
 	events := make([]unix.EpollEvent, 256)
@@ -168,9 +181,7 @@ func (p *workerPoller) run() error {
 				conn.pendingReady.Store(true)
 				continue
 			}
-			select {
-			case p.tasks <- conn:
-			case <-p.loop.stopCh:
+			if !p.enqueue(conn) {
 				return nil
 			}
 		}
@@ -240,9 +251,30 @@ func (p *workerPoller) registerAccepted() {
 	}
 }
 
-func (p *workerPoller) worker() {
+func (p *workerPoller) enqueue(conn *Conn) bool {
+	if len(p.taskQueues) == 0 {
+		return false
+	}
+	start := int(p.nextWorker.Add(1)-1) % len(p.taskQueues)
+	for offset := range p.taskQueues {
+		queue := p.taskQueues[(start+offset)%len(p.taskQueues)]
+		select {
+		case queue <- conn:
+			return true
+		default:
+		}
+	}
+	select {
+	case p.taskQueues[start] <- conn:
+		return true
+	case <-p.loop.stopCh:
+		return false
+	}
+}
+
+func (p *workerPoller) worker(queue <-chan *Conn) {
 	defer p.workersWG.Done()
-	for conn := range p.tasks {
+	for conn := range queue {
 		p.loop.processWorkerOwnedConn(conn)
 	}
 }
@@ -275,9 +307,7 @@ func (p *workerPoller) drainPendingWrites() {
 		if conn.closed.Load() || !conn.scheduled.CompareAndSwap(false, true) {
 			continue
 		}
-		select {
-		case p.tasks <- conn:
-		case <-p.loop.stopCh:
+		if !p.enqueue(conn) {
 			return
 		}
 	}
