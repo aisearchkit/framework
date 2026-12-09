@@ -352,6 +352,9 @@ func (l *Loop) registerAccepted() {
 func (l *Loop) readReady(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
+	// The loop uses level-triggered epoll. Read once per readiness notification
+	// and let epoll report the socket again if unread bytes remain. Draining to
+	// EAGAIN performs an extra syscall for the common one-packet request path.
 	for {
 		c.mu.Lock()
 		if len(c.input.data) == 0 && cap(c.spare) > 0 {
@@ -369,18 +372,16 @@ func (l *Loop) readReady(c *Conn) error {
 			}
 		}
 		c.mu.Unlock()
-		if err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-				return nil
-			}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
 			return err
 		}
-		if n == 0 {
+		if n == 0 && err == nil {
 			return io.EOF
 		}
+		return nil
 	}
 }
 
