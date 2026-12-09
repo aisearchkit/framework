@@ -26,6 +26,7 @@ jobs:
     env:
       GOMAXPROCS: '2'
       FRAMEWORK_EPOLL_WORKER_IO: '1'
+      FRAMEWORK_EPOLL_WORKERS: '2'
       CONNECTIONS: '512,1024,4096'
       RUNS: '3'
       HOLD: '3s'
