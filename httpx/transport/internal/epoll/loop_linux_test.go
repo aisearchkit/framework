@@ -30,7 +30,15 @@ func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
 	}
 	served := make(chan error, 1)
 	go func() {
-		served <- loop.Serve(listener, func(c *Conn) error {
+		served <- loop.ServeWithOnAccept(listener, func(c *Conn) error {
+			if c.netConn != nil {
+				return errors.New("accepted socket retained the runtime-pollable net.Conn")
+			}
+			if c.LocalAddr() == nil || c.RemoteAddr() == nil {
+				return errors.New("accepted socket addresses were not preserved")
+			}
+			return nil
+		}, func(c *Conn) error {
 			buf := make([]byte, 64)
 			n, err := c.Read(buf)
 			if err != nil {

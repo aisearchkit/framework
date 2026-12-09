@@ -99,6 +99,8 @@ type connTraceContext struct{ ctx context.Context }
 type Conn struct {
 	loop                         *Loop
 	netConn                      net.Conn
+	localAddr                    net.Addr
+	remoteAddr                   net.Addr
 	fd                           int
 	mu                           sync.Mutex
 	cond                         *sync.Cond
@@ -337,11 +339,25 @@ func (l *Loop) registerAccepted() {
 				continue
 			}
 			fd := -1
-			if err = raw.Control(func(v uintptr) { fd = int(v) }); err != nil || fd < 0 {
+			var dupErr error
+			if err = raw.Control(func(v uintptr) {
+				fd, dupErr = unix.Dup(int(v))
+			}); err != nil || dupErr != nil || fd < 0 {
 				_ = nc.Close()
 				continue
 			}
-			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			unix.CloseOnExec(fd)
+			if err := unix.SetNonblock(fd, true); err != nil {
+				_ = unix.Close(fd)
+				_ = nc.Close()
+				continue
+			}
+			localAddr, remoteAddr := nc.LocalAddr(), nc.RemoteAddr()
+			// The duplicated descriptor is owned exclusively by this epoll loop.
+			// Closing net.Conn unregisters the original descriptor from Go's
+			// runtime netpoller, avoiding two pollers watching the same socket.
+			_ = nc.Close()
+			c := &Conn{loop: l, localAddr: localAddr, remoteAddr: remoteAddr, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
 			c.cond = sync.NewCond(&c.mu)
 			events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
 			if l.workerOwnedIO {
@@ -349,7 +365,7 @@ func (l *Loop) registerAccepted() {
 			}
 			ev := &unix.EpollEvent{Events: events, Fd: int32(fd)}
 			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
-				_ = nc.Close()
+				_ = unix.Close(fd)
 				continue
 			}
 			l.connsMu.Lock()
@@ -1126,8 +1142,25 @@ func (c *Conn) CloseAfterWrite() error {
 	return nil
 }
 
-func (c *Conn) LocalAddr() net.Addr  { return c.netConn.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr { return c.netConn.RemoteAddr() }
+func (c *Conn) LocalAddr() net.Addr {
+	if c.localAddr != nil {
+		return c.localAddr
+	}
+	if c.netConn != nil {
+		return c.netConn.LocalAddr()
+	}
+	return nil
+}
+
+func (c *Conn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
+	if c.netConn != nil {
+		return c.netConn.RemoteAddr()
+	}
+	return nil
+}
 func (c *Conn) SetDeadline(t time.Time) error {
 	if err := c.SetReadDeadline(t); err != nil {
 		return err
@@ -1233,7 +1266,12 @@ func (c *Conn) Close() error {
 	c.onClose = nil
 	c.cond.Broadcast()
 	c.mu.Unlock()
-	err := c.netConn.Close()
+	var err error
+	if c.netConn != nil {
+		err = c.netConn.Close()
+	} else {
+		err = unix.Close(c.fd)
+	}
 	if callback != nil {
 		callback()
 	}
