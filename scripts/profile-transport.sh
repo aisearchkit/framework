@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$ROOT/artifacts/transport-profiles}"
 BENCHTIME="${BENCHTIME:-20s}"
-PARALLELISM="${PARALLELISM:-4}"
+PARALLELISM="${PARALLELISM:-32}"
 mkdir -p "$OUT_DIR"
 
 for backend in standard reactor; do
