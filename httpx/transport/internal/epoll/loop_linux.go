@@ -678,7 +678,9 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 		}
 		break
 	}
-	l.promotePending()
+	if c.poller == nil {
+		l.promotePending()
+	}
 }
 
 func (l *Loop) promotePending() {

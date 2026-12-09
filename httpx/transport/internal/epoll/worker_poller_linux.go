@@ -216,6 +216,22 @@ func (p *workerPoller) registerAccepted() {
 	}
 }
 
+// queueWrite hands deferred output back to the poller that owns this socket.
+// One eventfd notification covers the whole pending batch.
+func (p *workerPoller) queueWrite(conn *Conn) {
+	if conn == nil || conn.closed.Load() || !conn.writeQueued.CompareAndSwap(false, true) {
+		return
+	}
+	p.writeMu.Lock()
+	p.writeQueue = append(p.writeQueue, conn)
+	signal := !p.wakeQueued
+	p.wakeQueued = true
+	p.writeMu.Unlock()
+	if signal {
+		p.wake()
+	}
+}
+
 func (p *workerPoller) drainPendingWrites() {
 	p.writeMu.Lock()
 	batch := p.writeQueue
