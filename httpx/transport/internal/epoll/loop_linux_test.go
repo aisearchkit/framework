@@ -839,9 +839,8 @@ func TestWorkerPollerConsumesEdgeWhileConnectionOwned(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	var serverConn *Conn
 	select {
-	case serverConn = <-accepted:
+	case <-accepted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("connection was not accepted")
 	}
