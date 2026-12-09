@@ -27,7 +27,6 @@ type workerPoller struct {
 	writeQueue   []*Conn
 	writeBatch   []*Conn
 	wakeQueued   bool
-	tasks        chan *Conn
 	pending      []*Conn
 	pendingCount atomic.Int64
 }
@@ -53,7 +52,6 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 		conns:      make(map[int]*Conn),
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
-		tasks:      make(chan *Conn, queueSize),
 		pending:    make([]*Conn, 0, queueSize),
 	}, nil
 }
@@ -85,6 +83,10 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 
 	pollerErrors := make(chan error, len(pollers))
+	for i := 0; i < l.workers; i++ {
+		l.workersWG.Add(1)
+		go l.worker(l.workerQueue)
+	}
 	for _, poller := range pollers {
 		l.workersWG.Add(1)
 		go func(p *workerPoller) {
@@ -95,11 +97,6 @@ func (l *Loop) serveWorkerPollers() error {
 				default:
 				}
 			}
-		}(poller)
-		l.workersWG.Add(1)
-		go func(p *workerPoller) {
-			defer l.workersWG.Done()
-			p.runWorker()
 		}(poller)
 	}
 	l.acceptWG.Add(1)
@@ -227,34 +224,10 @@ func (p *workerPoller) registerAccepted() {
 
 func (p *workerPoller) enqueue(conn *Conn) {
 	select {
-	case p.tasks <- conn:
+	case p.loop.workerQueue <- conn:
 	default:
 		p.pendingCount.Add(1)
 		p.pending = append(p.pending, conn)
-	}
-}
-
-func (p *workerPoller) runWorker() {
-	for {
-		if p.loop.closed.Load() {
-			return
-		}
-		select {
-		case <-p.loop.stopCh:
-			return
-		case conn := <-p.tasks:
-			if conn == nil {
-				continue
-			}
-			if !conn.closed.Load() {
-				p.loop.processWorkerOwnedConn(conn)
-			} else {
-				conn.scheduled.Store(false)
-			}
-			if conn.writeQueued.Load() || p.pendingCount.Load() > 0 {
-				p.wake()
-			}
-		}
 	}
 }
 
@@ -291,7 +264,7 @@ func (p *workerPoller) promotePending() {
 	for len(p.pending) > 0 {
 		conn := p.pending[0]
 		select {
-		case p.tasks <- conn:
+		case p.loop.workerQueue <- conn:
 			p.pending[0] = nil
 			p.pending = p.pending[1:]
 			p.pendingCount.Add(-1)
