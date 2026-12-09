@@ -1307,10 +1307,8 @@ The current experiment replaces the per-worker channels with one bounded FIFO
 queue consumed by the worker pool. The dispatcher performs one nonblocking
 send; workers naturally take the next task when available. Overflow remains
 bounded and FIFO in a separate pending list. The default worker count now
-tracks `GOMAXPROCS` rather than multiplying it by four. The performance CI
-currently sets `FRAMEWORK_EPOLL_WORKERS=4` to compare modest oversubscription
-against that default; the report records the actual worker count. Explicit
-`FRAMEWORK_EPOLL_WORKERS` remains available for controlled comparisons.
+tracks `GOMAXPROCS` rather than multiplying it by four. Explicit
+`FRAMEWORK_EPOLL_WORKERS` remains available for controlled CI comparisons.
 
 This is an experiment, not a claimed performance win. It must pass the normal
 correctness/Race CI and the isolated three-run Standard/Reactor performance

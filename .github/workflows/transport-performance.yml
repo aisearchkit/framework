@@ -25,8 +25,6 @@ jobs:
     timeout-minutes: 45
     env:
       GOMAXPROCS: '2'
-      # Benchmark a modest oversubscription against the CPU-scaled default.
-      FRAMEWORK_EPOLL_WORKERS: '4'
       CONNECTIONS: '512,1024,4096'
       RUNS: '3'
       HOLD: '3s'
