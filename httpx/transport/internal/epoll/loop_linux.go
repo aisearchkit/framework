@@ -105,7 +105,6 @@ type Conn struct {
 	loop                         *Loop
 	netConn                      net.Conn
 	fd                           int
-	eventMu                      sync.Mutex
 	mu                           sync.Mutex
 	cond                         *sync.Cond
 	input                        []byte
@@ -315,51 +314,41 @@ func (l *Loop) dispatch() error {
 			if conn == nil {
 				continue
 			}
-			l.handleConnEvent(conn, events[i].Events)
+			if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
+				conn.setReadError(net.ErrClosed)
+				_ = conn.Close()
+				continue
+			}
+			if events[i].Events&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
+				if err := l.readReady(conn); err != nil {
+					if errors.Is(err, io.EOF) {
+						// A level-triggered RDHUP remains readable forever. Remove
+						// the half-closed socket from epoll, deliver EOF to its
+						// serialized protocol task, and let that task finish any
+						// complete request already buffered before closing it.
+						conn.markReadClosed()
+						conn.setReadError(io.EOF)
+						l.dispatchReady(conn)
+						continue
+					}
+					conn.setReadError(err)
+					_ = conn.Close()
+					continue
+				}
+				l.dispatchReady(conn)
+			}
+			if events[i].Events&unix.EPOLLOUT != 0 {
+				writeReadyRegion := startTraceRegion("epoll.write.epollout-ready")
+				if err := conn.writeReady(); err != nil {
+					endTraceRegion(writeReadyRegion)
+					_ = conn.Close()
+				} else {
+					endTraceRegion(writeReadyRegion)
+				}
+			}
 		}
 	}
 	return nil
-}
-
-// handleConnEvent serializes readiness callbacks for one connection. Multiple
-// dispatchers may receive the same level-triggered event from the shared epoll
-// fd, but protocol readiness checks must never run concurrently for that Conn.
-func (l *Loop) handleConnEvent(conn *Conn, mask uint32) {
-	conn.eventMu.Lock()
-	defer conn.eventMu.Unlock()
-	if conn.closed.Load() {
-		return
-	}
-	if mask&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
-		conn.setReadError(net.ErrClosed)
-		_ = conn.Close()
-		return
-	}
-	if mask&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
-		if err := l.readReady(conn); err != nil {
-			if errors.Is(err, io.EOF) {
-				// A level-triggered RDHUP remains readable forever. Remove the
-				// half-closed socket, deliver EOF, and finish buffered requests.
-				conn.markReadClosed()
-				conn.setReadError(io.EOF)
-				l.dispatchReady(conn)
-				return
-			}
-			conn.setReadError(err)
-			_ = conn.Close()
-			return
-		}
-		l.dispatchReady(conn)
-	}
-	if mask&unix.EPOLLOUT != 0 {
-		writeReadyRegion := startTraceRegion("epoll.write.epollout-ready")
-		if err := conn.writeReady(); err != nil {
-			endTraceRegion(writeReadyRegion)
-			_ = conn.Close()
-		} else {
-			endTraceRegion(writeReadyRegion)
-		}
-	}
 }
 
 func (l *Loop) registerAccepted() {
