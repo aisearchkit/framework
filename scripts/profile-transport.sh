@@ -17,7 +17,7 @@ for backend in standard reactor; do
   address="127.0.0.1:$port"
   server_log="$prefix.server.log"
   echo "Profiling server-only $backend transport ($BENCHTIME, parallelism=$PARALLELISM)..." >&2
-  "$BIN" server --backend "$backend" --addr "$address" --profile-prefix "$prefix" >"$server_log" 2>&1 &
+  FRAMEWORK_EPOLL_STATS=1 "$BIN" server --backend "$backend" --addr "$address" --profile-prefix "$prefix" >"$server_log" 2>&1 &
   server_pid=$!
   cleanup() {
     if kill -0 "$server_pid" 2>/dev/null; then

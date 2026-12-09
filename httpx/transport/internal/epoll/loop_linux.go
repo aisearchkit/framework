@@ -93,6 +93,12 @@ type Loop struct {
 	writeBatch       []*Conn
 	wakePending      bool
 	serveError       error
+	waitCalls        atomic.Uint64
+	waitEvents       atomic.Uint64
+	emptyWaits       atomic.Uint64
+	maxBatch         atomic.Uint64
+	tasksScheduled   atomic.Uint64
+	coalescedEdges   atomic.Uint64
 }
 
 // Conn is a socket registered in its Loop. Depending on the selected mode,
@@ -222,6 +228,7 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	close(l.workerQueue)
 	l.workersWG.Wait()
 	close(l.serveDone)
+	l.reportStats()
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
 		return nil
 	}
@@ -278,6 +285,7 @@ func (l *Loop) dispatch() error {
 	for !l.closed.Load() {
 		l.registerAccepted()
 		n, err := unix.EpollWait(l.epfd, events, 100)
+		l.recordEpollWait(n)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
@@ -486,6 +494,35 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 	}
 }
 
+func (l *Loop) recordEpollWait(n int) {
+	l.waitCalls.Add(1)
+	if n <= 0 {
+		l.emptyWaits.Add(1)
+		return
+	}
+	l.waitEvents.Add(uint64(n))
+	value := uint64(n)
+	for current := l.maxBatch.Load(); value > current; current = l.maxBatch.Load() {
+		if l.maxBatch.CompareAndSwap(current, value) {
+			break
+		}
+	}
+}
+
+func (l *Loop) reportStats() {
+	if os.Getenv("FRAMEWORK_EPOLL_STATS") != "1" {
+		return
+	}
+	waits := l.waitCalls.Load()
+	events := l.waitEvents.Load()
+	average := float64(0)
+	if waits > 0 {
+		average = float64(events) / float64(waits)
+	}
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d\n",
+		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load())
+}
+
 func (l *Loop) schedule(c *Conn) {
 	if c.closed.Load() || l.closed.Load() {
 		return
@@ -494,10 +531,12 @@ func (l *Loop) schedule(c *Conn) {
 	// additional edge is remembered and consumed by that owner before release.
 	if !c.scheduled.CompareAndSwap(false, true) {
 		if l.workerOwnedIO {
+			l.coalescedEdges.Add(1)
 			c.pendingReady.Store(true)
 		}
 		return
 	}
+	l.tasksScheduled.Add(1)
 	traceCtx := c.currentTraceContext()
 	if l.pendingCount.Load() == 0 {
 		select {

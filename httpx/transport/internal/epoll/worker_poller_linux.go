@@ -117,6 +117,7 @@ func (l *Loop) serveWorkerPollers() error {
 	close(l.workerQueue)
 	l.workersWG.Wait()
 	close(l.serveDone)
+	l.reportStats()
 	if errors.Is(serveErr, net.ErrClosed) || errors.Is(serveErr, syscall.EBADF) {
 		return nil
 	}
@@ -130,6 +131,7 @@ func (p *workerPoller) run() error {
 	for !p.loop.closed.Load() {
 		p.registerAccepted()
 		n, err := unix.EpollWait(p.epfd, events, 100)
+		p.loop.recordEpollWait(n)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
