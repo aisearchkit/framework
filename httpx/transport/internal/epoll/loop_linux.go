@@ -62,7 +62,6 @@ type Loop struct {
 	epfd         int
 	wakefd       int
 	lifecycleMu  sync.RWMutex
-	acceptMu     sync.Mutex
 	listener     net.Listener
 	handler      Handler
 	ready        ReadyHandler
@@ -87,7 +86,6 @@ type Loop struct {
 	acceptWG     sync.WaitGroup
 	closeOnce    sync.Once
 	writeMu      sync.Mutex
-	drainMu      sync.Mutex
 	readyPending []*Conn
 	readyBatch   []*Conn
 	writePending []*Conn
@@ -216,28 +214,8 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
-	dispatchers := runtime.GOMAXPROCS(0)
-	if dispatchers > 4 {
-		dispatchers = 4
-	}
-	if dispatchers > l.workers {
-		dispatchers = l.workers
-	}
-	if dispatchers < 1 {
-		dispatchers = 1
-	}
-	var dispatchWG sync.WaitGroup
-	dispatchErr := make(chan error, dispatchers)
-	for i := 0; i < dispatchers; i++ {
-		dispatchWG.Add(1)
-		go func() {
-			defer dispatchWG.Done()
-			dispatchErr <- l.dispatch()
-		}()
-	}
-	err := <-dispatchErr
+	err := l.dispatch()
 	l.shutdown()
-	dispatchWG.Wait()
 	l.acceptWG.Wait()
 	for _, queue := range l.workerQueues {
 		// Wake idle workers without putting a select on their steady-state
@@ -352,8 +330,6 @@ func (l *Loop) dispatch() error {
 }
 
 func (l *Loop) registerAccepted() {
-	l.acceptMu.Lock()
-	defer l.acceptMu.Unlock()
 	for {
 		select {
 		case nc := <-l.accepted:
@@ -1068,11 +1044,6 @@ func (l *Loop) dispatchReady(c *Conn) {
 }
 
 func (l *Loop) drainPendingTasks() {
-	// Multiple goroutines may wait on the shared epoll fd. Only one drains
-	// the coalesced eventfd queues at a time; other dispatchers keep handling
-	// socket readiness instead of contending on the queue lock.
-	l.drainMu.Lock()
-	defer l.drainMu.Unlock()
 	l.writeMu.Lock()
 	readyBatch := l.readyBatch[:0]
 	readyBatch = append(readyBatch, l.readyPending...)
