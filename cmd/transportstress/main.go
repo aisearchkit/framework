@@ -84,6 +84,7 @@ type report struct {
 	CPUModel        string        `json:"cpu_model"`
 	UploadSizeBytes int           `json:"upload_size_bytes"`
 	EpollWorkers    int           `json:"epoll_workers,omitempty"`
+	EpollWorkerIO   bool          `json:"epoll_worker_io"`
 	TLS             bool          `json:"tls"`
 	Idle            []snapshot    `json:"idle_snapshots"`
 	HoldSeconds     float64       `json:"hold_seconds"`
@@ -166,13 +167,14 @@ func run(cfg config) (report, error) {
 	out.UploadSizeBytes = cfg.uploadSize
 	if cfg.backend == "reactor" {
 		// Keep report metadata aligned with Reactor's capped default worker pool.
-		out.EpollWorkers = runtime.GOMAXPROCS(0) * 2
+		out.EpollWorkers = runtime.GOMAXPROCS(0)
 		if out.EpollWorkers < 1 {
 			out.EpollWorkers = 1
 		}
 		if out.EpollWorkers > 64 {
 			out.EpollWorkers = 64
 		}
+		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
 		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 				out.EpollWorkers = value
@@ -183,6 +185,7 @@ func run(cfg config) (report, error) {
 		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
 		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
 		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
+		"epoll_worker_io records whether the benchmark actually enabled EPOLLONESHOT worker-owned socket I/O; compare this field before attributing results to that architecture.",
 		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
 	}
 	addr, shutdown, err := startServer(cfg.backend, false, false)

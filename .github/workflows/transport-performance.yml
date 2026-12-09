@@ -29,6 +29,7 @@ jobs:
     env:
       GOMAXPROCS: '2'
       FRAMEWORK_EPOLL_WORKERS: '2'
+      FRAMEWORK_EPOLL_WORKER_IO: '1'
       CONNECTIONS: ${{ matrix.connections }}
       RUNS: '3'
       HOLD: '3s'
@@ -80,7 +81,8 @@ jobs:
     env:
       GOMAXPROCS: '2'
       FRAMEWORK_EPOLL_WORKERS: '2'
-      PARALLELISM: '4'
+      FRAMEWORK_EPOLL_WORKER_IO: '1'
+      PARALLELISM: '32'
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
