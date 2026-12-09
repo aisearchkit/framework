@@ -1306,13 +1306,27 @@ runnable workers on a two-P CPU budget.
 The current experiment replaces the per-worker channels with one bounded FIFO
 queue consumed by the worker pool. The dispatcher performs one nonblocking
 send; workers naturally take the next task when available. Overflow remains
-bounded and FIFO in a separate pending list. The default worker count now
-tracks `GOMAXPROCS` rather than multiplying it by four. The performance CI
-currently sets `FRAMEWORK_EPOLL_WORKERS=4` to compare modest oversubscription
-against that default; the report records the actual worker count. Explicit
-`FRAMEWORK_EPOLL_WORKERS` remains available for controlled comparisons.
+bounded and FIFO in a separate pending list. The default total worker count now tracks `GOMAXPROCS` rather than multiplying
+it by four. Explicit `FRAMEWORK_EPOLL_WORKERS` remains available for controlled
+comparisons.
 
 This is an experiment, not a claimed performance win. It must pass the normal
 correctness/Race CI and the isolated three-run Standard/Reactor performance
 gate before being retained. In particular, throughput and p95/p99 at 512,
 1024, and 4096 connections must meet the existing Standard thresholds.
+
+
+### Independent epoll sub-reactors (2026-12-09)
+
+The single-dispatcher design remains a throughput bottleneck even after
+simplifying the worker scheduler. The Linux Reactor now creates independent
+epoll loops, each with its own eventfd, accept loop, connection map, and bounded
+shared FIFO worker queue. The loops accept from duplicated descriptors of the
+same TCP listening socket, so the kernel distributes connections among them.
+No epoll fd is waited on concurrently by multiple dispatcher goroutines.
+
+The default poller count follows `GOMAXPROCS`, capped at four and at the total
+worker count. Workers are distributed across pollers. The performance report
+records both `epoll_pollers` and `epoll_workers`. Correctness, shutdown,
+connection churn, race detection, and the full three-process-pair A/B suite
+must all pass before this architecture is considered an improvement.

@@ -12,62 +12,184 @@ import (
 	"runtime"
 	"runtime/trace"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/aisearchkit/framework/httpx/transport/internal/epoll"
 	"github.com/valyala/fasthttp"
 )
 
+type reactorLoopSet struct {
+	mu       sync.Mutex
+	listener net.Listener
+	loops    []*epoll.Loop
+	closed   bool
+}
+
+func (s *reactorLoopSet) add(loop *epoll.Loop) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.loops = append(s.loops, loop)
+	return true
+}
+
+func (s *reactorLoopSet) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
+	}
+	loops := append([]*epoll.Loop(nil), s.loops...)
+	s.mu.Unlock()
+
+	var firstErr error
+	for _, loop := range loops {
+		// A loop may have been added to the set just before its Serve goroutine
+		// was launched. Wait until it owns its listener before shutting it down.
+		<-loop.Started()
+		if err := loop.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
 	if requiresStandardTransport(server) {
 		return false, nil
 	}
-	if fmt.Sprintf("%T", listener) == "*tls.listener" {
+	tcpListener, ok := listener.(*net.TCPListener)
+	if !ok {
 		return false, nil
 	}
 	maxBody := server.MaxRequestBodySize
 	if maxBody <= 0 {
 		maxBody = fasthttp.DefaultMaxRequestBodySize
 	}
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
+	totalWorkers := runtime.GOMAXPROCS(0)
+	if totalWorkers < 1 {
+		totalWorkers = 1
 	}
 	if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 		if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
-			workers = value
+			totalWorkers = value
 		}
 	}
-	loop, err := epoll.New(workers)
-	if err != nil {
-		return true, err
+	pollers := runtime.GOMAXPROCS(0)
+	if pollers < 1 {
+		pollers = 1
 	}
+	if pollers > 4 {
+		pollers = 4
+	}
+	if pollers > totalWorkers {
+		pollers = totalWorkers
+	}
+
+	// A duplicated TCP listener descriptor refers to the same kernel listening
+	// socket. Independent accept loops can therefore distribute accepted
+	// connections to independent epoll instances without sharing an epoll fd.
+	listeners := []net.Listener{listener}
+	if pollers > 1 {
+		file, fileErr := tcpListener.File()
+		if fileErr == nil {
+			for i := 1; i < pollers; i++ {
+				clone, cloneErr := net.FileListener(file)
+				if cloneErr != nil {
+					for _, created := range listeners[1:] {
+						_ = created.Close()
+					}
+					listeners = listeners[:1]
+					break
+				}
+				listeners = append(listeners, clone)
+			}
+			_ = file.Close()
+		}
+	}
+	pollers = len(listeners)
+	workersPerPoller := (totalWorkers + pollers - 1) / pollers
+
 	r.mu.Lock()
 	if r.ipCounts == nil {
 		r.ipCounts = make(map[string]int)
 	}
 	r.mu.Unlock()
+	set := &reactorLoopSet{listener: listener, loops: make([]*epoll.Loop, 0, pollers)}
 	r.mu.Lock()
-	r.nativeLoop = loop
+	r.nativeLoop = set
 	r.fallback = false
 	r.mu.Unlock()
-	err = loop.ServeWithHandlers(listener, func(c *epoll.Conn) error {
-		return r.serveEpollAccept(server, epollReactorConn{Conn: c})
-	}, func(c *epoll.Conn) bool {
-		return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
-	}, func(c *epoll.Conn) error {
-		requestErr := r.serveEpollRequest(server, maxBody, epollReactorConn{Conn: c})
-		if errors.Is(requestErr, errReactorWouldBlock) {
-			return epoll.ErrWouldBlock
+
+	serveErrors := make(chan error, pollers)
+	startedLoops := 0
+	for i, subListener := range listeners {
+		loop, err := epoll.New(workersPerPoller)
+		if err != nil {
+			for _, unstarted := range listeners[i:] {
+				_ = unstarted.Close()
+			}
+			_ = set.Shutdown(context.Background())
+			for j := 0; j < startedLoops; j++ {
+				<-serveErrors
+			}
+			r.mu.Lock()
+			if r.nativeLoop == set {
+				r.nativeLoop = nil
+			}
+			r.mu.Unlock()
+			return true, err
 		}
-		return requestErr
-	})
+		if !set.add(loop) {
+			_ = subListener.Close()
+			for _, unstarted := range listeners[i+1:] {
+				_ = unstarted.Close()
+			}
+			break
+		}
+		go func(loop *epoll.Loop, subListener net.Listener) {
+			serveErrors <- loop.ServeWithHandlers(subListener, func(c *epoll.Conn) error {
+				return r.serveEpollAccept(server, epollReactorConn{Conn: c})
+			}, func(c *epoll.Conn) bool {
+				return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
+			}, func(c *epoll.Conn) error {
+				requestErr := r.serveEpollRequest(server, maxBody, epollReactorConn{Conn: c})
+				if errors.Is(requestErr, errReactorWouldBlock) {
+					return epoll.ErrWouldBlock
+				}
+				return requestErr
+			})
+		}(loop, subListener)
+		<-loop.Started()
+		startedLoops++
+	}
+	if startedLoops == 0 {
+		r.mu.Lock()
+		if r.nativeLoop == set {
+			r.nativeLoop = nil
+		}
+		r.mu.Unlock()
+		return true, nil
+	}
+
+	// Any sub-reactor exiting ends the set. This propagates external listener
+	// closure and permanent poller errors to every other independent loop.
+	firstErr := <-serveErrors
+	_ = set.Shutdown(context.Background())
+	for i := 1; i < startedLoops; i++ {
+		<-serveErrors
+	}
 	r.mu.Lock()
-	if r.nativeLoop == loop {
+	if r.nativeLoop == set {
 		r.nativeLoop = nil
 	}
 	r.mu.Unlock()
-	return true, err
+	return true, firstErr
 }
 
 func (r *Reactor) serveEpollAccept(server *fasthttp.Server, conn reactorEventConn) error {
