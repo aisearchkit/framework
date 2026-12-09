@@ -988,23 +988,19 @@ func (l *Loop) dispatchReady(c *Conn) {
 }
 
 func (l *Loop) drainPendingTasks() {
+	// Swap the pending slices with the previous batch buffers instead of
+	// copying every queued connection into a second slice. Producers append to
+	// the now-detached pending buffers while the dispatcher drains this batch.
 	l.writeMu.Lock()
-	readyBatch := l.readyBatch[:0]
-	readyBatch = append(readyBatch, l.readyPending...)
-	for i := range l.readyPending {
-		l.readyPending[i] = nil
-	}
-	l.readyPending = l.readyPending[:0]
+	readyBatch := l.readyPending
+	l.readyPending = l.readyBatch[:0]
 	l.readyBatch = readyBatch
-	writeBatch := l.writeBatch[:0]
-	writeBatch = append(writeBatch, l.writePending...)
-	for i := range l.writePending {
-		l.writePending[i] = nil
-	}
-	l.writePending = l.writePending[:0]
+	writeBatch := l.writePending
+	l.writePending = l.writeBatch[:0]
 	l.writeBatch = writeBatch
 	l.wakePending = false
 	l.writeMu.Unlock()
+
 	for _, c := range writeBatch {
 		c.writeQueued.Store(false)
 		if c.closed.Load() {
@@ -1017,16 +1013,20 @@ func (l *Loop) drainPendingTasks() {
 	for _, c := range readyBatch {
 		l.dispatchReady(c)
 	}
-	l.writeMu.Lock()
-	for i := range l.readyBatch {
-		l.readyBatch[i] = nil
+
+	// Clear pointer slots only after processing, then make these buffers
+	// available for the next swap. This also prevents completed connections
+	// from being retained by the reusable batch capacity.
+	for i := range readyBatch {
+		readyBatch[i] = nil
 	}
-	l.readyBatch = l.readyBatch[:0]
-	for i := range l.writeBatch {
-		l.writeBatch[i] = nil
+	for i := range writeBatch {
+		writeBatch[i] = nil
 	}
-	l.writeBatch = l.writeBatch[:0]
-	l.writeMu.Unlock()
+	// Batch buffers are dispatcher-owned; producers only touch the pending
+	// slices under writeMu, so resetting these detached buffers needs no lock.
+	l.readyBatch = readyBatch[:0]
+	l.writeBatch = writeBatch[:0]
 }
 
 func (c *Conn) closePendingOutput() bool {
