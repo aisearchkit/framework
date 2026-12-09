@@ -571,19 +571,6 @@ func (l *Loop) worker(queue <-chan *Conn) {
 			return
 		}
 		l.processWorkerConn(first)
-		if first.poller != nil {
-			if first.writeQueued.Load() {
-				first.poller.wake()
-			}
-			// The shared worker queue can be full of tasks from other pollers.
-			// Wake every shard with overflow so no local backlog depends on a
-			// worker from that same shard becoming free.
-			for _, poller := range l.workerPollers {
-				if poller.pendingCount.Load() > 0 {
-					poller.wake()
-				}
-			}
-		}
 	}
 }
 

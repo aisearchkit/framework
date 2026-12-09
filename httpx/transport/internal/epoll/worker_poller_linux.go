@@ -7,28 +7,25 @@ import (
 	"fmt"
 	"net"
 	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// workerPoller owns an independent epoll instance and a local bounded worker
-// queue. Its dispatcher only transfers one-shot readiness; the selected worker
-// owns the complete nonblocking read/handler/write/rearm cycle for that turn.
+// workerPoller owns an independent epoll instance. Its event-loop goroutine
+// is also the connection worker, so readiness, protocol handling and writes
+// stay on one owner without a per-request task-channel handoff.
 type workerPoller struct {
-	loop         *Loop
-	epfd         int
-	wakefd       int
-	accepted     chan net.Conn
-	connsMu      sync.RWMutex
-	conns        map[int]*Conn
-	writeMu      sync.Mutex
-	writeQueue   []*Conn
-	writeBatch   []*Conn
-	wakeQueued   bool
-	pending      []*Conn
-	pendingCount atomic.Int64
+	loop       *Loop
+	epfd       int
+	wakefd     int
+	accepted   chan net.Conn
+	connsMu    sync.RWMutex
+	conns      map[int]*Conn
+	writeMu    sync.Mutex
+	writeQueue []*Conn
+	writeBatch []*Conn
+	wakeQueued bool
 }
 
 func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
@@ -52,7 +49,6 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 		conns:      make(map[int]*Conn),
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
-		pending:    make([]*Conn, 0, queueSize),
 	}, nil
 }
 
@@ -84,10 +80,6 @@ func (l *Loop) serveWorkerPollers() error {
 
 	pollerErrors := make(chan error, len(pollers))
 	var pollersWG sync.WaitGroup
-	for i := 0; i < l.workers; i++ {
-		l.workersWG.Add(1)
-		go l.worker(l.workerQueue)
-	}
 	for _, poller := range pollers {
 		pollersWG.Add(1)
 		go func(p *workerPoller) {
@@ -111,11 +103,8 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 	l.shutdown()
 	l.acceptWG.Wait()
-	// Stop all poller producers before closing the shared worker queue.
+	// Each poller owns its work loop; no shared worker queue needs draining.
 	pollersWG.Wait()
-	// Wake shared workers blocked on the global queue before waiting for them.
-	close(l.workerQueue)
-	l.workersWG.Wait()
 	close(l.serveDone)
 	l.reportStats()
 	if errors.Is(serveErr, net.ErrClosed) || errors.Is(serveErr, syscall.EBADF) {
@@ -147,7 +136,6 @@ func (p *workerPoller) run() error {
 				p.drainWake()
 				p.registerAccepted()
 				p.drainPendingWrites()
-				p.promotePending()
 				continue
 			}
 			p.connsMu.RLock()
@@ -157,11 +145,10 @@ func (p *workerPoller) run() error {
 				continue
 			}
 			if !conn.scheduled.CompareAndSwap(false, true) {
-				// Preserve an ET edge observed while its worker owns the socket.
 				conn.pendingReady.Store(true)
 				continue
 			}
-			p.enqueue(conn)
+			p.loop.processWorkerOwnedConn(conn)
 		}
 	}
 	return nil
@@ -229,15 +216,6 @@ func (p *workerPoller) registerAccepted() {
 	}
 }
 
-func (p *workerPoller) enqueue(conn *Conn) {
-	select {
-	case p.loop.workerQueue <- conn:
-	default:
-		p.pendingCount.Add(1)
-		p.pending = append(p.pending, conn)
-	}
-}
-
 func (p *workerPoller) drainPendingWrites() {
 	p.writeMu.Lock()
 	batch := p.writeQueue
@@ -246,53 +224,15 @@ func (p *workerPoller) drainPendingWrites() {
 	p.wakeQueued = false
 	p.writeMu.Unlock()
 	for _, conn := range batch {
-		if conn.closed.Load() {
-			conn.writeQueued.Store(false)
-			continue
+		conn.writeQueued.Store(false)
+		if !conn.closed.Load() && conn.scheduled.CompareAndSwap(false, true) {
+			p.loop.processWorkerOwnedConn(conn)
 		}
-		if conn.scheduled.CompareAndSwap(false, true) {
-			conn.writeQueued.Store(false)
-			p.enqueue(conn)
-			continue
-		}
-		// The current worker still owns this connection. Keep its notification
-		// pending; that worker will wake the poller after releasing ownership.
-		p.writeMu.Lock()
-		p.writeQueue = append(p.writeQueue, conn)
-		p.writeMu.Unlock()
 	}
 	for i := range batch {
 		batch[i] = nil
 	}
 	p.writeBatch = batch[:0]
-}
-
-func (p *workerPoller) promotePending() {
-	for len(p.pending) > 0 {
-		conn := p.pending[0]
-		select {
-		case p.loop.workerQueue <- conn:
-			p.pending[0] = nil
-			p.pending = p.pending[1:]
-			p.pendingCount.Add(-1)
-		default:
-			return
-		}
-	}
-}
-
-func (p *workerPoller) queueWrite(conn *Conn) {
-	if conn == nil || conn.closed.Load() || !conn.writeQueued.CompareAndSwap(false, true) {
-		return
-	}
-	p.writeMu.Lock()
-	p.writeQueue = append(p.writeQueue, conn)
-	signal := !p.wakeQueued
-	p.wakeQueued = true
-	p.writeMu.Unlock()
-	if signal {
-		p.wake()
-	}
 }
 
 func (p *workerPoller) drainWake() {
