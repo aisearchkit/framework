@@ -732,6 +732,42 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if total > maxQueuedWriteBytes-c.writeBytes {
 		return 0, errors.New("epoll: output queue limit exceeded")
 	}
+	// In worker-owned mode the current worker is the sole socket-I/O owner.
+	// Try the response directly before allocating/copying it into the async
+	// queue. Only the unsent suffix is queued when the socket applies backpressure.
+	if c.loop.workerOwnedIO && c.workerActive.Load() && c.writeBytes == 0 &&
+		len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 {
+		for {
+			writeRegion := startTraceRegion("epoll.output.direct-write")
+			n, writeErr := unix.Write(c.fd, p)
+			endTraceRegion(writeRegion)
+			if errors.Is(writeErr, unix.EINTR) {
+				continue
+			}
+			if writeErr == nil && n == total {
+				if traceCtx != nil {
+					trace.Logf(traceCtx, "epoll.output", "direct-bytes=%d", n)
+				}
+				return total, nil
+			}
+			if writeErr != nil && !errors.Is(writeErr, unix.EAGAIN) && !errors.Is(writeErr, unix.EWOULDBLOCK) {
+				return n, writeErr
+			}
+			if n == 0 && writeErr == nil {
+				return 0, io.ErrNoProgress
+			}
+			remaining := p[n:]
+			appendRegion := startTraceRegion("epoll.output.append-copy")
+			c.writeBuf = append(c.writeBuf, remaining...)
+			endTraceRegion(appendRegion)
+			c.writeBytes += len(remaining)
+			c.armWriteTimerLocked()
+			if traceCtx != nil {
+				trace.Logf(traceCtx, "epoll.output", "direct-partial=%d/%d", n, total)
+			}
+			return total, nil
+		}
+	}
 	appendRegion := startTraceRegion("epoll.output.append-copy")
 	c.writeBuf = append(c.writeBuf, p...)
 	endTraceRegion(appendRegion)
