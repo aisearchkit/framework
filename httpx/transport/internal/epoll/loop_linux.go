@@ -433,10 +433,10 @@ func (l *Loop) readReady(c *Conn) error {
 	}
 }
 
-// readReadyWorkerOwned drains an edge-triggered connection while holding its
-// state lock once, rather than reacquiring it for every successful read syscall.
-// The worker is the exclusive I/O owner until it consumes pendingReady and
-// releases scheduled; Close and deadline callbacks may wait for this drain.
+// readReadyWorkerOwned consumes an edge-triggered connection while holding its
+// state lock once. A short read means the socket's currently queued bytes were
+// drained; only a full buffer requires another syscall. The worker remains the
+// exclusive I/O owner until it consumes pendingReady and releases scheduled.
 func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
@@ -475,6 +475,13 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 			}
 			c.mu.Unlock()
 			return io.EOF
+		}
+		if n < len(free) {
+			if readAny && c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			return nil
 		}
 	}
 }
