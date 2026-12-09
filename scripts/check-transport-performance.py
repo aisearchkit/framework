@@ -7,6 +7,8 @@ from pathlib import Path
 
 snapshot = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 failures: list[str] = []
+if not snapshot.get("complete", True):
+    failures.append("benchmark matrix is incomplete; missing or partial scenario results cannot pass")
 
 # Allow small hosted-runner noise, but not material regressions.
 THROUGHPUT_FLOOR = 0.97
@@ -17,6 +19,9 @@ UPLOAD_LATENCY_CEILING = 1.05
 for count in snapshot["connection_counts"]:
     pair = snapshot["results"][str(count)]
     standard, reactor = pair["standard"], pair["reactor"]
+    if standard.get("run_count", 0) != 3 or reactor.get("run_count", 0) != 3:
+        print(f"  FAIL incomplete samples: Standard={standard.get('run_count', 0)}/3 Reactor={reactor.get('run_count', 0)}/3")
+        continue
     checks = [
         ("throughput", reactor["rps"] >= standard["rps"] * THROUGHPUT_FLOOR,
          reactor["rps"] / standard["rps"]),
