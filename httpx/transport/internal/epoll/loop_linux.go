@@ -398,6 +398,41 @@ func (l *Loop) registerAccepted() {
 	}
 }
 
+// readReadyOnce consumes at most one successful nonblocking read. It is
+// used by the shared EPOLLONESHOT worker-owned path: rearming level-triggered
+// EPOLLIN delivers another event when unread socket data remains.
+func (l *Loop) readReadyOnce(c *Conn) error {
+	c.mu.Lock()
+	if len(c.input.data) == 0 && cap(c.spare) > 0 {
+		c.input = newByteRing(c.spare)
+		c.spare = nil
+	}
+	free := c.input.writable()
+	for {
+		n, err := unix.Read(c.fd, free)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if n > 0 {
+			c.input.commitWrite(n)
+			if c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+		}
+		c.mu.Unlock()
+		if err != nil {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.EOF
+		}
+		return nil
+	}
+}
+
 func (l *Loop) readReady(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
@@ -598,12 +633,18 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 	for {
 		// Each worker owns the socket for this complete turn. Drain the ET
 		// socket to EAGAIN before framing; no other goroutine reads or writes it.
-		if err := l.readReadyWorkerOwned(c); err != nil {
-			if errors.Is(err, io.EOF) {
+		var readErr error
+		if c.poller == nil {
+			readErr = l.readReadyOnce(c)
+		} else {
+			readErr = l.readReadyWorkerOwned(c)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
 				c.markReadClosed()
 				c.setReadError(io.EOF)
 			} else {
-				c.setReadError(err)
+				c.setReadError(readErr)
 				_ = c.Close()
 				return
 			}
