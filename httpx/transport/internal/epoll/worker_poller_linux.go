@@ -159,13 +159,25 @@ func (p *workerPoller) run() error {
 			if conn == nil || conn.closed.Load() {
 				continue
 			}
-			if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
+			readyEvents := events[i].Events
+			if readyEvents&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
 				conn.setReadError(net.ErrClosed)
 				_ = conn.Close()
 				continue
 			}
-			if err := p.readAndSchedule(conn); err != nil {
-				_ = conn.Close()
+			if readyEvents&unix.EPOLLOUT != 0 {
+				conn.workerActive.Store(true)
+				err := conn.writeReady()
+				conn.workerActive.Store(false)
+				if err != nil {
+					_ = conn.Close()
+					continue
+				}
+			}
+			if readyEvents&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
+				if err := p.readAndSchedule(conn); err != nil {
+					_ = conn.Close()
+				}
 			}
 		}
 	}
