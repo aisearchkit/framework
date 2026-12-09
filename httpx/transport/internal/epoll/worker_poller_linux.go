@@ -59,11 +59,14 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 }
 
 func (l *Loop) serveWorkerPollers() error {
-	pollerCount := min(l.workers, runtime.GOMAXPROCS(0))
+	pollerCount := l.workers
 	if pollerCount < 1 {
 		pollerCount = 1
 	}
-	workersPerPoller := (l.workers + pollerCount - 1) / pollerCount
+	// Keep two independent connection workers behind each poller. This lets
+	// the event loop continue draining readiness while another connection in
+	// the same shard is in its handler or socket syscall.
+	workersPerPoller := min(2, max(1, runtime.GOMAXPROCS(0)))
 	pollers := make([]*workerPoller, 0, pollerCount)
 	for i := 0; i < pollerCount; i++ {
 		poller, err := newWorkerPoller(l, l.queueDepth*8)
