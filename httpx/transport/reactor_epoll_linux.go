@@ -18,15 +18,14 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// defaultReactorWorkers matches the bounded request pool to the available Ps.
-// EpollWait is a blocking syscall and releases its P while the dispatcher waits,
-// so reserving a P for it unnecessarily halves request parallelism on small
-// GOMAXPROCS values. At least one worker is always retained.
+// defaultReactorWorkers keeps one P available for dispatcher-side readiness,
+// framing and queue work while bounding concurrent request handlers. At least
+// one worker is retained when GOMAXPROCS is one.
 func defaultReactorWorkers(procs int) int {
-	if procs < 1 {
+	if procs <= 1 {
 		return 1
 	}
-	return procs
+	return procs - 1
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
