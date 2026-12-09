@@ -13,8 +13,23 @@ func TestNormalizeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Runtime.Name != "aisearchkit" || got.Runtime.Environment != Production || got.Runtime.ShutdownTimeout != 10*time.Second || got.HTTP.Transport != "standard" {
+	if got.Runtime.Name != "aisearchkit" || got.Runtime.Environment != Production || got.Runtime.ShutdownTimeout != 10*time.Second || got.HTTP.Transport != HTTPAuto {
 		t.Fatalf("unexpected defaults: %+v", got)
+	}
+}
+
+func TestAutoTransportUsesCurrentlyQualifiedBackend(t *testing.T) {
+	server, backend, err := (Config{}).NewHTTPComponents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server == nil {
+		t.Fatal("expected HTTP server")
+	}
+	// Reactor is still below the CI performance acceptance thresholds, so
+	// automatic selection must retain the faster, qualified Standard path.
+	if backend.Name() != "standard" {
+		t.Fatalf("auto selected %q, want currently qualified standard backend", backend.Name())
 	}
 }
 

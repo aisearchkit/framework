@@ -11,7 +11,7 @@ Example:
         Logging: runtimecfg.LoggingConfig{
             Level: slog.LevelInfo, LevelSet: logLevelWasExplicit, JSON: production,
         },
-        HTTP: runtimecfg.HTTPConfig{Transport: "standard"},
+        HTTP: runtimecfg.HTTPConfig{Transport: "auto"},
     }
     logger, err := cfg.NewLogger(os.Stderr)
     if err != nil { return err }
@@ -27,8 +27,15 @@ explicit levels always win. The framework does not register -debug or -log
 flags. Executables own parsing and map their flags into this config; runtimecfg.ParseLogLevel handles the conventional level names without owning flag registration.
 
 Normalization applies stable defaults: service name aisearchkit, production
-environment, ten-second shutdown timeout, and the Standard HTTP transport.
-Invalid environments, transports, negative timeouts, and negative body limits are rejected. The HTTP composition helper maps runtime settings into a fasthttp server and selects the requested transport.
+environment, ten-second shutdown timeout, and automatic HTTP transport selection.
+Auto currently selects Standard because the native Reactor has not yet met the
+CI throughput and p95/p99 acceptance thresholds. Set `HTTP.Transport` to
+`reactor` to opt in to the experimental native Linux backend. Non-Linux systems
+continue to use Standard fallback. Automatic selection will only promote a
+backend after it is implemented, supported on the current platform, and passes
+the same isolated performance acceptance suite; kernel feature detection alone
+is not treated as proof that a backend is faster.
+Invalid environments, transports, negative timeouts, and negative body limits are rejected. The HTTP composition helper maps runtime settings into a fasthttp server and selects the requested transport. Supported values are `auto`, `standard`, and `reactor`; `auto` never selects an experimental backend solely because the operating system exposes its syscalls.
 
 pprof is disabled by default. When enabled without an address, it binds to
 127.0.0.1:6060. Explicit non-loopback addresses are rejected; remote access

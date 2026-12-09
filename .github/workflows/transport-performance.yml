@@ -1,0 +1,197 @@
+name: transport-performance
+
+on:
+  push:
+    branches:
+      - perf/reactor-scheduler-throughput
+      - perf/native-epoll-reactor
+  schedule:
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: transport-performance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: Transport benchmark (${{ matrix.connections }} connections)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        connections: [512, 1024, 4096]
+    env:
+      GOMAXPROCS: '2'
+      FRAMEWORK_EPOLL_WORKERS: '4'
+      FRAMEWORK_EPOLL_WORKER_IO: '1'
+      CONNECTIONS: ${{ matrix.connections }}
+      RUNS: '3'
+      HOLD: '3s'
+      CHURN: '500'
+      REQUESTS: '5000'
+      CONCURRENCY: '64'
+      UPLOAD_SIZE: '65536'
+      TLS: 'false'
+      OUT_DIR: artifacts/transport-performance
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Record runner metadata
+        run: |
+          mkdir -p "$OUT_DIR"
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "runner=$RUNNER_NAME"
+            echo "connection_count=$CONNECTIONS"
+            echo "go=$(go version)"
+            echo "uname=$(uname -a)"
+            echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+            echo "gomaxprocs=$GOMAXPROCS"
+            echo "epoll_worker_io=${FRAMEWORK_EPOLL_WORKER_IO:-0}"
+            echo "epoll_worker_poller=${FRAMEWORK_EPOLL_WORKER_POLLER:-0}"
+            echo "epoll_workers=${FRAMEWORK_EPOLL_WORKERS:-default}"
+          } | tee "$OUT_DIR/environment.txt"
+      - name: Run isolated Standard/Reactor comparison
+        run: ./scripts/transport-stress.sh
+      - name: Upload per-scenario raw results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-performance-${{ matrix.connections }}
+          path: artifacts/transport-performance/
+          if-no-files-found: warn
+          retention-days: 90
+
+  profiles:
+    name: Transport CPU and memory profiles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOMAXPROCS: '2'
+      FRAMEWORK_EPOLL_WORKERS: '4'
+      FRAMEWORK_EPOLL_WORKER_IO: '1'
+      PARALLELISM: '32'
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Capture CPU, heap, block and mutex flame graphs
+        run: ./scripts/profile-transport.sh
+      - name: Upload profiles
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-profiles
+          path: artifacts/transport-profiles/
+          if-no-files-found: warn
+          retention-days: 90
+
+  aggregate:
+    name: Aggregate results, generate HTML and enforce gate
+    runs-on: ubuntu-24.04
+    needs: [benchmark, profiles]
+    if: always()
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Initialize performance history branch
+        run: |
+          if ! git ls-remote --exit-code origin refs/heads/performance-data >/dev/null 2>&1; then
+            git push origin HEAD:refs/heads/performance-data
+          fi
+      - name: Checkout historical performance data
+        uses: actions/checkout@v7
+        with:
+          ref: performance-data
+          path: performance-history
+          fetch-depth: 0
+      - name: Download per-scenario benchmark artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: transport-performance-*
+          path: artifacts/matrix
+          merge-multiple: false
+        continue-on-error: true
+      - name: Download profile artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: transport-profiles
+          path: artifacts/transport-profiles
+        continue-on-error: true
+      - name: Merge scenario results
+        id: merge
+        if: always()
+        run: |
+          mkdir -p artifacts/transport-performance
+          python3 scripts/merge-transport-results.py \
+            artifacts/matrix artifacts/transport-performance \
+            --expected-counts 512,1024,4096 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Generate Markdown, HTML curves and trend snapshot
+        if: always() && hashFiles('artifacts/transport-performance/standard.json', 'artifacts/transport-performance/reactor.json') != ''
+        run: |
+          python3 scripts/compare-transport-results.py \
+            artifacts/transport-performance/standard.json \
+            artifacts/transport-performance/reactor.json \
+            artifacts/transport-performance/comparison.md \
+            --history-dir performance-history/history \
+            --commit "$GITHUB_SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --expected-counts 512,1024,4096 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build standalone flame graph browser
+        if: always() && hashFiles('artifacts/transport-profiles/*.flamegraph.svg') != ''
+        run: |
+          python3 scripts/build-flamegraph-report.py artifacts/transport-profiles
+          test -s artifacts/transport-profiles/flamegraphs.html
+      - name: Enforce complete transport performance acceptance
+        if: always()
+        run: python3 scripts/check-transport-performance.py artifacts/transport-performance/snapshot.json
+      - name: Persist trend history
+        if: always() && hashFiles('artifacts/transport-performance/snapshot.json') != ''
+        working-directory: performance-history
+        run: |
+          mkdir -p history
+          cp "$GITHUB_WORKSPACE/artifacts/transport-performance/snapshot.json" "history/$GITHUB_RUN_ID.json"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add history/*.json
+          if ! git diff --cached --quiet; then
+            git commit -m "perf: record transport benchmark $GITHUB_RUN_ID"
+            for attempt in 1 2 3 4 5; do
+              git fetch origin performance-data
+              git rebase origin/performance-data
+              if git push origin HEAD:performance-data; then exit 0; fi
+              sleep $((attempt * 2))
+            done
+            echo "Unable to persist benchmark history after 5 attempts" >&2
+            exit 1
+          fi
+      - name: Upload combined HTML report, profiles and raw data
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-performance-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 90

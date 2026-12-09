@@ -1,9 +1,9 @@
 # Performance methodology and baseline
 
 > Historical note: the initial socket-level and connection-lifecycle sections
-> below measure the first `Netpoll + ServeConn` adapter. That implementation
-> has been replaced. The current native Netpoll Reactor measurements and
-> compatibility boundaries are recorded in the final section.
+> below measure earlier Netpoll-based prototypes. Those implementations have
+> been removed. The current native Linux epoll implementation and its latest
+> measurements are recorded in the final section.
 
 ## Reproducibility
 
@@ -349,7 +349,7 @@ The native implementation and its updated measurements are documented below;
 the preceding conclusion applies only to the original `ServeConn` adapter.
 
 
-## Native Netpoll Reactor prototype (2026-12-07)
+## Historical Native Netpoll Reactor prototype (2026-12-07)
 
 The original `Netpoll + fasthttp.ServeConn` adapter was replaced by a native
 HTTP/1.x event-driven connection loop. `OnRequest` consumes the bytes currently
@@ -515,8 +515,10 @@ experiment and is not installed as a framework default.
 #### Final 4096-connection stress A/B
 
 Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254, two visible Ps,
-`GOMAXPROCS=2`, Netpoll `BufferSize=4096` and `LinkBufferCap=1024`. Standard and
-Reactor ran in separate processes with 4,096 idle Keep-Alive connections,
+`GOMAXPROCS=2`, Netpoll buffer settings were later found not to be explicitly passed by the
+stress wrapper in this historical run; the library defaults (8 KiB initial
+buffer / 4 KiB LinkBuffer node minimum) were in effect. Standard and Reactor
+ran in separate processes with 4,096 idle Keep-Alive connections,
 5-second hold, 10,000 requests, 64 concurrent clients, no TLS, and two runs.
 No churn was included in this particular run to isolate steady-state request
 throughput; a separate three-run sweep with 1,000 churn cycles is retained
@@ -539,8 +541,9 @@ about 0.13 s for Standard and 0.15 s for Reactor at 4,096 idle connections.
 
 #### Latest transport microbenchmarks
 
-Medians of three localhost runs (`-benchtime=2s -count=3 -cpu=2`, Netpoll
-4 KiB initial buffer / 1 KiB LinkBuffer node minimum):
+Medians of three localhost runs (`-benchtime=2s -count=3 -cpu=2`). The
+benchmark did not set buffer overrides, so Netpoll library defaults (8 KiB
+initial buffer / 4 KiB LinkBuffer node minimum) were in effect:
 
 | Workload | Standard | Reactor | Observation |
 |---|---:|---:|---|
@@ -574,3 +577,772 @@ performance parity. The remaining work is architectural: reduce callback
 scheduling cost without blocking Netpoll pollers, and improve the small-upload
 path. These changes should be handled as a follow-up rather than hiding the
 remaining acceptance gap.
+
+### Scheduler callback lifecycle pass (2026-12-07)
+
+The next pass removed the per-callback mutex acquisition from the native
+Reactor's disconnect/lifecycle bookkeeping. Netpoll guarantees that only one
+`OnRequest` callback runs at a time for a connection, while `OnDisconnect` may
+run concurrently. The previous implementation used a mutex to coordinate the
+active callback count and disconnect flag. The new implementation uses one
+atomic state word (`active` / `disconnected` / `active|disconnected`): a single
+CAS starts a callback, disconnect marks the state, and the final callback exit
+releases the connection-retained `RequestCtx`. This preserves the lifetime
+barrier without locking on every callback. A focused race test exercises both
+ordering cases and 1,000 concurrent start/disconnect races per test run.
+
+An isolated five-run comparison at 512 idle connections, 20,000 keep-alive
+requests, 64 concurrent clients, and the harness's 64 KiB streaming-upload
+check measured the old mutex implementation at 39.1k requests/s (p50 1.522 ms, p95 3.402 ms, p99
+5.030 ms). The two-state atomic implementation measured 48.1k requests/s
+(p50 1.236 ms, p95 2.745 ms, p99 3.695 ms), approximately 23% higher throughput
+with lower latency at all three percentiles. All runs completed without
+request errors. This is a real improvement to the Reactor callback lifecycle,
+but does not by itself close the Standard throughput gap.
+
+#### 4096 idle-connection validation after the scheduler change
+
+Three independent Standard/Reactor process runs used Linux/amd64, Go 1.27.4,
+AMD EPYC 9254, two visible Ps, 4,096 idle connections held for two seconds,
+20,000 requests, 64 concurrent clients, no TLS, and no churn. Netpoll used a
+4 KiB initial buffer and 1 KiB LinkBuffer node capacity.
+
+| Metric | Standard | Reactor | Reactor delta |
+|---|---:|---:|---:|
+| Goroutines | 4,100 | 4 | -99.9% |
+| HeapAlloc delta | 62.38 MiB | 58.45 MiB | -6.3% |
+| RSS delta | 87.55 MiB | 66.10 MiB | -24.5% |
+| 64-client throughput | 60.17k req/s | 50.89k req/s | -15.4% |
+| p50 | 0.996 ms | 1.155 ms | +16.0% |
+| p95 | 1.963 ms | 2.579 ms | +31.4% |
+| p99 | 3.177 ms | 4.469 ms | +40.7% |
+
+Errors were zero. The resource advantage remains substantial, but the Reactor
+still misses the throughput and tail-latency parity goals at 4,096 idle
+connections. Standard remains the default.
+
+#### Upload and parallel microbenchmarks
+
+Three-run medians (`-benchtime=3s -count=3 -cpu=2`) after the callback-state
+change:
+
+| Workload | Standard | Reactor | Observation |
+|---|---:|---:|---|
+| Parallel framework request, factor 4 | 15.63 us/op | 14.34 us/op | Reactor ~8% faster in this microbenchmark |
+| Buffered upload 64 KiB | 42.61 us/op | 61.44 us/op | Reactor ~44% slower |
+| Buffered upload 1 MiB | 221.50 us/op | 216.03 us/op | Approximately even; Reactor ~2% faster |
+
+The end-to-end 64-client stress test still shows a Reactor regression even
+though the factor-4 microbenchmark is faster. The 64 KiB buffered-upload path
+remains a distinct weakness. Runner alternatives (direct goroutine dispatch,
+CloudWeGo pool, and bounded fixed-worker pools) and larger Netpoll initial
+buffers were also tested in isolated processes; none produced a sufficiently
+consistent end-to-end gain to justify changing the production runner or
+buffer defaults. Fixed worker pools are especially risky because request-body
+reads can block while waiting for fragmented input. The default Netpoll runner and then-default library buffer settings were
+retained at that stage; later profiling found that the stress harness had not
+actually applied the intended buffer overrides.
+
+Acceptance remains unchanged: low idle goroutine count and lower idle memory
+are met; general HTTP throughput and p95/p99 parity are not. The next useful
+architectural target is reducing Netpoll's per-event task/runner allocation
+and scheduling overhead, followed by the 64 KiB body-read path. Do not change
+the Standard default until independent-process stress shows no meaningful
+throughput or tail-latency regression.
+
+### Daily HTML curves and profiling artifacts
+
+The scheduled `transport-performance` workflow produces a downloadable,
+self-contained `index.html` with inline SVG curves comparing Standard and
+Reactor at 512, 1,024, and 4,096 idle connections. It plots throughput, p50,
+p95, p99, HeapAlloc, RSS, and goroutines, with an exact-value table and run
+history. No CDN, external fonts, JavaScript chart library, or network access is
+required to view it. The report and raw process JSON are retained as a 90-day
+Actions artifact; daily JSON snapshots are persisted on `performance-data`.
+
+The same workflow captures CPU, heap, block, and mutex profiles for Standard
+and Reactor in separate benchmark processes. `scripts/profile-transport.sh`
+creates pprof files, symbolized top/raw reports, pprof call-graph SVGs, and
+self-contained SVG flame graphs. To reproduce locally:
+
+```sh
+BENCHTIME=30s ./scripts/profile-transport.sh
+```
+
+Open `artifacts/transport-profiles/{standard,reactor}.{cpu,mem,block,mutex}.flamegraph.svg`
+in a browser. For interactive pprof exploration, use the `.pprof` files with
+`go tool pprof -http=:0 <profile>` (or provide the matching test binary).
+
+
+### Memory and scheduler correction pass (2026-12-07)
+
+A follow-up audit found a measurement/configuration mismatch: the earlier
+stress workflow documented 4 KiB / 1 KiB Netpoll buffers, but its environment
+did not pass those values to `transportstress`. The actual Netpoll defaults
+were 8 KiB initial buffers and 4 KiB LinkBuffer nodes. The stress script now
+passes 1 KiB / 1 KiB explicitly, and Reactor applies those as its defaults
+when the application has not supplied a custom configuration. The setting is
+process-global inside Netpoll, so the exported configuration function remains
+the supported override and must be called before starting Reactor servers.
+
+The heap profile at 4,096 idle connections showed the previous large-buffer
+configuration retaining about 74.9 MiB in-use heap in the combined client/server
+process. `dirtmake.Bytes` (Netpoll LinkBuffer allocation) accounted for 46.8 MiB
+(62.5%); per-client `bufio.Reader` allocations accounted for 15.1 MiB. With
+1 KiB / 1 KiB buffers, a new isolated idle snapshot measured about 36.4 MiB
+in-use heap. The request context is also now returned to the Reactor-wide
+`sync.Pool` after each completed request instead of being pinned to every idle
+connection.
+
+Three independent process runs per backend and connection scale, with 3 s
+idle hold, 500 churn cycles, 5,000 requests, concurrency 64, and no TLS, gave
+these medians with 1 KiB / 1 KiB buffers:
+
+| Metric | 512 connections | 1,024 connections | 4,096 connections |
+|---|---:|---:|---:|
+| Standard throughput | 45.12k req/s | 49.74k req/s | 49.35k req/s |
+| Reactor throughput | 36.98k req/s | 41.82k req/s | 45.22k req/s |
+| Reactor throughput delta | -18.0% | -15.9% | -8.4% |
+| Standard HeapAlloc delta | 7.80 MiB | 15.61 MiB | 62.40 MiB |
+| Reactor HeapAlloc delta | 4.81 MiB | 9.69 MiB | 38.24 MiB |
+| Reactor HeapAlloc delta vs Standard | -38.4% | -37.9% | -38.7% |
+| Reactor goroutine delta | 1 | 1 | 1 |
+
+At 4,096 connections RSS delta was 44.59 MiB for Reactor vs 87.50 MiB for
+Standard (-49.0%). Reactor p95 was still 16.9% higher and p99 35.5% higher.
+At 1,024 connections p95 was 54.3% higher and p99 20.9% higher. No request
+errors occurred. This is a meaningful idle-memory improvement, but not
+performance parity.
+
+Additional experiments were rejected: two Netpoll pollers sharply worsened
+throughput and p99; disabling CloudWeGo's worker pool reduced allocations from
+2 to 1 per request but was slower; reading every buffered body directly via
+`Connection.Read` regressed 64 KiB upload throughput; and a 64 KiB body
+`bufio.Reader` did not improve the 64 KiB upload case. The retained 64 KiB
+buffered-upload microbenchmark remains roughly 50% slower on Reactor than
+Standard. Do not describe the upload path as optimized.
+
+Current microbenchmarks after returning RequestCtx to the shared pool still
+show Reactor ahead for the factor-4 parallel request case (about 12.8 us/op vs
+15.2 us/op), but 64 KiB buffered upload remains about 62 us/op vs 40.5 us/op
+for Standard. The isolated 64-client load test still shows a throughput and
+p95/p99 regression. Standard remains the default.
+
+Historical note: the initial Reactor prototype still depended on CloudWeGo
+Netpoll. The subsequent native Linux epoll integration described below removed
+that dependency; non-Linux platforms use an explicit Standard fallback.
+
+
+## Native Linux epoll integration (2026-12-07)
+
+The HTTP/1.x request path now runs on the repository-owned Linux epoll loop.
+`internal/epoll` owns the epoll descriptor, accepted socket registration,
+connection input buffers, eventfd wakeups, and a bounded worker queue. The
+Reactor's connection adapter implements the HTTP parser's reader/writer
+contract. Response writes use `net.Conn.Write` (and therefore the Go runtime
+poller for write backpressure); request reads are performed by the epoll loop.
+The CloudWeGo `netpoll` module has been removed from `go.mod`.
+
+The loop has a dispatcher-side `ReadyHandler` that owns incremental HTTP
+framing. It accumulates input and checks headers, Content-Length, and chunked
+framing before submitting a complete request to the bounded worker pool. An
+incomplete upload therefore does not consume a worker on each EPOLLIN event.
+The worker retains parser state across fragmented/pipelined requests and uses
+`ErrWouldBlock` only when a later read is required. EOF removes read readiness
+from level-triggered epoll before dispatching the final buffered request, which
+avoids a permanent RDHUP busy loop and lets complete requests finish before
+connection teardown. Non-Linux builds explicitly use Standard until a native
+kqueue implementation exists.
+
+### Latest isolated-process A/B
+
+Environment: Linux/amd64, Go 1.27.x, AMD EPYC 9254, GOMAXPROCS=2. Each backend
+and connection scale ran in three separate OS processes. Each run held 512,
+1,024, or 4,096 idle connections for 3 seconds, performed 500 churn cycles,
+5,000 requests at concurrency 64, and used no TLS.
+
+| Metric | 512 | 1,024 | 4,096 |
+|---|---:|---:|---:|
+| Standard throughput | 47.61k req/s | 32.06k req/s | 51.94k req/s |
+| Reactor throughput | 34.32k req/s | 31.31k req/s | 32.37k req/s |
+| Reactor throughput delta | -27.9% | -2.3% | -37.7% |
+| Reactor p95 delta | +0.5% | -31.4% | +42.5% |
+| Reactor p99 delta | -11.4% | -44.1% | +41.1% |
+| Reactor HeapAlloc delta vs Standard | -39.7% | -39.9% | -40.0% |
+| Reactor RSS delta vs Standard | -41.3% | -44.1% | -48.0% |
+| Reactor goroutines | 1 | 1 | 1 |
+| Errors | 0 | 0 | 0 |
+
+Buffered upload throughput was 46.6% to 56.9% lower on Reactor at 512 and
+4,096 idle connections (the 1,024 run was 6.3% higher), with p95 up 88.2% to
+117.3% at those two scales. The 1,024-connection result is an isolated favorable
+case, not a repeatable general win. Thus the event-driven architecture now has the
+intended idle goroutine and memory advantages, but request throughput, tail
+latency, and upload handling fail the acceptance gate. Standard remains the
+default and Reactor remains experimental.
+
+### Combined flame graph report
+
+The CI artifact contains `transport-performance/index.html` for the metrics
+curves and `transport-profiles/flamegraphs.html` for all flame graphs. The
+metrics page links directly to the flame graph page. The latter embeds every
+CPU, heap, block, mutex, and alloc-space SVG inline, so it is a single standalone
+HTML file; the original SVG and pprof files are retained alongside it.
+
+
+### Earlier dispatcher-owned I/O acceptance rerun (superseded)
+
+This rerun superseded the first native-epoll table. The later dispatcher/shard
+follow-up at the end of this document supersedes these numbers as well. Environment:
+Linux/amd64, Go 1.27.4, AMD EPYC 9254, GOMAXPROCS=2. Each backend and
+connection scale ran in three separate OS processes; 3 s idle hold, 500 churn
+cycles, 5,000 requests at concurrency 64, 64 KiB buffered uploads, no TLS.
+
+| Metric | 512 | 1,024 | 4,096 |
+|---|---:|---:|---:|
+| Standard throughput | 52.31k req/s | 50.32k req/s | 51.12k req/s |
+| Reactor throughput | 40.13k req/s | 34.55k req/s | 33.29k req/s |
+| Reactor throughput delta | -23.3% | -31.3% | -34.9% |
+| Reactor p95 delta | +24.1% | +53.3% | +51.9% |
+| Reactor p99 delta | +27.4% | +77.2% | +24.5% |
+| 64 KiB upload throughput delta | +25.1% | -22.1% | -54.0% |
+| 64 KiB upload p95 delta | -23.9% | +29.2% | +133.2% |
+| Reactor HeapAlloc delta vs Standard | -38.7% | -38.9% | -39.0% |
+| Reactor RSS delta vs Standard | -40.9% | -43.5% | -47.5% |
+| Reactor goroutines | 1 | 1 | 1 |
+| Errors | 0 | 0 | 0 |
+
+The architecture now satisfies the native-I/O and incomplete-upload scheduling
+requirements, but the measured throughput and tail-latency thresholds still
+fail. Upload results vary by connection scale and are not consistently better.
+The CI performance gate must remain red for this run; do not merge or switch the
+default transport based on memory/goroutine savings alone.
+
+### Dispatcher/shard and scheduler follow-up (2026-12-08)
+
+The dispatcher profile was rechecked before adding shards. `Loop.dispatch` had
+about 45% cumulative CPU-profile time, but this includes `epoll_wait` and the
+write-ready path; the sampled `readyEpollRequest` work was below 1%. The more
+material Go-side costs were request processing and the worker handoff. The
+write-ready profile also showed socket `unix.Write` dominating its cumulative
+time. This does not establish that the dispatcher is CPU-saturated.
+
+A multi-epoll shard prototype was exercised with 1, 2, and 4 shards, keeping a
+fixed total worker budget. On this 2-GOMAXPROCS test host, 2 shards did not
+produce a repeatable throughput or tail-latency improvement; 4 shards were
+worse. The shard prototype was removed rather than retaining an unproven
+production complexity. Linux currently uses one dispatcher. Re-evaluate
+sharding on a genuinely multi-core saturated host before adding it back.
+
+The scheduler and response path were then adjusted:
+
+- Worker dispatch now uses one bounded queue per worker instead of a shared
+  jobs channel. The default queue depth is 8 per worker; saturation falls back
+  to a FIFO overflow queue that is promoted into the least-loaded shard.
+- A pending-count atomic fast path avoids taking `pendingMu` after every task
+  when there is no overflow backlog.
+- `Conn.Read` condition broadcasts occur only when a compatibility reader is
+  actually waiting.
+- Response writes register `EPOLLOUT` directly; actual socket writes remain in
+  the dispatcher. A batched eventfd write-queue experiment was also measured
+  and reverted because it materially worsened the 4,096-connection run.
+- The stress harness now pairs independent Standard/Reactor processes by
+  connection count and alternates run order, reducing temporal host-load bias.
+  The 4,096-connection dial timeout was increased to 30 seconds to avoid
+  treating slow test-host connection establishment as an immediate failure.
+
+Final paired A/B acceptance run: Linux/amd64, Go 1.27.4, AMD EPYC 9254,
+GOMAXPROCS=2, 16 Reactor workers, three independent process pairs per scale,
+2 s idle hold, 300 churn cycles, 5,000 requests at concurrency 64, 64 KiB
+buffered uploads, no TLS. Results are medians:
+
+| Metric | 512 | 1,024 | 4,096 |
+|---|---:|---:|---:|
+| Throughput delta | -29.5% | -39.5% | -41.5% |
+| p95 latency delta | +31.2% | +73.3% | +95.8% |
+| p99 latency delta | +32.5% | +31.5% | +128.1% |
+| 64 KiB upload throughput delta | -41.2% | -31.9% | -3.1% |
+| 64 KiB upload p95 delta | +69.1% | +53.5% | +1.6% |
+| HeapAlloc delta | -38.6% | -38.9% | -39.0% |
+| RSS delta | -41.0% | -43.2% | -47.4% |
+| Reactor goroutine delta | +9 | +1 | +1 |
+| Errors | 0 | 0 | 0 |
+
+The performance gate remains failed. The 4,096-connection upload result is near
+parity, but ordinary request throughput and tail latency are not acceptable.
+Worker-count sweeps did not show a stable monotonic benefit. The later
+per-worker-queue experiment changed the Linux default from 16 to 8 workers for
+GOMAXPROCS=2; this is a measured tuning choice for the tested configuration,
+not a claimed optimum for all machines. Do not switch the default transport.
+
+## Request-path phase tracing
+
+The native Reactor emits named Go runtime-trace regions when tracing is
+explicitly enabled. Normal requests do not take timestamps or update metrics;
+without an active runtime trace, each phase boundary is a `trace.IsEnabled()`
+check.
+
+Capture Standard and Reactor in separate processes with identical workload
+arguments (`-trace-profile` is an optional flag on `cmd/transportstress`):
+
+```bash
+GOMAXPROCS=2 go run ./cmd/transportstress -backend standard \
+  -connections 4096 -hold 2s -churn 300 -requests 5000 \
+  -concurrency 64 -upload-size 65536 -tls=false \
+  -trace-profile /tmp/standard.trace
+
+GOMAXPROCS=2 FRAMEWORK_EPOLL_WORKERS=16 go run ./cmd/transportstress \
+  -backend reactor -connections 4096 -hold 2s -churn 300 -requests 5000 \
+  -concurrency 64 -upload-size 65536 -tls=false \
+  -trace-profile /tmp/reactor.trace
+```
+
+Open each trace with `go tool trace <file>`. Reactor regions distinguish
+`epoll.socket-read`, `reactor.dispatcher.frame-readiness`,
+`reactor.request.frame-validation`, `reactor.processBytes`,
+`reactor.request.header-read-parse`, `reactor.request.body-parse`,
+`reactor.request.body-attach-raw`, `reactor.requestctx.acquire-init`,
+`reactor.requestctx.reset-release`, `reactor.serveParsedRequest`,
+`reactor.serveNativeRequest`, `reactor.middleware-handler`,
+`reactor.response.serialize`, `reactor.response.output-queue`, and
+`epoll.socket-write`. A logical `reactor.request` trace task logs
+`dispatcher-worker=enqueued` and `dispatcher-worker=started`; the event-time
+delta is the dispatcher-to-worker queue wait. Standard has no Reactor-specific
+regions, but its trace and CPU profile expose fasthttp's own worker and request
+functions.
+
+### Standard fasthttp source-path reference
+
+For the pinned fasthttp v1.81.0 dependency, `Server.Serve` creates a worker pool
+whose `WorkerFunc` is `Server.serveConn`. `serveConnCounted` calls
+`Server.acquireCtx(c)` once before entering its keep-alive request loop. Each
+iteration reads `RequestHeader` with `ctx.Request.Header.Read(br)`, parses the
+body through `Request.ContinueReadBody` / `Request.ReadBody`, invokes
+`Server.Handler(ctx)`, and serializes with `ctx.Response.Write(bw)`. It resets
+`ctx.Request` and `ctx.Response` between requests, then calls `releaseCtx` once
+when the connection loop exits.
+
+The current Reactor path instead enters `processBytes` for a complete frame,
+acquires and initializes a RequestCtx per request, parses headers/body, calls
+`serveParsedRequest` -> `serveNativeRequest`, then resets/releases the context
+before processing the next keep-alive request. This lifecycle difference is a
+specific optimization candidate, not yet evidence that it dominates total
+latency. Validate it with traces and paired A/B runs before changing ownership
+or reset semantics.
+
+### Stage-by-stage implementation mapping
+
+| Stage | Standard (`fasthttp.Server`) | Native Reactor | Trace marker / comparison target |
+|---|---|---|---|
+| Socket read + frame assembly | `bufio.Reader` reads from `net.Conn`; `RequestHeader.Read` discovers header completion while reading | `epoll.readReady` drains the fd; `readyEpollRequest` and `requestFrameLength` incrementally find a complete HTTP frame before worker dispatch | `epoll.socket-read`, `reactor.dispatcher.frame-readiness` |
+| Header + body | `RequestHeader.Read`; `Request.ContinueReadBody` / `Request.ReadBody` decode body from the buffered reader | `RequestHeader.Read` runs after frame completion; fixed Content-Length non-multipart bodies use `SetBodyRaw`; chunked and multipart bodies use `ContinueReadBody` | `reactor.request.header-read-parse`, `reactor.request.body-parse`, `reactor.request.body-attach-raw` |
+| RequestCtx lifecycle | `acquireCtx` once per connection; Request/Response Reset between keep-alive requests; `releaseCtx` once on connection exit | `acquireRequestContext` + `Init2` per request; Reset and pool Put after every response | `reactor.requestctx.acquire-init`, `reactor.requestctx.reset-release` |
+| Middleware + handler | `Server.Handler(ctx)` in `serveConnCounted` | Same `Server.Handler(ctx)` call in `serveNativeRequest`; framework middleware is inside that handler | `reactor.middleware-handler` |
+| Response serialization + output | `Response.Write(bw)` into fasthttp's pooled buffered writer, then flush to `net.Conn` | `Response.Write` into pooled native writer, then adapter/output queue; dispatcher drains `EPOLLOUT` | `reactor.response.serialize`, `reactor.response.output-queue`, `epoll.socket-write` |
+| Dispatcher/worker queue | `workerPool.Serve(c)` hands accepted connections to fasthttp workers; the worker owns the blocking connection loop | Dispatcher schedules a connection only after a complete frame; `Loop.schedule` targets one worker-local queue, falling back to a FIFO overflow queue when all shards are full; one scheduled task per connection | `epoll.queue` enqueue/start events measure Reactor shard/overflow wait; Standard worker-pool scheduling and goroutine runnable delays are visible in its runtime trace timeline |
+
+This mapping is intentionally explicit about the body-path difference: the
+Reactor's Content-Length fast path references the frame-owned bytes directly,
+whereas Standard's `ReadBody` fills its body buffer. That can reduce copying,
+but the frame assembly, buffer lifetime, and context lifecycle must be measured
+as a whole rather than treating the zero-copy step as a guaranteed win.
+
+### First diagnostic trace sample
+
+A first instrumented sample was captured on the 2-GOMAXPROCS Linux host with
+4,096 idle connections, 1 s hold, 50 churn cycles, 500 measured requests,
+concurrency 32, and 64 KiB uploads. The trace included warmup and idle-connection
+validation traffic as well as the timed workload, so its region count is not
+identical to the `-requests` value. Aggregated Reactor timings were:
+
+| Region | Samples | Average |
+|---|---:|---:|
+| `epoll.socket-read` | 11,126 | 5.54 µs |
+| `reactor.dispatcher.frame-readiness` | 11,126 | 0.87 µs |
+| `reactor.processBytes` | 8,774 | 7.87 µs |
+| `reactor.request.header-read-parse` | 8,774 | 0.94 µs |
+| `reactor.requestctx.acquire-init` | 8,774 | 0.53 µs |
+| `reactor.requestctx.reset-release` | 8,774 | 0.26 µs |
+| `reactor.middleware-handler` | 8,774 | 0.25 µs |
+| `reactor.response.serialize` | 8,774 | 0.37 µs |
+| `reactor.response.output-queue` | 8,774 | 3.08 µs |
+| `epoll.socket-write` | 8,774 | 17.17 µs |
+
+Dispatcher-to-worker wait across those 8,774 traced tasks averaged 35.50 µs,
+with p95 102.27 µs and max 3.06 ms. These are trace-instrumented diagnostic
+numbers, not untraced request latency and not additive (outer regions contain
+nested regions). In this sample, context acquire/reset is measurable but much
+smaller than worker queue wait and socket-write time. Therefore the next
+optimization should profile worker saturation and output draining alongside
+context lifetime; do not assume per-request `RequestCtx` recycling alone will
+close the throughput gap.
+
+Trace captures perturb scheduling and are diagnostic only. Do not use traced
+throughput or latency as performance-gate results; rerun the independent
+process A/B stress test without `-trace-profile` for acceptance.
+
+## Worker queue and response output follow-up
+
+The runtime-trace queue instrumentation now distinguishes:
+
+- `jobs-enqueued` -> `worker-started`: time waiting in the selected worker-local queue
+- `overflow-enqueued` -> `overflow-promoted`: time in the overflow slice
+- `overflow-promoted` -> `worker-started`: time in the selected worker-local queue after promotion
+- `worker-started` -> `worker-finished`: worker handler service time
+
+The response path now has separate regions for output mutex wait/hold, append
+copy, buffer compaction (retained for historical trace compatibility; the new
+write path no longer compacts an in-flight buffer), EPOLL_CTL_MOD, EPOLLOUT
+readiness, write mutex wait/hold, and each socket write syscall. Short writes and
+EAGAIN events have dedicated regions. These regions are diagnostic only.
+
+### Queue sample under saturation
+
+A traced 4,096-idle-connection sample used GOMAXPROCS=2, 16 workers, 512
+concurrent clients, 2,000 configured requests, and 64 KiB uploads. The trace
+also contains warmup/churn traffic. It recorded 10,714 worker tasks:
+
+| Queue stage | Count | Average | p95 |
+|---|---:|---:|---:|
+| jobs channel wait | 10,523 | 994 µs | 6,523 µs |
+| overflow slice wait | 191 | 2,611 µs | 3,319 µs |
+| promoted → worker start | 191 | 2,651 µs | 2,866 µs |
+| total overflow → worker start | 191 | 5,262 µs | 5,917 µs |
+| worker handler service | 10,714 | 12.25 µs | 24.77 µs |
+
+The channel/overflow wait is orders of magnitude larger than handler service
+under this deliberately saturated 512-client diagnostic workload. The overflow
+queue is a minority of tasks, but a task routed there incurs two serial waits.
+This points to worker scheduling/capacity and admission backlog, not slow HTTP
+handler execution. These are traced timings and should not be interpreted as
+untraced latency.
+
+### Response queue ownership change
+
+Previously `writeReady` held `Conn.mu` across `unix.Write`. The trace showed
+roughly 18.5 µs average lock hold per response and lock waits up to hundreds of
+microseconds. The output queue now uses two reusable buffers: the dispatcher
+moves the active queue into an immutable in-flight buffer under the mutex,
+releases the mutex for socket writes, then accounts for progress and recycles
+the drained buffer. Workers can append the next response to a separate active
+buffer while the dispatcher is blocked by peer backpressure. `writeBytes`
+continues to account for both buffers, preserving the queue limit and deferred
+close/deadline behavior.
+
+A subsequent traced sample (4,096 idle connections, 512 concurrent clients)
+reported output mutex hold at 0.46 µs average and write mutex hold at 0.46 µs
+average, versus the earlier 18.5 µs write mutex hold. Socket write syscall time
+remained about 17.0 µs average; EPOLL_CTL_MOD remained about 2.64 µs per response.
+No short-write or EAGAIN regions were observed in that sample. A regression test
+now queues a second response while an 8 MiB first response is blocked by peer
+backpressure, then verifies byte integrity and response order.
+
+### Independent untraced A/B after output queue change
+
+Three paired independent-process runs at 4,096 idle connections, GOMAXPROCS=2,
+16 Reactor workers, 2 s hold, 300 churn cycles, 5,000 requests, concurrency 64,
+64 KiB uploads, and TLS disabled produced these medians:
+
+| Metric | Standard | Reactor | Delta |
+|---|---:|---:|---:|
+| Throughput | 57,515 req/s | 35,217 req/s | -38.8% |
+| p95 | 2,072 µs | 3,686 µs | +77.9% |
+| p99 | 3,646 µs | 5,631 µs | +54.4% |
+| 64 KiB upload throughput | 5,172 req/s | 2,905 req/s | -43.8% |
+| 64 KiB upload p95 | 9,490 µs | 21,252 µs | +123.9% |
+| 64 KiB upload p99 | 10,406 µs | 21,532 µs | +106.9% |
+
+This is an improvement over the previous recorded 4,096-connection sample for
+main request throughput and tail latency, but it remains far outside the parity
+gate. Buffered-upload performance regressed materially and needs a separate
+request-body investigation. The performance gate still fails; do not merge or
+make Reactor the default.
+
+### RequestCtx connection-level reuse feasibility
+
+The Standard implementation's `Server.acquireCtx` sets the actual Server on the
+context, applies `Server.FormValueFunc`, and binds the context to the connection.
+`serveConnCounted` then keeps that context for the whole connection, increments
+`connRequestNum` per request, updates request time, and calls the private
+`ctx.reset()` between requests. `releaseCtx` returns it only when the connection
+loop exits.
+
+The public `RequestCtx.Init2` API is not an equivalent substitute: it assigns
+`fakeServer`, resets connection ID/request count/time on every call, and does
+not apply `Server.FormValueFunc`. The full per-request reset is also private and
+resets deadline, timeout, hijack, and request/response state. Consequently,
+retaining a context per Reactor connection and calling only public Reset/Init2
+would change observable fasthttp semantics or risk stale state. No connection-
+level reuse experiment was merged into the runtime path. A faithful experiment
+requires an upstream fasthttp API exposing server-bound context acquire/reset
+semantics (or a maintained fork); until then, keep the current per-request
+context lifecycle and treat its measured ~0.9 µs acquire+release cost as a
+smaller optimization target than worker queueing and buffered upload.
+
+### Follow-up scheduler and 64 KiB input-buffer diagnostics (2026-12-08)
+
+A second traced sample used 4,096 idle connections, GOMAXPROCS=2, 16 workers,
+64 concurrent clients, 5,000 configured requests, and 64 KiB uploads. It recorded
+13,556 worker tasks. The jobs-channel wait averaged 370.6 µs (p95 1,473.3 µs),
+while worker handler service averaged 14.4 µs (p95 28.4 µs). The exact values
+vary with churn and host load, but the scheduler wait remains much larger than
+handler execution.
+
+The Go scheduler-latency profile attributed 2,364 ms (39.8% of the 5,944 ms
+profile total) to goroutines made runnable through `runtime.selectnbsend`, with
+the stack rooted at `Loop.dispatchReady` -> `Loop.schedule`. This points to the
+channel handoff/wakeup and subsequent runnable scheduling as an area to test;
+it does not by itself prove that channel operation CPU cost is the bottleneck.
+
+Additional request-input regions were added for socket read syscalls, read
+buffer growth/compaction, `TakeBuffered` copying, request-buffer growth copying,
+append copying, and pipelined-tail copying. In this trace, request-buffer growth
+copy did not occur, append-copy occurred once, and the 64 body attachments via
+`SetBodyRaw` averaged 0.18 µs. Read-buffer growth accounted for 356 events and
+5.1 ms total; socket reads averaged 6.5 µs. These observations do not support
+body attachment or request-buffer copying as the dominant CPU cost in this
+sample. They do not rule out end-to-end costs from waiting for a complete frame
+before scheduling a worker, nor do they replace an isolated upload benchmark.
+
+A three-run independent-process worker-count sweep was started at 4,096 idle
+connections, GOMAXPROCS=2, concurrency 64, and 64 KiB uploads. Only the 2-worker
+and 4-worker groups completed; the 8-worker group hit an idle-connection dial
+timeout while creating the Standard baseline, so no conclusion is drawn for
+8/16/32 workers. Median results from the completed groups:
+
+| Workers | Backend | Request req/s | Request p95 | Upload req/s | Upload p95 |
+|---:|---|---:|---:|---:|---:|
+| 2 | Standard | 46,932 | 2,270 µs | 4,050 | 13,649 µs |
+| 2 | Reactor | 28,793 | 3,785 µs | 3,258 | 16,373 µs |
+| 4 | Standard | 46,691 | 2,482 µs | 5,817 | 9,934 µs |
+| 4 | Reactor | 32,133 | 3,893 µs | 3,345 | 17,451 µs |
+
+Four workers improved Reactor request throughput versus two, but did not close
+the Standard gap; buffered upload remained substantially slower. The sweep is
+incomplete and must not be used to select a default worker count. The next
+scheduler experiment should evaluate queue admission/batching and worker wakeup
+behavior under a stable host, while the upload investigation should focus on
+end-to-end frame arrival and input ownership rather than assuming the raw-body
+attachment itself is expensive.
+
+A follow-up trace also records `frame-header-complete` and `frame-complete` on
+the same request task. In the 4,096-connection sample, header-complete to full-
+frame time averaged 0.33 µs (p95 0.45 µs). This indicates that, for this local
+buffered-upload workload, the body was already available by the time the
+completed header was observed; waiting for the remainder of the 64 KiB frame is
+not a material delay in this sample. The 64 `SetBodyRaw` attachments averaged
+0.13 µs. The upload regression therefore remains unexplained by body parsing or
+frame assembly CPU time and needs a request-specific end-to-end profile rather
+than a speculative buffer rewrite.
+
+The same follow-up trace recorded 293.5 µs average jobs-channel wait (p95
+1,400.1 µs) and 14.2 µs average worker service. Its scheduler-latency profile
+attributed 1,922 ms (31.7% of 6,068 ms) to `runtime.selectnbsend`, rooted at the
+`dispatchReady`/`schedule` handoff. This strengthens the case for investigating
+worker wakeup and runnable scheduling, but does not justify changing the queue
+implementation without an untraced A/B experiment.
+
+### Worker batch-dispatch experiment (2026-12-08)
+
+The worker loop uses a bounded time quantum rather than prefetching a fixed
+number of tasks before processing them. It processes the first task immediately,
+then opportunistically receives another task only while both the configured
+maximum batch count and the 25 µs default time quantum allow it. A slow handler
+therefore ends the worker's batch promptly instead of forcing unrelated
+connections to wait behind a prefilled batch. `FRAMEWORK_EPOLL_BATCH` sets the
+maximum task count (default 2, range 1-32), and
+`FRAMEWORK_EPOLL_BATCH_BUDGET_US` overrides the quantum in microseconds (default
+25, range 1-1000). Each connection remains serialized by its existing
+`scheduled` bit, and every task still runs through the same completion, close,
+and pending-promotion path. A concurrent 32-client regression test exercises
+the batch path.
+
+Independent-process A/B runs used 4,096 idle connections, GOMAXPROCS=2, 16
+workers, 64 concurrent clients, 3,000 configured requests, 500 churn
+connections, and 64 KiB uploads. Three runs completed per setting. Reactor
+medians were:
+
+| Batch | Request req/s | Request p95 | Request p99 | Upload req/s | Upload p95 | Upload p99 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 38,524 | 3,286 µs | 4,882 µs | 4,591 | 13,767 µs | 13,835 µs |
+| 2 | 41,518 | 3,093 µs | 4,261 µs | 4,743 | 12,721 µs | 12,789 µs |
+| 3 | 35,577 | 3,801 µs | 5,381 µs | 3,384 | 17,512 µs | 17,752 µs |
+| 4 | 39,778 | 3,219 µs | 4,509 µs | 2,289 | 27,491 µs | 27,573 µs |
+
+Batch 2 was the best compromise in these runs. Batch 3 regressed both workloads;
+batch 4 materially harmed buffered upload despite a small improvement in
+ordinary-request p95. Increasing the worker count to 32 or reducing it to 8
+with batch 2 did not outperform 16 workers consistently. An experimental
+shared-queue/wakeup implementation was also tested and removed: it did not
+reduce the traced scheduling delay and showed no repeatable throughput benefit.
+
+With batch 2, the traced jobs wait averaged about 209 µs (p95 982 µs), versus
+about 294 µs (p95 1,400 µs) in the preceding batch-1 diagnostic sample. Handler
+service remained about 11 µs. This is a useful reduction, but not a resolution:
+the no-trace A/B still shows Reactor ordinary-request throughput materially
+below Standard, and p95/p99 remain higher. A subsequent three-run default-batch
+A/B measured Reactor median 42.5k req/s and 2.84 ms p95 versus Standard 64.1k
+req/s and 1.67 ms p95. Upload results varied substantially between paired
+runs, so no upload improvement is claimed from this comparison.
+
+The batch-2 setting is an internal Reactor tuning change, not a transport
+promotion. The 4,096-connection performance gate remains failed. The next
+scheduler work should focus on reducing runnable-worker latency without
+increasing per-worker head-of-line blocking; larger fixed batches are rejected.
+
+
+### Worker time-quantum fairness experiment (2026-12-08)
+
+The fixed prefetch implementation was replaced with process-first, time-bounded
+batching to reduce head-of-line blocking. With GOMAXPROCS=2, 16 workers, 4,096
+idle connections, 64 concurrent clients, 3,000 configured requests, 300 churn
+connections, and 64 KiB buffered uploads, each configuration used three paired
+independent-process Standard/Reactor runs. Reactor medians:
+
+| Max batch | Quantum | Request req/s | Request p95 | Request p99 | Upload req/s | Upload p95 | Upload p99 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 25 µs | 37,555 | 3,003 µs | 4,573 µs | 4,179 | 14,870 µs | 15,018 µs |
+| 2 | 25 µs | 36,194 | 3,070 µs | 4,225 µs | 4,703 | 12,698 µs | 13,303 µs |
+| 4 | 10 µs | 38,192 | 3,041 µs | 4,269 µs | 4,540 | 13,123 µs | 13,327 µs |
+| 4 | 25 µs | 41,557 | 2,968 µs | 4,513 µs | 5,097 | 11,258 µs | 11,334 µs |
+| 4 | 50 µs | 39,864 | 3,025 µs | 4,553 µs | 2,955 | 20,804 µs | 20,835 µs |
+
+The 4-task/25-µs configuration was the best request-throughput result in this
+sweep and avoided the severe upload-tail regression seen with larger fixed
+batches. Increasing the quantum to 50 µs reduced upload throughput materially,
+which supports retaining a short time slice. The 4-task/25-µs result is still
+about 35% below its paired Standard throughput (41.6k vs 64.0k req/s); request
+p95 is about 68% higher (2.97 vs 1.76 ms), and p99 is about 34% higher (4.51 vs
+3.38 ms). This is a promising scheduling experiment, not a pass of the
+performance gate. A confirmation sweep was attempted but the host began timing
+out while establishing 4,096 idle connections, so the single three-run sweep
+is not sufficient evidence to change the default. The default max batch remains
+2; batch 4 and the time quantum remain experimental controls.
+
+A separate Go runtime trace of the 4-task/25-µs implementation captured worker
+state transitions. Across 8,955 worker wake cycles, the measured
+`Waiting → Runnable → Running` interval averaged 43.8 µs (p50 6.7 µs, p95
+63.3 µs, p99 1.32 ms). In the same trace, job enqueue-to-worker-start averaged
+72.5 µs (p50 5.2 µs, p95 513.7 µs, p99 1.22 ms), while handler service
+averaged 11.0 µs (p95 24.4 µs). The earlier fixed-prefetch diagnostic sample
+measured 99.7 µs average runnable delay and 169.9 µs average queue wait; these
+are separate traced runs, not a controlled comparison. Together they show that
+Go runtime runnable scheduling is a substantial component of pre-handler delay,
+not merely buffered-channel queue accumulation. State-transition metrics are
+collected only in diagnostic traces and are not performance-gate measurements.
+
+
+### Per-worker queues and load-aware dispatch (2026-12-08)
+
+The shared `jobs` channel was replaced with one bounded channel per worker.
+`Loop.schedule` selects a target using the queue length plus a busy-worker
+penalty, starting from a rotating index to break ties. This directs work to a
+specific worker and wakes only that queue's consumer; it avoids waking or
+contending with every worker on a shared receive channel. If the target queue is
+full, the scheduler tries the other shards before appending to the FIFO overflow
+queue. Pending tasks are promoted into the least-loaded available shard. A
+worker processes its first task immediately and uses the existing short
+25-µs/maximum-batch time quantum for any additional local tasks. Per-worker
+queue depth is controlled by `FRAMEWORK_EPOLL_QUEUE_DEPTH` (default 8, range
+1-1024); batch count remains controlled by `FRAMEWORK_EPOLL_BATCH` (default 2),
+and the time quantum by `FRAMEWORK_EPOLL_BATCH_BUDGET_US` (default 25 µs).
+
+The queue architecture was compared directly against commit `91b33a1` (shared
+jobs channel) using three independent process pairs at 4,096 idle connections,
+GOMAXPROCS=2, 16 workers, 64 concurrent clients, 3,000 configured requests,
+300 churn cycles, and 64 KiB buffered uploads. Medians:
+
+| Scheduler | Request req/s | Request p95 | Request p99 |
+|---|---:|---:|---:|
+| Shared channel | 37,095 | 3,209 µs | 4,378 µs |
+| Sharded, load-aware queues (depth 8) | 38,437 | 2,429 µs | 4,938 µs |
+
+The sharded scheduler improved throughput by 3.6% and p95 by 24.3%, but p99
+regressed by 12.8%. This is not a uniformly better result and does not establish
+that queue sharding alone resolves tail latency.
+
+Queue-depth and worker-count sweeps used three independent Standard/Reactor
+process pairs per completed setting. At 16 workers and batch 2, depth 8 was the
+best of the completed depth settings:
+
+| Queue depth | Standard req/s | Reactor req/s | Reactor p95 | Reactor p99 |
+|---:|---:|---:|---:|---:|
+| 4 | 63,040 | 34,935 | 3,064 µs | 5,222 µs |
+| 8 | 60,170 | 38,753 | 2,624 µs | 4,265 µs |
+| 16 | 61,007 | 35,304 | 2,985 µs | 5,042 µs |
+
+At depth 8 and batch 2, 8 workers produced 38.1k req/s, 2.45 ms p95, and
+4.04 ms p99; 16 workers produced 38.8k req/s, 2.62 ms p95, and 4.27 ms p99;
+32 workers regressed to 33.4k req/s, 2.61 ms p95, and 4.55 ms p99. These are
+separate paired runs with host variation; they do not prove a universal worker
+count optimum. A depth-8 batch-1 run brought p95/p99 closer to its Standard
+pair, but request throughput was still 25% lower. Batch 4 regressed throughput
+and tail latency. Larger local batches are not retained.
+
+The default was changed to 8 workers per 2 GOMAXPROCS, queue depth 8, batch 2,
+and a 25-µs time quantum. A final no-override, no-Trace three-pair run verified
+the defaults at 4,096 idle connections:
+
+| Metric | Standard | Reactor | Reactor vs Standard |
+|---|---:|---:|---:|
+| Throughput | 56,056 req/s | 37,568 req/s | -33.0% |
+| p95 | 1,965 µs | 2,892 µs | +47.2% |
+| p99 | 3,879 µs | 5,058 µs | +30.4% |
+
+This confirms that the current sharded worker scheduler still fails all three
+acceptance dimensions. The implementation and tests are retained for review as
+an incremental scheduling experiment, not as a performance-gate pass. Continue
+with Worker wakeup/runnable scheduling and fairness; do not start the 64-KiB
+upload-path refactor until request throughput, p95, and p99 all reach Standard.
+
+### Shared FIFO worker queue and CPU-scaled worker count (2026-12-09)
+
+The previous scheduler allocated one bounded channel per worker and scanned
+all shards on every dispatch to estimate queue depth and worker activity. The
+performance CI runs with `GOMAXPROCS=2`, while the old default created eight
+workers. This introduced avoidable queue selection, atomics, and excess
+runnable workers on a two-P CPU budget.
+
+The current experiment replaces the per-worker channels with one bounded FIFO
+queue consumed by the worker pool. The dispatcher performs one nonblocking
+send; workers naturally take the next task when available. Overflow remains
+bounded and FIFO in a separate pending list. The default worker count now
+tracks `GOMAXPROCS` rather than multiplying it by four. Explicit
+`FRAMEWORK_EPOLL_WORKERS` remains available for controlled CI comparisons.
+
+This is an experiment, not a claimed performance win. It must pass the normal
+correctness/Race CI and the isolated three-run Standard/Reactor performance
+gate before being retained. In particular, throughput and p95/p99 at 512,
+1024, and 4096 connections must meet the existing Standard thresholds.
+
+### Experimental worker-owned epoll I/O (2026-12-09)
+
+The Linux reactor has an opt-in `FRAMEWORK_EPOLL_WORKER_IO=1` path for the
+worker-owned I/O experiment. It registers sockets with `EPOLLONESHOT` and moves
+nonblocking reads, request framing, handler execution, and response draining
+onto the same worker task. The dispatcher only waits for readiness and queues
+the connection. The worker rearms read/write interest after the complete task,
+including the `EAGAIN` path. The normal runtime default remains unchanged until
+correctness CI and the isolated Standard-vs-Reactor performance gate both pass.
+
+### Reserve a P for the epoll dispatcher (2026-12-09)
+
+The previous default assigned `GOMAXPROCS` workers while also running one
+active epoll dispatcher. A controlled CI comparison at `GOMAXPROCS=2` showed
+that one request worker performed better than two workers:
+
+| Idle connections | Standard req/s | Reactor req/s | Reactor p95 | Reactor p99 |
+|---:|---:|---:|---:|---:|
+| 512 | 59,794 | 41,634 | 2,715 µs | 4,440 µs |
+| 1,024 | 66,323 | 40,021 | 2,838 µs | 4,449 µs |
+| 4,096 | 67,039 | 40,049 | 2,489 µs | 4,267 µs |
+
+Against the immediately preceding two-worker run, one worker improved Reactor
+throughput by roughly 25-33% and reduced p95/p99 at all three connection counts.
+The runs are separate hosted-runner samples, so the size of the gain is
+observational; the consistent direction justifies reserving one P by default.
+The default is now `max(1, GOMAXPROCS-1)`, with
+`FRAMEWORK_EPOLL_WORKERS` retained as an explicit override. This is an
+incremental improvement, not a performance-gate pass: throughput remains
+roughly 30-40% below Standard, and p95/p99 plus buffered-upload metrics still
+miss their thresholds. Do not promote Reactor to Auto on this evidence.

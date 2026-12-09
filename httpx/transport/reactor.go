@@ -7,13 +7,13 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime/trace"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cloudwego/netpoll"
 	"github.com/valyala/fasthttp"
 )
 
@@ -56,7 +56,7 @@ func releaseNativeWriter(bw *bufio.Writer, pooled bool) {
 	nativeWriterPool.Put(bw)
 }
 
-// Reactor runs the HTTP/1.x connection state machine from Netpoll read events.
+// Reactor runs the HTTP/1.x connection state machine from native epoll read events.
 // Unlike ServeConn, a callback consumes only bytes currently available and
 // returns when a request is incomplete, so idle keep-alive connections do not
 // retain a blocked HTTP worker goroutine.
@@ -66,14 +66,15 @@ func releaseNativeWriter(bw *bufio.Writer, pooled bool) {
 // are when StreamRequestBody is false); streaming bodies and TLS listeners use
 // the standard transport.
 type Reactor struct {
-	mu       sync.Mutex
-	loop     netpoll.EventLoop
-	fallback bool
-	serving  bool
-	active   atomic.Int64
-	ipMu     sync.Mutex
-	ipCounts map[string]int
-	ctxPool  sync.Pool
+	mu             sync.Mutex
+	nativeLoop     interface{ Shutdown(context.Context) error }
+	fallback       bool
+	serving        bool
+	active         atomic.Int64
+	ipMu           sync.Mutex
+	ipCounts       map[string]int
+	ctxPool        sync.Pool
+	requestBufPool sync.Pool
 }
 
 func NewReactor() *Reactor    { return &Reactor{} }
@@ -81,37 +82,27 @@ func (*Reactor) Name() string { return "reactor" }
 
 type reactorConnState struct {
 	context.Context
-	pending         []byte
-	headerEnd       int
-	headerScan      int
-	mu              sync.Mutex
-	activeCallbacks int
-	disconnected    bool
-	requestCtx      atomic.Pointer[fasthttp.RequestCtx]
-	timer           *time.Timer
-	timerMode       int
-	counted         bool
-	ip              string
-	requests        uint64
-	input           bytes.Reader
-	bodyReader      reactorRequestBodyReader
-	writer          netpollConnWriter
-	rejected        bool
-	rejectStatus    int
-	expectContinue  bool
+	pending        []byte
+	headerEnd      int
+	headerScan     int
+	readyFrame     int
+	readyHeaderEnd int
+	mu             sync.Mutex
+	timer          *time.Timer
+	timerMode      int
+	counted        bool
+	ip             string
+	requests       uint64
+	traceCtx       context.Context
+	traceTask      *trace.Task
+	input          bytes.Reader
+	bodyReader     reactorRequestBodyReader
+	writer         reactorConnWriterAdapter
+	expectContinue bool
+	rejected       bool
 }
 
-// Value makes the connection state itself the Netpoll callback context.
-// Using context.WithValue here allocated a second context object for every
-// accepted connection despite there being only one value to carry.
-func (s *reactorConnState) Value(key any) any {
-	if _, ok := key.(reactorStateKey); ok {
-		return s
-	}
-	return s.Context.Value(key)
-}
-
-func (s *reactorConnState) armTimeout(conn netpoll.Connection, timeout time.Duration, mode int) {
+func (s *reactorConnState) armTimeout(conn reactorConn, timeout time.Duration, mode int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if timeout <= 0 {
@@ -127,27 +118,6 @@ func (s *reactorConnState) armTimeout(conn netpoll.Connection, timeout time.Dura
 		s.timer.Reset(timeout)
 	}
 	s.timerMode = mode
-}
-
-func (s *reactorConnState) ensureReadTimeout(conn netpoll.Connection, timeout time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.timerMode == timeoutRead {
-		return
-	}
-	if timeout <= 0 {
-		if s.timer != nil {
-			s.timer.Stop()
-		}
-		s.timerMode = timeoutNone
-		return
-	}
-	if s.timer == nil {
-		s.timer = time.AfterFunc(timeout, func() { _ = conn.Close() })
-	} else {
-		s.timer.Reset(timeout)
-	}
-	s.timerMode = timeoutRead
 }
 
 func (s *reactorConnState) stopTimeout() {
@@ -174,94 +144,18 @@ func (r *Reactor) Serve(server *fasthttp.Server, listener net.Listener) error {
 		r.mu.Lock()
 		r.serving = false
 		r.fallback = false
-		r.loop = nil
 		r.mu.Unlock()
 	}()
-	// Features which require fasthttp's private connection loop are kept on
-	// Standard rather than being silently approximated by the native engine.
-	if requiresStandardTransport(server) {
-		return r.serveFallback(server, listener)
+	// Linux uses the native epoll data path. Other platforms deliberately
+	// fall back to fasthttp Standard until a native kqueue backend exists.
+	if handled, nativeErr := r.serveNative(server, listener); handled {
+		return nativeErr
 	}
-	pollListener, err := netpoll.ConvertListener(listener)
-	if err != nil || pollListener == nil {
-		return r.serveFallback(server, listener)
-	}
+	// Unsupported features and non-Linux platforms use Standard explicitly.
+	// Unsupported configurations are handled by the Standard fallback.
+	return r.serveFallback(server, listener)
 
-	maxBody := server.MaxRequestBodySize
-	if maxBody <= 0 {
-		maxBody = fasthttp.DefaultMaxRequestBodySize
-	}
-	r.mu.Lock()
-	if r.ipCounts == nil {
-		r.ipCounts = make(map[string]int)
-	}
-	r.mu.Unlock()
-	loop, err := netpoll.NewEventLoop(
-		func(ctx context.Context, conn netpoll.Connection) error {
-			return r.onRequest(ctx, server, maxBody, conn)
-		},
-		netpoll.WithOnPrepare(func(conn netpoll.Connection) context.Context {
-			state := &reactorConnState{Context: context.Background(), headerEnd: -1}
-			if server.ReadTimeout > 0 {
-				state.armTimeout(conn, server.ReadTimeout, timeoutRead)
-			}
-			maxConns := server.Concurrency
-			if maxConns <= 0 {
-				maxConns = fasthttp.DefaultConcurrency
-			}
-			if r.active.Add(1) > int64(maxConns) {
-				r.active.Add(-1)
-				state.rejected = true
-				state.rejectStatus = fasthttp.StatusServiceUnavailable
-				return state
-			}
-			state.counted = true
-			if server.MaxConnsPerIP > 0 {
-				state.ip = connectionIP(conn.RemoteAddr())
-				r.ipMu.Lock()
-				r.ipCounts[state.ip]++
-				count := r.ipCounts[state.ip]
-				r.ipMu.Unlock()
-				if count > server.MaxConnsPerIP {
-					state.rejected = true
-					state.rejectStatus = fasthttp.StatusTooManyRequests
-					r.releaseConnection(state)
-				}
-			}
-			return state
-		}),
-		netpoll.WithOnConnect(func(ctx context.Context, conn netpoll.Connection) context.Context {
-			if state, ok := ctx.Value(reactorStateKey{}).(*reactorConnState); ok && state != nil && state.rejected {
-				message := "Service Unavailable"
-				if state.rejectStatus == fasthttp.StatusTooManyRequests {
-					message = "Too Many Requests"
-				}
-				_ = writeHTTPError(conn, state.rejectStatus, message)
-			}
-			return ctx
-		}),
-		netpoll.WithOnDisconnect(func(ctx context.Context, conn netpoll.Connection) {
-			if state, ok := ctx.Value(reactorStateKey{}).(*reactorConnState); ok && state != nil {
-				if server.ReadTimeout > 0 || server.IdleTimeout > 0 {
-					state.stopTimeout()
-				}
-				r.markDisconnected(server, state)
-				r.releaseConnection(state)
-			}
-		}),
-	)
-	if err != nil {
-		return r.serveFallback(server, listener)
-	}
-
-	r.mu.Lock()
-	r.loop = loop
-	r.fallback = false
-	r.mu.Unlock()
-	return loop.Serve(pollListener)
 }
-
-type reactorStateKey struct{}
 
 func requiresStandardTransport(server *fasthttp.Server) bool {
 	return server.StreamRequestBody || server.HeaderReceived != nil ||
@@ -304,9 +198,40 @@ func (r *Reactor) releaseConnection(state *reactorConnState) {
 	}
 }
 
+func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnState, required int) {
+	if required <= cap(state.pending) || required <= 0 || required > 1<<20 {
+		return
+	}
+	old := state.pending
+	var next []byte
+	if pooled := r.requestBufPool.Get(); pooled != nil {
+		candidate := pooled.([]byte)
+		if cap(candidate) >= required {
+			next = candidate[:len(old)]
+		}
+	}
+	if next == nil {
+		next = make([]byte, len(old), required)
+	}
+	copyRegion := startTraceRegion("reactor.request-buffer.grow-copy")
+	copy(next, old)
+	endTraceRegion(copyRegion)
+	state.pending = next
+	if cap(old) > 64<<10 {
+		r.releaseRequestBuffer(old)
+	} else {
+		conn.RecycleBuffer(old)
+	}
+}
+
+func (r *Reactor) releaseRequestBuffer(buf []byte) {
+	if cap(buf) > 64<<10 && cap(buf) <= 1<<20 {
+		r.requestBufPool.Put(buf[:0])
+	}
+}
+
 func (r *Reactor) serveFallback(server *fasthttp.Server, listener net.Listener) error {
 	r.mu.Lock()
-	r.loop = nil
 	r.fallback = true
 	r.mu.Unlock()
 	err := server.Serve(listener)
@@ -316,93 +241,16 @@ func (r *Reactor) serveFallback(server *fasthttp.Server, listener net.Listener) 
 	return err
 }
 
-func (r *Reactor) onRequest(ctx context.Context, server *fasthttp.Server, maxBody int, conn netpoll.Connection) error {
-	state, ok := ctx.Value(reactorStateKey{}).(*reactorConnState)
-	if !ok || state == nil {
-		_ = conn.Close()
-		return errors.New("transport: missing per-connection reactor state")
-	}
-	if state.rejected {
-		return nil
-	}
-	state.mu.Lock()
-	if state.disconnected {
-		state.mu.Unlock()
-		return nil
-	}
-	state.activeCallbacks++
-	state.mu.Unlock()
-	defer r.endRequestCallback(server, state)
-	if len(state.pending) == 0 && (server.ReadTimeout > 0 || server.IdleTimeout > 0) {
-		state.ensureReadTimeout(conn, server.ReadTimeout)
-	}
-	return r.consumeAvailable(server, maxBody, conn, state)
-}
-
-func (r *Reactor) consumeAvailable(server *fasthttp.Server, maxBody int, conn netpoll.Connection, state *reactorConnState) error {
-	reader := conn.Reader()
-	n := reader.Len()
-	if n == 0 {
-		return nil
-	}
-	// Small requests are cheaper to consume as one normal Netpoll slice.
-	// For larger reads, peel off only the header so ContinueReadBody can
-	// consume the body directly from the connection without a staging copy.
-	if len(state.pending) == 0 && n >= 16<<10 {
-		peekLen := n
-		if peekLen > 4<<10 {
-			peekLen = 4 << 10
-		}
-		peek, peekErr := reader.Peek(peekLen)
-		if peekErr == nil {
-			if headerEnd := bytes.Index(peek, []byte("\r\n\r\n")); headerEnd >= 0 && headerEnd+4 <= nativeMaxHeaderBytes {
-				state.pending = append(state.pending[:0], peek[:headerEnd+4]...)
-				if err := reader.Skip(headerEnd + 4); err != nil {
-					_ = reader.Release()
-					_ = conn.Close()
-					return err
-				}
-				if err := reader.Release(); err != nil {
-					_ = conn.Close()
-					return err
-				}
-				return r.processBytes(server, maxBody, conn, state)
-			}
-		}
-		if err := reader.Release(); err != nil {
-			_ = conn.Close()
-			return err
-		}
-	}
-
-	if n > 1<<10 {
-		n = 1 << 10
-	}
-	chunk, err := reader.Next(n)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	state.pending = append(state.pending, chunk...)
-	if err := reader.Release(); err != nil {
-		_ = conn.Close()
-		return err
-	}
-	return r.processBytes(server, maxBody, conn, state)
-}
-
 // reactorRequestBodyReader serves any bytes already collected while a header
-// was fragmented, then reads subsequent body bytes directly from Netpoll.
+// was fragmented, and never performs network reads itself on the epoll backend.
 type reactorRequestBodyReader struct {
 	prefix []byte
 	offset int
-	conn   netpoll.Connection
 }
 
-func (r *reactorRequestBodyReader) reset(prefix []byte, conn netpoll.Connection) {
+func (r *reactorRequestBodyReader) reset(prefix []byte) {
 	r.prefix = prefix
 	r.offset = 0
-	r.conn = conn
 }
 
 func (r *reactorRequestBodyReader) Read(p []byte) (int, error) {
@@ -414,39 +262,14 @@ func (r *reactorRequestBodyReader) Read(p []byte) (int, error) {
 		r.offset += n
 		return n, nil
 	}
-	if r.conn == nil {
-		return 0, io.EOF
-	}
-	// For medium bodies, drain currently available LinkBuffer bytes instead
-	// of waiting for the entire destination. For large bodies, use bounded
-	// 128 KiB direct reads: this avoids both a full-body staging buffer and
-	// repeated tiny reads.
-	if len(p) > 256<<10 {
-		if len(p) > 128<<10 {
-			p = p[:128<<10]
-		}
-		return r.conn.Read(p)
-	}
-	reader := r.conn.Reader()
-	n := reader.Len()
-	if n == 0 {
-		n = 1
-	} else if n > len(p) {
-		n = len(p)
-	}
-	chunk, err := reader.Next(n)
-	if err != nil {
-		_ = reader.Release()
-		return 0, err
-	}
-	read := copy(p, chunk)
-	if err := reader.Release(); err != nil {
-		return read, err
-	}
-	return read, nil
+	// The event loop only schedules complete HTTP frames. Body parsing must
+	// therefore consume the frame-owned prefix and never wait on the socket.
+	return 0, io.EOF
 }
 
-func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpoll.Connection, state *reactorConnState) error {
+func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reactorConn, state *reactorConnState) error {
+	phase := startTraceRegion("reactor.processBytes")
+	defer endTraceRegion(phase)
 	maxBuffered := maxBody
 	const overhead = 2 * nativeMaxHeaderBytes
 	maxInt := int(^uint(0) >> 1)
@@ -480,7 +303,7 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 			return writeHTTPError(conn, fasthttp.StatusRequestHeaderFieldsTooLarge, "Request Header Fields Too Large")
 		}
 		if !state.expectContinue {
-			bodyAlreadyArrived := len(state.pending) > headerBytes || conn.Reader().Len() > 0
+			bodyAlreadyArrived := len(state.pending) > headerBytes
 			if err := maybeSendContinue(conn, state.pending[:headerBytes], bodyAlreadyArrived); err != nil {
 				_ = conn.Close()
 				return err
@@ -488,10 +311,12 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 			state.expectContinue = true
 		}
 
-		ctx := r.acquireRequestContext(server, conn, state)
+		ctx := r.acquireRequestContext(server, conn)
 		state.input.Reset(state.pending[:headerBytes])
 		headerReader := acquireNativeReader(&state.input)
+		headerRegion := startTraceRegion("reactor.request.header-read-parse")
 		err := ctx.Request.Header.Read(headerReader)
+		endTraceRegion(headerRegion)
 		releaseNativeReader(headerReader)
 		state.input.Reset(nil)
 		if err != nil {
@@ -506,27 +331,48 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 			// the small per-connection parser buffer for the next request.
 			copy(state.pending, bodyPrefix)
 			state.pending = state.pending[:len(bodyPrefix)]
+			bodyRegion := startTraceRegion("reactor.request.body-parse")
 			err = ctx.Request.ContinueReadBody(nil, maxBody)
+			endTraceRegion(bodyRegion)
 		} else {
-			// Reuse small parser buffers, but do not pin a large upload buffer
-			// to an otherwise idle keep-alive connection.
-			if cap(state.pending) <= 64<<10 {
-				state.pending = state.pending[:0]
+			// Keep the connection buffer alive through the handler. For ordinary
+			// Content-Length bodies, fasthttp can reference these immutable bytes
+			// directly instead of copying them through bufio.Reader into bodyBuf.
+			// Multipart form parsing still uses ContinueReadBody so fasthttp can
+			// populate its parsed form/file representation as Standard does.
+			isMultipart := len(ctx.Request.Header.MultipartFormBoundary()) > 0 &&
+				len(ctx.Request.Header.Peek("Content-Encoding")) == 0
+			if contentLength > 0 && !isMultipart {
+				bodyRegion := startTraceRegion("reactor.request.body-attach-raw")
+				ctx.Request.SetBodyRaw(bodyPrefix)
+				endTraceRegion(bodyRegion)
+				if cap(state.pending) <= 64<<10 {
+					state.pending = state.pending[:0]
+				} else {
+					state.pending = nil
+				}
 			} else {
-				state.pending = nil
+				// Chunked and multipart bodies require fasthttp's body decoder.
+				if cap(state.pending) <= 64<<10 {
+					state.pending = state.pending[:0]
+				} else {
+					state.pending = nil
+				}
+				state.bodyReader.reset(bodyPrefix)
+				bodyReader := acquireNativeReader(&state.bodyReader)
+				bodyRegion := startTraceRegion("reactor.request.body-parse")
+				err = ctx.Request.ContinueReadBody(bodyReader, maxBody)
+				endTraceRegion(bodyRegion)
+				if buffered := bodyReader.Buffered(); buffered > 0 {
+					leftover, _ := bodyReader.Peek(buffered)
+					state.pending = append(state.pending, leftover...)
+				}
+				if state.bodyReader.offset < len(state.bodyReader.prefix) {
+					state.pending = append(state.pending, state.bodyReader.prefix[state.bodyReader.offset:]...)
+				}
+				releaseNativeReader(bodyReader)
+				state.bodyReader.reset(nil)
 			}
-			state.bodyReader.reset(bodyPrefix, conn)
-			bodyReader := acquireNativeReader(&state.bodyReader)
-			err = ctx.Request.ContinueReadBody(bodyReader, maxBody)
-			if buffered := bodyReader.Buffered(); buffered > 0 {
-				leftover, _ := bodyReader.Peek(buffered)
-				state.pending = append(state.pending, leftover...)
-			}
-			if state.bodyReader.offset < len(state.bodyReader.prefix) {
-				state.pending = append(state.pending, state.bodyReader.prefix[state.bodyReader.offset:]...)
-			}
-			releaseNativeReader(bodyReader)
-			state.bodyReader.reset(nil, nil)
 		}
 		if err != nil {
 			r.releaseRequestContext(server, ctx)
@@ -537,6 +383,7 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 		}
 
 		shouldClose, serveErr := r.serveParsedRequest(server, conn, state, ctx)
+		r.releaseRequestContext(server, ctx)
 		if serveErr != nil {
 			_ = conn.Close()
 			return serveErr
@@ -552,7 +399,9 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn netpol
 	return nil
 }
 
-func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn netpoll.Connection, state *reactorConnState, ctx *fasthttp.RequestCtx) (bool, error) {
+func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn reactorConn, state *reactorConnState, ctx *fasthttp.RequestCtx) (bool, error) {
+	phase := startTraceRegion("reactor.serveParsedRequest")
+	defer endTraceRegion(phase)
 	if server.ReadTimeout > 0 || server.IdleTimeout > 0 {
 		state.stopTimeout()
 	}
@@ -563,9 +412,6 @@ func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn netpoll.Conne
 	if err != nil {
 		return true, err
 	}
-	if len(ctx.Request.Body()) > 64<<10 || len(ctx.Response.Body()) > 64<<10 || ctx.Response.IsBodyStream() {
-		r.releaseConnectionRequestContext(server, state)
-	}
 	state.requests++
 	state.expectContinue = false
 	state.headerEnd = -1
@@ -573,7 +419,7 @@ func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn netpoll.Conne
 	if shouldClose {
 		return true, nil
 	}
-	if len(state.pending) == 0 && conn.Reader().Len() == 0 && (server.ReadTimeout > 0 || server.IdleTimeout > 0) {
+	if len(state.pending) == 0 && (server.ReadTimeout > 0 || server.IdleTimeout > 0) {
 		idleTimeout := server.IdleTimeout
 		if idleTimeout <= 0 {
 			idleTimeout = server.ReadTimeout
@@ -583,7 +429,7 @@ func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn netpoll.Conne
 	return false, nil
 }
 
-func maybeSendContinue(conn netpoll.Connection, headerBytes []byte, bodyAlreadyArrived bool) error {
+func maybeSendContinue(conn reactorConn, headerBytes []byte, bodyAlreadyArrived bool) error {
 	if bodyAlreadyArrived || !containsExpectHeader(headerBytes) {
 		return nil
 	}
@@ -635,18 +481,14 @@ func containsExpectHeader(header []byte) bool {
 	return false
 }
 
-func (r *Reactor) acquireRequestContext(server *fasthttp.Server, conn netpoll.Connection, state *reactorConnState) *fasthttp.RequestCtx {
-	ctx := state.requestCtx.Load()
-	if ctx == nil {
-		if pooled := r.ctxPool.Get(); pooled != nil {
-			ctx = pooled.(*fasthttp.RequestCtx)
-		} else {
-			ctx = &fasthttp.RequestCtx{}
-		}
-		if !state.requestCtx.CompareAndSwap(nil, ctx) {
-			r.releaseRequestContext(server, ctx)
-			ctx = state.requestCtx.Load()
-		}
+func (r *Reactor) acquireRequestContext(server *fasthttp.Server, conn reactorConn) *fasthttp.RequestCtx {
+	phase := startTraceRegion("reactor.requestctx.acquire-init")
+	defer endTraceRegion(phase)
+	var ctx *fasthttp.RequestCtx
+	if pooled := r.ctxPool.Get(); pooled != nil {
+		ctx = pooled.(*fasthttp.RequestCtx)
+	} else {
+		ctx = &fasthttp.RequestCtx{}
 	}
 	ctx.Request.Reset()
 	ctx.Response.Reset()
@@ -654,51 +496,24 @@ func (r *Reactor) acquireRequestContext(server *fasthttp.Server, conn netpoll.Co
 	return ctx
 }
 
-func (r *Reactor) releaseConnectionRequestContext(server *fasthttp.Server, state *reactorConnState) {
-	ctx := state.requestCtx.Swap(nil)
-	if ctx != nil {
-		r.releaseRequestContext(server, ctx)
-	}
-}
-
-func (r *Reactor) markDisconnected(server *fasthttp.Server, state *reactorConnState) {
-	state.mu.Lock()
-	state.disconnected = true
-	var ctx *fasthttp.RequestCtx
-	if state.activeCallbacks == 0 {
-		ctx = state.requestCtx.Swap(nil)
-	}
-	state.mu.Unlock()
-	if ctx != nil {
-		r.releaseRequestContext(server, ctx)
-	}
-}
-
-func (r *Reactor) endRequestCallback(server *fasthttp.Server, state *reactorConnState) {
-	state.mu.Lock()
-	state.activeCallbacks--
-	var ctx *fasthttp.RequestCtx
-	if state.disconnected && state.activeCallbacks == 0 {
-		ctx = state.requestCtx.Swap(nil)
-	}
-	state.mu.Unlock()
-	if ctx != nil {
-		r.releaseRequestContext(server, ctx)
-	}
-}
-
 func (r *Reactor) releaseRequestContext(server *fasthttp.Server, ctx *fasthttp.RequestCtx) {
+	phase := startTraceRegion("reactor.requestctx.reset-release")
+	defer endTraceRegion(phase)
 	ctx.Request.Reset()
 	ctx.Response.Reset()
-	// Detach the connection before returning the context to the bounded pool.
+	// Detach the connection before returning the context to the shared pool.
 	ctx.Init2(nil, server.Logger, server.ReduceMemoryUsage)
 	r.ctxPool.Put(ctx)
 }
 
-func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn netpoll.Connection, ctx *fasthttp.RequestCtx, closeAfterResponse bool, output io.Writer) (bool, error) {
+func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn reactorConn, ctx *fasthttp.RequestCtx, closeAfterResponse bool, output io.Writer) (bool, error) {
+	phase := startTraceRegion("reactor.serveNativeRequest")
+	defer endTraceRegion(phase)
 	ctx.Response.Header.SetProtocol(ctx.Request.Header.Protocol())
 	if server.Handler != nil {
+		handlerRegion := startTraceRegion("reactor.middleware-handler")
 		server.Handler(ctx)
+		endTraceRegion(handlerRegion)
 	} else {
 		ctx.Error("Not Found", fasthttp.StatusNotFound)
 	}
@@ -710,8 +525,10 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn netpoll.Conne
 	if ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	if err := ctx.SetReadDeadline(time.Time{}); errors.Is(err, fasthttp.ErrDeadlineUpdatesDisabled) {
-		return true, errors.New("transport: RequestCtx timeout handling is not supported by native reactor")
+	if deadlines, ok := conn.(interface{ ReadDeadlineActive() bool }); !ok || deadlines.ReadDeadlineActive() {
+		if err := ctx.SetReadDeadline(time.Time{}); errors.Is(err, fasthttp.ErrDeadlineUpdatesDisabled) {
+			return true, errors.New("transport: RequestCtx timeout handling is not supported by native reactor")
+		}
 	}
 	if closeAfterResponse {
 		ctx.Response.Header.SetConnectionClose()
@@ -730,7 +547,7 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn netpoll.Conne
 			return true, err
 		}
 	}
-	if adapter, ok := output.(*netpollConnWriter); ok {
+	if adapter, ok := output.(*reactorConnWriterAdapter); ok {
 		// fasthttp stream writers deliberately flush between chunks. Preserve
 		// that behavior; ordinary buffered responses are batch-flushed below.
 		adapter.flushOnWrite = ctx.Response.IsBodyStream()
@@ -738,45 +555,52 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn netpoll.Conne
 		adapter.directAllowed = false
 	}
 	writer, pooled := acquireNativeWriter(output, server.WriteBufferSize)
-	if adapter, ok := output.(*netpollConnWriter); ok {
-		// Only bypass LinkBuffer for a response that fits in one bufio flush.
-		// Otherwise keep headers and body together for a single vectored write.
+	if adapter, ok := output.(*reactorConnWriterAdapter); ok {
+		// Bypass the bufio adapter when the complete response fits in one write.
+		// Otherwise keep headers and body together for a single socket write.
 		adapter.directAllowed = !ctx.Response.IsBodyStream() &&
 			len(ctx.Response.Body())+ctx.Response.Header.Len()+128 <= writer.Size()
 	}
+	serializeRegion := startTraceRegion("reactor.response.serialize")
 	writeErr := ctx.Response.Write(writer)
+	endTraceRegion(serializeRegion)
 	if writeErr == nil {
+		outputRegion := startTraceRegion("reactor.response.output-queue")
 		writeErr = writer.Flush()
+		endTraceRegion(outputRegion)
 	}
 	if writeErr == nil {
-		// A short response may have gone through Connection.Write directly,
-		// which already performs the socket flush. Otherwise batch the LinkBuffer.
-		if adapter, ok := output.(*netpollConnWriter); !ok || !adapter.directFlushed {
+		// A short response may have gone through Conn.Write directly. The
+		// epoll writer has no deferred output queue to flush.
+		if adapter, ok := output.(*reactorConnWriterAdapter); !ok || !adapter.directFlushed {
 			writeErr = conn.Writer().Flush()
 		}
 	}
 	if writeErr != nil {
-		// A failed Netpoll flush may leave output slices attached to the
-		// connection. Do not recycle this bufio buffer until connection teardown.
+		// Do not recycle a writer buffer after a failed socket write; its
+		// contents may still be referenced by the error path.
 		return true, writeErr
 	}
 	releaseNativeWriter(writer, pooled)
-	_ = ctx.SetWriteDeadline(time.Time{})
-	_ = conn.SetWriteTimeout(0)
+	// RequestCtx.SetWriteDeadline already clears the connection deadline.
+	// Calling SetWriteTimeout(0) here would repeat the same lock/timer work.
+	if deadlines, ok := conn.(interface{ WriteDeadlineActive() bool }); !ok || deadlines.WriteDeadlineActive() {
+		_ = ctx.SetWriteDeadline(time.Time{})
+	}
 	return ctx.Response.Header.ConnectionClose(), nil
 }
 
-type netpollConnWriter struct {
-	conn          netpoll.Connection
+type reactorConnWriterAdapter struct {
+	conn          reactorConn
 	flushOnWrite  bool
 	directAllowed bool
 	directFlushed bool
 }
 
-func (w *netpollConnWriter) Write(p []byte) (int, error) {
+func (w *reactorConnWriterAdapter) Write(p []byte) (int, error) {
 	writer := w.conn.Writer()
-	// For a response known to fit in one bufio flush, Connection.Write
-	// combines append+flush and avoids a separate LinkBuffer Flush operation.
+	// For a response known to fit in one bufio flush, write directly to the
+	// connection and avoid a second adapter flush.
 	if w.directAllowed && !w.directFlushed {
 		n, err := w.conn.Write(p)
 		if err == nil {
@@ -791,11 +615,11 @@ func (w *netpollConnWriter) Write(p []byte) (int, error) {
 	return n, writer.Flush()
 }
 
-func writeBadRequest(conn netpoll.Connection) error {
+func writeBadRequest(conn reactorConn) error {
 	return writeHTTPError(conn, fasthttp.StatusBadRequest, "Bad Request")
 }
 
-func writeHTTPError(conn netpoll.Connection, status int, message string) error {
+func writeHTTPError(conn reactorConn, status int, message string) error {
 	body := []byte(message)
 	var response bytes.Buffer
 	response.WriteString("HTTP/1.1 ")
@@ -820,7 +644,7 @@ func writeHTTPError(conn netpoll.Connection, status int, message string) error {
 
 func (r *Reactor) Shutdown(ctx context.Context, server *fasthttp.Server) error {
 	r.mu.Lock()
-	loop, fallback := r.loop, r.fallback
+	nativeLoop, fallback := r.nativeLoop, r.fallback
 	r.mu.Unlock()
 	if fallback {
 		err := server.ShutdownWithContext(ctx)
@@ -831,16 +655,17 @@ func (r *Reactor) Shutdown(ctx context.Context, server *fasthttp.Server) error {
 		}
 		return err
 	}
-	if loop != nil {
-		err := loop.Shutdown(ctx)
+	if nativeLoop != nil {
+		err := nativeLoop.Shutdown(ctx)
 		if err == nil {
 			r.mu.Lock()
-			if r.loop == loop {
-				r.loop = nil
+			if r.nativeLoop == nativeLoop {
+				r.nativeLoop = nil
 			}
 			r.mu.Unlock()
 		}
 		return err
 	}
+
 	return nil
 }

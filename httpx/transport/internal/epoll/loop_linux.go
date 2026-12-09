@@ -1,0 +1,1636 @@
+//go:build linux
+
+// Package epoll implements the Linux socket I/O side of the framework's
+// native transport reactor. It deliberately has no dependency on third-party pollers.
+package epoll
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"runtime/trace"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	defaultReadBuffer   = 4 << 10
+	maxQueuedWriteBytes = 16 << 20
+)
+
+func startTraceRegion(name string) *trace.Region {
+	if !trace.IsEnabled() {
+		return nil
+	}
+	return trace.StartRegion(context.Background(), name)
+}
+
+func endTraceRegion(region *trace.Region) {
+	if region != nil {
+		region.End()
+	}
+}
+
+// ErrWouldBlock asks the scheduler to resume this connection on its next read event.
+var ErrWouldBlock = errors.New("epoll: more input required")
+
+// Handler runs on a bounded worker. It must not wait for network input: consume
+// what is currently buffered and return ErrWouldBlock when more bytes are
+// needed. The loop will resume it on the next read-ready event. Conn.Read is
+// retained for compatibility with io.Reader consumers, but blocks a worker and
+// must not be used for request parsing or body reads.
+type Handler func(*Conn) error
+
+// ReadyHandler runs after input is drained. It may retain buffered bytes and
+// returns true only when a request is ready for the handler.
+type ReadyHandler func(*Conn) bool
+
+// Loop owns the listener and connection lifecycle. Its default mode uses one
+// epoll dispatcher plus a bounded worker pool; worker-poller mode assigns each
+// connection to one of several independent epoll loops that execute its I/O
+// and handler inline without a per-request dispatcher handoff.
+type Loop struct {
+	epfd               int
+	wakefd             int
+	lifecycleMu        sync.RWMutex
+	listener           net.Listener
+	handler            Handler
+	ready              ReadyHandler
+	onAccept           func(*Conn) error
+	workers            int
+	workerOwnedIO      bool
+	workerPollerMode   bool
+	workerPollers      []*workerPoller
+	nextWorkerPoller   atomic.Uint64
+	nextWorkerShard    atomic.Uint64
+	nextEventKey       atomic.Uint32
+	connsFast          []atomic.Pointer[Conn]
+	workerQueue        chan *Conn
+	workerQueues       []chan *Conn
+	workerPending      [][]*Conn
+	workerPendingHead  []int
+	workerPendingCount []atomic.Int64
+	queueDepth         int
+	pendingMu          sync.Mutex
+	pending            []*Conn
+	pendingHead        int
+	pendingCount       atomic.Int64
+	accepted           chan net.Conn
+	connsMu            sync.RWMutex
+	conns              map[int]*Conn
+	closed             atomic.Bool
+	stopCh             chan struct{}
+	serveDone          chan struct{}
+	workersWG          sync.WaitGroup
+	acceptWG           sync.WaitGroup
+	closeOnce          sync.Once
+	writeMu            sync.Mutex
+	readyPending       []*Conn
+	readyBatch         []*Conn
+	writePending       []*Conn
+	writeBatch         []*Conn
+	wakePending        bool
+	serveError         error
+	waitCalls          atomic.Uint64
+	waitEvents         atomic.Uint64
+	emptyWaits         atomic.Uint64
+	maxBatch           atomic.Uint64
+	tasksScheduled     atomic.Uint64
+	coalescedEdges     atomic.Uint64
+	statsEnabled       bool
+	readCalls          atomic.Uint64
+	readBytes          atomic.Uint64
+	writeCalls         atomic.Uint64
+	writeBytes         atomic.Uint64
+	writeShort         atomic.Uint64
+	writeEAGAIN        atomic.Uint64
+	directWriteCalls   atomic.Uint64
+	directWriteShort   atomic.Uint64
+	directWriteEAGAIN  atomic.Uint64
+	epollCtlCalls      atomic.Uint64
+}
+
+// Conn is a socket registered in its Loop. Depending on the selected mode,
+// its I/O owner is the central dispatcher, a queued worker, or a dedicated
+// worker poller that owns an independent epoll instance.
+type connTraceContext struct{ ctx context.Context }
+
+type Conn struct {
+	loop                         *Loop
+	poller                       *workerPoller
+	netConn                      net.Conn
+	localAddr                    net.Addr
+	remoteAddr                   net.Addr
+	pollKey                      int32
+	eventKey                     uint32
+	fd                           int
+	mu                           sync.Mutex
+	cond                         *sync.Cond
+	input                        byteRing
+	spare                        []byte
+	readErr                      error
+	readDeadline                 time.Time
+	readDeadlineActive           atomic.Bool
+	readTimer                    *time.Timer
+	readWaiters                  atomic.Int32
+	writeBuf                     []byte // worker-owned append queue under mu
+	writeInFlight                []byte // immutable while dispatcher writes outside mu
+	writeInFlightOff             int
+	writeSpare                   []byte // reusable buffer returned after in-flight drain
+	writeBytes                   int
+	writePending                 atomic.Bool
+	writeDeadline                time.Time
+	writeDeadlineActive          atomic.Bool
+	writeTimer                   *time.Timer
+	clearWriteDeadlineAfterDrain bool
+	writeArmed                   bool
+	writeQueued                  atomic.Bool
+	registered                   bool
+	closeAfterWrite              bool
+	closeAfterWritePending       atomic.Bool
+	pendingReady                 atomic.Bool
+	closed                       atomic.Bool
+	scheduled                    atomic.Bool
+	workerActive                 atomic.Bool
+	workerShard                  int
+	wake                         chan struct{}
+	userData                     any
+	traceContext                 atomic.Pointer[connTraceContext]
+	onClose                      func()
+}
+
+// New creates a native event loop. A worker count of zero selects a modest
+// CPU-scaled default; callers may set a limit to control active handler work.
+func New(workers int) (*Loop, error) {
+	fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if err != nil {
+		return nil, fmt.Errorf("epoll create: %w", err)
+	}
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+	}
+	wakefd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("epoll eventfd: %w", err)
+	}
+	if err := unix.EpollCtl(fd, unix.EPOLL_CTL_ADD, wakefd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(wakefd)}); err != nil {
+		_ = unix.Close(wakefd)
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("epoll register eventfd: %w", err)
+	}
+	queueDepth := 8
+	if configured := os.Getenv("FRAMEWORK_EPOLL_QUEUE_DEPTH"); configured != "" {
+		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 1024 {
+			queueDepth = parsed
+		}
+	}
+	workerQueue := make(chan *Conn, workers*queueDepth)
+	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+	return &Loop{
+		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
+		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
+		workerPollerMode: workerPollerMode,
+		statsEnabled:     os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
+		accepted:         make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
+		connsFast:    make([]atomic.Pointer[Conn], 1<<16),
+		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
+		stopCh: make(chan struct{}), serveDone: make(chan struct{}),
+	}, nil
+}
+
+// Serve blocks until the listener is closed or a permanent poller error occurs.
+func (l *Loop) Serve(listener net.Listener, handler Handler) error {
+	return l.ServeWithOnAccept(listener, nil, handler)
+}
+
+// ServeWithOnAccept runs onAccept on the dispatcher when a socket is accepted,
+// before registering it for request events. It is intended for small,
+// nonblocking connection bookkeeping; HTTP work belongs in handler.
+func (l *Loop) ServeWithOnAccept(listener net.Listener, onAccept func(*Conn) error, handler Handler) error {
+	return l.ServeWithHandlers(listener, onAccept, nil, handler)
+}
+
+// ServeWithHandlers separates readiness checks from protocol execution in the
+// shared-dispatcher mode. Worker-poller mode invokes both on the owning poller.
+// ready must be nonblocking and returns true only for complete work.
+func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) error, ready ReadyHandler, handler Handler) error {
+	if listener == nil || handler == nil {
+		return errors.New("epoll: listener and handler are required")
+	}
+	if l.handler != nil {
+		return errors.New("epoll: loop already serving")
+	}
+	l.lifecycleMu.Lock()
+	l.listener, l.handler, l.ready, l.onAccept = listener, handler, ready, onAccept
+	l.lifecycleMu.Unlock()
+	if l.workerPollerMode {
+		return l.serveWorkerPollers()
+	}
+	if l.workerOwnedIO {
+		l.workerQueues = make([]chan *Conn, l.workers)
+		l.workerPending = make([][]*Conn, l.workers)
+		l.workerPendingHead = make([]int, l.workers)
+		l.workerPendingCount = make([]atomic.Int64, l.workers)
+		capacity := max(1, l.queueDepth*8)
+		for i := range l.workerQueues {
+			l.workerQueues[i] = make(chan *Conn, capacity)
+			l.workersWG.Add(1)
+			go l.worker(l.workerQueues[i])
+		}
+	} else {
+		for i := 0; i < l.workers; i++ {
+			l.workersWG.Add(1)
+			go l.worker(l.workerQueue)
+		}
+	}
+	l.acceptWG.Add(1)
+	go l.acceptLoop()
+	err := l.dispatch()
+	l.shutdown()
+	l.acceptWG.Wait()
+	// Closing worker queues wakes idle workers. Busy workers observe l.closed
+	// after their current connection turn and leave without draining backlogs.
+	if l.workerOwnedIO {
+		for _, queue := range l.workerQueues {
+			close(queue)
+		}
+	} else {
+		close(l.workerQueue)
+	}
+	l.workersWG.Wait()
+	close(l.serveDone)
+	l.reportStats()
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
+		return nil
+	}
+	return err
+}
+
+func (l *Loop) acceptLoop() {
+	defer l.acceptWG.Done()
+	for {
+		conn, err := l.listener.Accept()
+		if err != nil {
+			if l.closed.Load() {
+				return
+			}
+			if errors.Is(err, net.ErrClosed) {
+				// Match net.Listener/SERVE semantics when the owner closes the
+				// listener directly instead of calling Reactor.Shutdown.
+				l.shutdown()
+				return
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if l.workerPollerMode {
+			if len(l.workerPollers) == 0 {
+				_ = conn.Close()
+				return
+			}
+			index := (l.nextWorkerPoller.Add(1) - 1) % uint64(len(l.workerPollers))
+			poller := l.workerPollers[index]
+			select {
+			case poller.accepted <- conn:
+				poller.wake()
+			case <-l.stopCh:
+				_ = conn.Close()
+				return
+			}
+			continue
+		}
+		select {
+		case l.accepted <- conn:
+			var one [8]byte
+			one[0] = 1
+			_, _ = unix.Write(l.wakefd, one[:])
+		case <-l.stopCh:
+			_ = conn.Close()
+			return
+		}
+	}
+}
+
+func (l *Loop) dispatch() error {
+	events := make([]unix.EpollEvent, 256)
+	for !l.closed.Load() {
+		l.registerAccepted()
+		n, err := unix.EpollWait(l.epfd, events, 100)
+		l.recordEpollWait(n)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return err
+		}
+		for i := 0; i < n; i++ {
+			fd := int(events[i].Fd)
+			if fd == l.wakefd {
+				var counter [8]byte
+				for {
+					if _, err := unix.Read(l.wakefd, counter[:]); err != nil {
+						break
+					}
+				}
+				l.registerAccepted()
+				l.drainPendingTasks()
+				continue
+			}
+			var conn *Conn
+			if fd >= 0 && fd < len(l.connsFast) {
+				conn = l.connsFast[fd].Load()
+			} else {
+				l.connsMu.RLock()
+				conn = l.conns[fd]
+				l.connsMu.RUnlock()
+			}
+			if conn == nil || conn.eventKey != uint32(events[i].Pad) {
+				continue
+			}
+			if l.workerOwnedIO {
+				if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
+					conn.setReadError(net.ErrClosed)
+					_ = conn.Close()
+					continue
+				}
+				l.schedule(conn)
+				continue
+			}
+			if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
+				conn.setReadError(net.ErrClosed)
+				_ = conn.Close()
+				continue
+			}
+			if events[i].Events&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
+				if err := l.readReady(conn); err != nil {
+					if errors.Is(err, io.EOF) {
+						// A level-triggered RDHUP remains readable forever. Remove
+						// the half-closed socket from epoll, deliver EOF to its
+						// serialized protocol task, and let that task finish any
+						// complete request already buffered before closing it.
+						conn.markReadClosed()
+						conn.setReadError(io.EOF)
+						l.dispatchReady(conn)
+						continue
+					}
+					conn.setReadError(err)
+					_ = conn.Close()
+					continue
+				}
+				l.dispatchReady(conn)
+			}
+			if events[i].Events&unix.EPOLLOUT != 0 {
+				writeReadyRegion := startTraceRegion("epoll.write.epollout-ready")
+				if err := conn.writeReady(); err != nil {
+					endTraceRegion(writeReadyRegion)
+					_ = conn.Close()
+				} else {
+					endTraceRegion(writeReadyRegion)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (l *Loop) registerAccepted() {
+	for {
+		select {
+		case nc := <-l.accepted:
+			if nc == nil {
+				return
+			}
+			sc, ok := nc.(syscall.Conn)
+			if !ok {
+				_ = nc.Close()
+				continue
+			}
+			raw, err := sc.SyscallConn()
+			if err != nil {
+				_ = nc.Close()
+				continue
+			}
+			fd := -1
+			if err = raw.Control(func(v uintptr) { fd = int(v) }); err != nil || fd < 0 {
+				_ = nc.Close()
+				continue
+			}
+			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			c.eventKey = l.nextEventKey.Add(1)
+			if c.eventKey == 0 {
+				c.eventKey = l.nextEventKey.Add(1)
+			}
+			if l.workerOwnedIO && len(l.workerQueues) > 0 {
+				c.workerShard = int((l.nextWorkerShard.Add(1) - 1) % uint64(len(l.workerQueues)))
+			}
+			c.cond = sync.NewCond(&c.mu)
+			events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
+			if l.workerOwnedIO {
+				events |= unix.EPOLLET
+			}
+			ev := &unix.EpollEvent{Events: events, Fd: int32(fd), Pad: int32(c.eventKey)}
+			if err := unix.EpollCtl(l.epfd, unix.EPOLL_CTL_ADD, fd, ev); err != nil {
+				_ = nc.Close()
+				continue
+			}
+			l.connsMu.Lock()
+			c.registered = true
+			l.conns[fd] = c
+			if fd >= 0 && fd < len(l.connsFast) {
+				l.connsFast[fd].Store(c)
+			}
+			l.connsMu.Unlock()
+			if l.onAccept != nil {
+				if err := l.onAccept(c); err != nil {
+					_ = c.Close()
+					continue
+				}
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (l *Loop) readReady(c *Conn) error {
+	region := startTraceRegion("epoll.socket-read")
+	defer endTraceRegion(region)
+	for {
+		c.mu.Lock()
+		if len(c.input.data) == 0 && cap(c.spare) > 0 {
+			c.input = newByteRing(c.spare)
+			c.spare = nil
+		}
+		free := c.input.writable()
+		readRegion := startTraceRegion("epoll.read-buffer.syscall")
+		if l.statsEnabled {
+			l.readCalls.Add(1)
+		}
+		n, err := unix.Read(c.fd, free)
+		endTraceRegion(readRegion)
+		if n > 0 {
+			if l.statsEnabled {
+				l.readBytes.Add(uint64(n))
+			}
+			c.input.commitWrite(n)
+			if c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+		}
+		c.mu.Unlock()
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.EOF
+		}
+	}
+}
+
+// readReadyWorkerOwned consumes an edge-triggered connection while holding its
+// state lock once. A short read means the socket's currently queued bytes were
+// drained; only a full buffer requires another syscall. The worker remains the
+// exclusive I/O owner until it consumes pendingReady and releases scheduled.
+func (l *Loop) readReadyWorkerOwned(c *Conn) error {
+	region := startTraceRegion("epoll.socket-read")
+	defer endTraceRegion(region)
+	c.mu.Lock()
+	readAny := false
+	for {
+		if len(c.input.data) == 0 && cap(c.spare) > 0 {
+			c.input = newByteRing(c.spare)
+			c.spare = nil
+		}
+		free := c.input.writable()
+		readRegion := startTraceRegion("epoll.read-buffer.syscall")
+		if l.statsEnabled {
+			l.readCalls.Add(1)
+		}
+		n, err := unix.Read(c.fd, free)
+		endTraceRegion(readRegion)
+		if n > 0 {
+			if l.statsEnabled {
+				l.readBytes.Add(uint64(n))
+			}
+			c.input.commitWrite(n)
+			readAny = true
+		}
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				if readAny && c.readWaiters.Load() > 0 {
+					c.cond.Broadcast()
+				}
+				c.mu.Unlock()
+				return nil
+			}
+			c.mu.Unlock()
+			return err
+		}
+		if n == 0 {
+			if readAny && c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			return io.EOF
+		}
+		if n < len(free) {
+			if readAny && c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			return nil
+		}
+	}
+}
+
+func (l *Loop) recordEpollWait(n int) {
+	l.waitCalls.Add(1)
+	if n <= 0 {
+		l.emptyWaits.Add(1)
+		return
+	}
+	l.waitEvents.Add(uint64(n))
+	value := uint64(n)
+	for current := l.maxBatch.Load(); value > current; current = l.maxBatch.Load() {
+		if l.maxBatch.CompareAndSwap(current, value) {
+			break
+		}
+	}
+}
+
+func (l *Loop) reportStats() {
+	if !l.statsEnabled {
+		return
+	}
+	waits := l.waitCalls.Load()
+	events := l.waitEvents.Load()
+	average := float64(0)
+	if waits > 0 {
+		average = float64(events) / float64(waits)
+	}
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d\n",
+		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
+		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load())
+}
+
+func (l *Loop) schedule(c *Conn) {
+	if c.closed.Load() || l.closed.Load() {
+		return
+	}
+	if !c.scheduled.CompareAndSwap(false, true) {
+		if l.workerOwnedIO {
+			l.coalescedEdges.Add(1)
+			c.pendingReady.Store(true)
+		}
+		return
+	}
+	l.tasksScheduled.Add(1)
+	traceCtx := c.currentTraceContext()
+	if l.workerOwnedIO && len(l.workerQueues) > 0 {
+		shard := c.workerShard
+		if l.workerPendingCount[shard].Load() == 0 {
+			select {
+			case l.workerQueues[shard] <- c:
+				if traceCtx != nil {
+					trace.Log(traceCtx, "epoll.queue", "owner-shard-enqueued")
+				}
+				return
+			default:
+			}
+		}
+		l.pendingMu.Lock()
+		l.workerPending[shard] = append(l.workerPending[shard], c)
+		l.workerPendingCount[shard].Add(1)
+		l.pendingCount.Add(1)
+		l.pendingMu.Unlock()
+		if traceCtx != nil {
+			trace.Log(traceCtx, "epoll.queue", "owner-shard-overflow")
+		}
+		return
+	}
+	if l.pendingCount.Load() == 0 {
+		select {
+		case l.workerQueue <- c:
+			if traceCtx != nil {
+				trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
+			}
+			return
+		default:
+		}
+	}
+	l.pendingMu.Lock()
+	l.pending = append(l.pending, c)
+	l.pendingCount.Add(1)
+	l.pendingMu.Unlock()
+	if traceCtx != nil {
+		trace.Log(traceCtx, "epoll.queue", "overflow-enqueued")
+	}
+}
+
+// worker consumes the shared bounded FIFO queue. A shared queue avoids the
+// per-request scan of worker shards and naturally assigns the next task to the
+// first worker that becomes available.
+func (l *Loop) worker(queue <-chan *Conn) {
+	defer l.workersWG.Done()
+	for {
+		if l.closed.Load() {
+			return
+		}
+		first, ok := <-queue
+		if !ok || first == nil || l.closed.Load() {
+			return
+		}
+		l.processWorkerConn(first)
+		if l.workerOwnedIO && l.pendingCount.Load() > 0 {
+			l.promotePending()
+		}
+	}
+}
+
+func (l *Loop) processWorkerConn(c *Conn) {
+	if l.workerOwnedIO {
+		l.processWorkerOwnedConn(c)
+		return
+	}
+	traceCtx := c.currentTraceContext()
+	if traceCtx != nil {
+		trace.Log(traceCtx, "epoll.queue", "worker-started")
+	}
+	if !c.closed.Load() {
+		handlerRegion := startTraceRegion("epoll.worker-handler")
+		err := l.handler(c)
+		endTraceRegion(handlerRegion)
+		if traceCtx != nil {
+			trace.Log(traceCtx, "epoll.queue", "worker-finished")
+		}
+		if err != nil && !errors.Is(err, ErrWouldBlock) {
+			_ = c.Close()
+		}
+	}
+	c.scheduled.Store(false)
+	if !c.closed.Load() {
+		if l.ready != nil {
+			if c.ReadError() != nil || c.hasBufferedInput() {
+				l.queueReady(c)
+			}
+		} else if c.ReadError() != nil {
+			if !c.closePendingOutput() {
+				_ = c.Close()
+			}
+		} else if c.hasBufferedInput() {
+			l.schedule(c)
+		}
+	}
+	l.promotePending()
+}
+
+// processWorkerOwnedConn keeps the complete nonblocking socket-I/O cycle on
+// the worker that owns the connection task. Worker-owned modes use EPOLLET;
+// the worker drains to EAGAIN and consumes any edge observed during the turn
+// before releasing ownership, avoiding per-request EPOLL_CTL_MOD rearming.
+func (l *Loop) processWorkerOwnedConn(c *Conn) {
+	if c.closed.Load() || l.closed.Load() {
+		return
+	}
+	c.workerActive.Store(true)
+	defer func() {
+		c.workerActive.Store(false)
+		c.mu.Lock()
+		pending := c.writeBytes > 0 && !c.writeArmed
+		c.mu.Unlock()
+		if pending {
+			c.loop.queueWrite(c)
+		}
+	}()
+
+	for {
+		if err := l.readReadyWorkerOwned(c); err != nil {
+			if errors.Is(err, io.EOF) {
+				c.markReadClosed()
+				c.setReadError(io.EOF)
+			} else {
+				c.setReadError(err)
+				_ = c.Close()
+				return
+			}
+		}
+		if !c.closed.Load() {
+			ready := l.ready == nil
+			if l.ready != nil {
+				ready = l.ready(c)
+			}
+			if ready {
+				if err := l.handler(c); err != nil && !errors.Is(err, ErrWouldBlock) {
+					_ = c.Close()
+					return
+				}
+			} else if c.ReadError() != nil && !c.closePendingOutput() {
+				_ = c.Close()
+				return
+			}
+		}
+		if !c.closed.Load() && c.writePending.Load() {
+			if err := c.writeReady(); err != nil {
+				_ = c.Close()
+				return
+			}
+		}
+		if c.closed.Load() || l.closed.Load() {
+			return
+		}
+
+		// EPOLLET can deliver another edge while the worker is in the handler.
+		// Consume it before releasing ownership. Clear scheduled before the
+		// second check so a racing edge is either consumed here or queued anew.
+		if c.pendingReady.Swap(false) {
+			continue
+		}
+		c.scheduled.Store(false)
+		if c.pendingReady.Swap(false) && c.scheduled.CompareAndSwap(false, true) {
+			continue
+		}
+		break
+	}
+}
+
+func (l *Loop) promotePending() {
+	if l.closed.Load() || l.pendingCount.Load() == 0 {
+		return
+	}
+	l.pendingMu.Lock()
+	defer l.pendingMu.Unlock()
+	if l.closed.Load() {
+		return
+	}
+	if l.workerOwnedIO && len(l.workerQueues) > 0 {
+		for shard, pending := range l.workerPending {
+			head := l.workerPendingHead[shard]
+			for head < len(pending) {
+				c := pending[head]
+				if c == nil || c.closed.Load() {
+					pending[head] = nil
+					head++
+					l.workerPendingCount[shard].Add(-1)
+					l.pendingCount.Add(-1)
+					continue
+				}
+				queued := false
+				select {
+				case l.workerQueues[shard] <- c:
+					queued = true
+				default:
+				}
+				if !queued {
+					break
+				}
+				pending[head] = nil
+				head++
+				l.workerPendingCount[shard].Add(-1)
+				l.pendingCount.Add(-1)
+			}
+			l.workerPendingHead[shard] = head
+			if head == len(pending) {
+				l.workerPending[shard] = pending[:0]
+				l.workerPendingHead[shard] = 0
+			} else if head > 1024 && head*2 >= len(pending) {
+				l.workerPending[shard] = append(pending[:0], pending[head:]...)
+				l.workerPendingHead[shard] = 0
+			}
+		}
+		return
+	}
+	for l.pendingHead < len(l.pending) {
+		c := l.pending[l.pendingHead]
+		if c == nil || c.closed.Load() {
+			l.pending[l.pendingHead] = nil
+			l.pendingHead++
+			l.pendingCount.Add(-1)
+			continue
+		}
+		select {
+		case l.workerQueue <- c:
+		default:
+			return
+		}
+		if traceCtx := c.currentTraceContext(); traceCtx != nil {
+			trace.Log(traceCtx, "epoll.queue", "overflow-promoted")
+		}
+		l.pending[l.pendingHead] = nil
+		l.pendingHead++
+		l.pendingCount.Add(-1)
+	}
+	if l.pendingHead == len(l.pending) {
+		l.pending = l.pending[:0]
+		l.pendingHead = 0
+	} else if l.pendingHead > 1024 && l.pendingHead*2 >= len(l.pending) {
+		l.pending = append(l.pending[:0], l.pending[l.pendingHead:]...)
+		l.pendingHead = 0
+	}
+}
+
+// SetTraceContext associates an optional runtime-trace task with this connection.
+// It is used only for diagnostic queue and output events.
+func (c *Conn) SetTraceContext(ctx context.Context) {
+	if ctx == nil {
+		c.traceContext.Store(nil)
+		return
+	}
+	c.traceContext.Store(&connTraceContext{ctx: ctx})
+}
+
+func (c *Conn) currentTraceContext() context.Context {
+	if value := c.traceContext.Load(); value != nil {
+		return value.ctx
+	}
+	return nil
+}
+
+func (c *Conn) setReadError(err error) {
+	c.mu.Lock()
+	if c.readErr == nil {
+		c.readErr = err
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+func (c *Conn) hasBufferedInput() bool {
+	c.mu.Lock()
+	ok := c.input.size > 0
+	c.mu.Unlock()
+	return ok
+}
+
+// Read implements io.Reader over the connection-owned input buffer.
+func (c *Conn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.input.size == 0 && c.readErr == nil && !c.closed.Load() {
+		c.readWaiters.Add(1)
+		c.cond.Wait()
+		c.readWaiters.Add(-1)
+	}
+	if c.input.size > 0 {
+		return c.input.readInto(p), nil
+	}
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	return 0, net.ErrClosed
+}
+
+// TakeBuffered transfers buffered input to the serialized protocol worker.
+// Contiguous data is transferred without copying; wrapped ring data is
+// linearized once because the current HTTP parser consumes a contiguous slice.
+// Returned storage can be passed to RecycleBuffer for reuse.
+func (c *Conn) TakeBuffered() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.input.take()
+	if len(c.input.data) == 0 && cap(c.spare) > 0 {
+		c.input = newByteRing(c.spare)
+		c.spare = nil
+	}
+	return out
+}
+
+func (c *Conn) RecycleBuffer(buf []byte) {
+	if cap(buf) < defaultReadBuffer {
+		return
+	}
+	c.mu.Lock()
+	if cap(buf) > cap(c.spare) {
+		c.spare = buf[:0]
+	}
+	c.mu.Unlock()
+}
+
+// ReadAvailable copies currently buffered bytes without blocking.
+func (c *Conn) ReadAvailable(dst []byte) int {
+	c.mu.Lock()
+	n := c.input.readInto(dst)
+	c.mu.Unlock()
+	return n
+}
+
+// SetContext associates protocol state with this connection. It is set during
+// the first worker callback and thereafter owned by the serialized handler.
+func (c *Conn) SetContext(v any) { c.mu.Lock(); c.userData = v; c.mu.Unlock() }
+func (c *Conn) Context() any     { c.mu.Lock(); v := c.userData; c.mu.Unlock(); return v }
+func (c *Conn) SetCloseCallback(fn func()) {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	c.onClose = fn
+	c.mu.Unlock()
+}
+
+func (c *Conn) ReadError() error { c.mu.Lock(); err := c.readErr; c.mu.Unlock(); return err }
+
+func (c *Conn) Buffered() int {
+	c.mu.Lock()
+	n := c.input.size
+	c.mu.Unlock()
+	return n
+}
+
+func (c *Conn) appendBuffered(dst []byte) []byte {
+	c.mu.Lock()
+	dst = c.input.appendTo(dst)
+	c.mu.Unlock()
+	return dst
+}
+
+// Write sends directly when called by the current worker owner, otherwise it
+// copies p into a bounded output queue drained by the owning event loop.
+func (c *Conn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	total := len(p)
+	traceCtx := c.currentTraceContext()
+	lockWait := startTraceRegion("epoll.output.mutex-wait")
+	c.mu.Lock()
+	endTraceRegion(lockWait)
+	lockHold := startTraceRegion("epoll.output.mutex-held")
+	defer func() { endTraceRegion(lockHold); c.mu.Unlock() }()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if total > maxQueuedWriteBytes-c.writeBytes {
+		return 0, errors.New("epoll: output queue limit exceeded")
+	}
+	// In worker-owned mode the current worker is the sole socket-I/O owner.
+	// Try the response directly before allocating/copying it into the async
+	// queue. Only the unsent suffix is queued when the socket applies backpressure.
+	if c.loop.workerOwnedIO && c.workerActive.Load() && c.writeBytes == 0 &&
+		len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 {
+		for {
+			writeRegion := startTraceRegion("epoll.output.direct-write")
+			if c.loop.statsEnabled {
+				c.loop.directWriteCalls.Add(1)
+				c.loop.writeCalls.Add(1)
+			}
+			n, writeErr := unix.Write(c.fd, p)
+			endTraceRegion(writeRegion)
+			if n > 0 && c.loop.statsEnabled {
+				c.loop.writeBytes.Add(uint64(n))
+			}
+			if errors.Is(writeErr, unix.EINTR) {
+				continue
+			}
+			if writeErr == nil && n == total {
+				if traceCtx != nil {
+					trace.Logf(traceCtx, "epoll.output", "direct-bytes=%d", n)
+				}
+				return total, nil
+			}
+			if writeErr != nil && !errors.Is(writeErr, unix.EAGAIN) && !errors.Is(writeErr, unix.EWOULDBLOCK) {
+				return n, writeErr
+			}
+			if writeErr != nil && c.loop.statsEnabled {
+				c.loop.directWriteEAGAIN.Add(1)
+				c.loop.writeEAGAIN.Add(1)
+			}
+			if n == 0 && writeErr == nil {
+				return 0, io.ErrNoProgress
+			}
+			remaining := p[n:]
+			if n > 0 && n < total && c.loop.statsEnabled {
+				c.loop.directWriteShort.Add(1)
+				c.loop.writeShort.Add(1)
+			}
+			appendRegion := startTraceRegion("epoll.output.append-copy")
+			c.writeBuf = append(c.writeBuf, remaining...)
+			endTraceRegion(appendRegion)
+			c.writeBytes += len(remaining)
+			c.writePending.Store(true)
+			c.armWriteTimerLocked()
+			if traceCtx != nil {
+				trace.Logf(traceCtx, "epoll.output", "direct-partial=%d/%d", n, total)
+			}
+			return total, nil
+		}
+	}
+	appendRegion := startTraceRegion("epoll.output.append-copy")
+	c.writeBuf = append(c.writeBuf, p...)
+	endTraceRegion(appendRegion)
+	if traceCtx != nil {
+		trace.Logf(traceCtx, "epoll.output", "queued-bytes=%d", total)
+	}
+	c.writeBytes += total
+	c.armWriteTimerLocked()
+	// Worker-owned I/O drains this queue before releasing the connection.
+	// The legacy mode uses the coalesced dispatcher wakeup path.
+	if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+		c.loop.queueWrite(c)
+	}
+	return total, nil
+}
+
+func (c *Conn) modifyEventsLocked(writable bool) error {
+	events := uint32(0)
+	if !c.closeAfterWrite {
+		events = unix.EPOLLIN | unix.EPOLLRDHUP
+	}
+	if c.poller != nil || c.loop.workerOwnedIO {
+		events |= unix.EPOLLET
+	}
+	if writable {
+		events |= unix.EPOLLOUT
+	}
+	op := unix.EPOLL_CTL_MOD
+	if !c.registered {
+		op = unix.EPOLL_CTL_ADD
+	}
+	epfd := c.loop.epfd
+	if c.poller != nil {
+		epfd = c.poller.epfd
+	}
+	if events == 0 {
+		if c.registered {
+			_ = unix.EpollCtl(epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
+			c.registered = false
+		}
+		return nil
+	}
+	eventFD := int32(c.fd)
+	eventPad := int32(c.eventKey)
+	if c.poller != nil {
+		eventFD = c.pollKey
+		eventPad = 0
+	}
+	if c.loop.statsEnabled {
+		c.loop.epollCtlCalls.Add(1)
+	}
+	if err := unix.EpollCtl(epfd, op, c.fd, &unix.EpollEvent{Events: events, Fd: eventFD, Pad: eventPad}); err != nil {
+		return err
+	}
+	c.registered = true
+	return nil
+}
+
+// markReadClosed removes read readiness after FIN while retaining the socket
+// so a complete request already buffered can still receive its response.
+func (c *Conn) markReadClosed() {
+	c.mu.Lock()
+	c.closeAfterWrite = true
+	c.closeAfterWritePending.Store(true)
+	epfd := c.loop.epfd
+	if c.poller != nil {
+		epfd = c.poller.epfd
+	}
+	if c.registered {
+		_ = unix.EpollCtl(epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
+		c.registered = false
+	}
+	c.mu.Unlock()
+}
+
+// writeReady handles short writes and EAGAIN. It runs on the current socket
+// owner; only the legacy mode delegates queued output to the central dispatcher.
+func (c *Conn) armWriteTimerLocked() {
+	if c.writeDeadline.IsZero() || c.writeBytes == 0 {
+		return
+	}
+	delay := time.Until(c.writeDeadline)
+	if delay <= 0 {
+		go c.Close()
+		return
+	}
+	if c.writeTimer == nil {
+		c.writeTimer = time.AfterFunc(delay, func() {
+			c.mu.Lock()
+			expired := c.writeBytes > 0 && !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline)
+			c.mu.Unlock()
+			if expired {
+				_ = c.Close()
+			}
+		})
+	} else {
+		c.writeTimer.Reset(delay)
+	}
+}
+
+func (c *Conn) writeReady() error {
+	region := startTraceRegion("epoll.socket-write")
+	defer endTraceRegion(region)
+	for {
+		lockWait := startTraceRegion("epoll.write.mutex-wait")
+		c.mu.Lock()
+		endTraceRegion(lockWait)
+		lockHold := startTraceRegion("epoll.write.mutex-held")
+		if c.closed.Load() {
+			endTraceRegion(lockHold)
+			c.mu.Unlock()
+			return net.ErrClosed
+		}
+		if len(c.writeInFlight) == 0 {
+			if len(c.writeBuf) == 0 {
+				c.writePending.Store(false)
+				closeAfterWrite := c.closeAfterWrite && c.writeBytes == 0
+				if c.writeBytes == 0 {
+					if c.clearWriteDeadlineAfterDrain {
+						c.writeDeadline = time.Time{}
+						c.writeDeadlineActive.Store(false)
+						c.clearWriteDeadlineAfterDrain = false
+					}
+					if c.writeTimer != nil {
+						c.writeTimer.Stop()
+						c.writeTimer = nil
+					}
+					if c.writeArmed {
+						if c.loop.workerOwnedIO || !c.workerActive.Load() {
+							if err := c.modifyEventsLocked(false); err != nil {
+								endTraceRegion(lockHold)
+								c.mu.Unlock()
+								return err
+							}
+						}
+						c.writeArmed = false
+					}
+				}
+				endTraceRegion(lockHold)
+				c.mu.Unlock()
+				if closeAfterWrite {
+					return c.Close()
+				}
+				return nil
+			}
+			c.writeInFlight = c.writeBuf
+			c.writeInFlightOff = 0
+			c.writeBuf = c.writeSpare[:0]
+			c.writeSpare = nil
+		}
+
+		// Accepted sockets are nonblocking. Keep the connection lock across
+		// this single write so queue offsets and the in-flight buffer can be
+		// updated without a second lock/unlock round trip. EAGAIN releases the
+		// lock before waiting for the next EPOLLOUT notification.
+		remaining := c.writeInFlight[c.writeInFlightOff:]
+		writeRegion := startTraceRegion("epoll.write.syscall")
+		if c.loop.statsEnabled {
+			c.loop.writeCalls.Add(1)
+		}
+		n, err := unix.Write(c.fd, remaining)
+		endTraceRegion(writeRegion)
+
+		if n > 0 {
+			if c.loop.statsEnabled {
+				c.loop.writeBytes.Add(uint64(n))
+			}
+			if n < len(remaining) {
+				if c.loop.statsEnabled {
+					c.loop.writeShort.Add(1)
+				}
+				shortWriteRegion := startTraceRegion("epoll.write.short-write")
+				endTraceRegion(shortWriteRegion)
+				if traceCtx := c.currentTraceContext(); traceCtx != nil {
+					trace.Logf(traceCtx, "epoll.output", "short-write=%d/%d", n, len(remaining))
+				}
+			}
+			c.writeInFlightOff += n
+			c.writeBytes -= n
+		}
+		if c.writeInFlightOff == len(c.writeInFlight) {
+			if cap(c.writeInFlight) <= 64<<10 {
+				c.writeSpare = c.writeInFlight[:0]
+			}
+			c.writeInFlight = nil
+			c.writeInFlightOff = 0
+		}
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				endTraceRegion(lockHold)
+				c.mu.Unlock()
+				continue
+			}
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				if c.loop.statsEnabled {
+					c.loop.writeEAGAIN.Add(1)
+				}
+				eagainRegion := startTraceRegion("epoll.write.eagain")
+				endTraceRegion(eagainRegion)
+				if traceCtx := c.currentTraceContext(); traceCtx != nil {
+					trace.Log(traceCtx, "epoll.output", "write-eagain")
+				}
+				if !c.writeArmed {
+					if c.loop.workerOwnedIO || !c.workerActive.Load() {
+						if armErr := c.modifyEventsLocked(true); armErr != nil {
+							endTraceRegion(lockHold)
+							c.mu.Unlock()
+							return armErr
+						}
+					}
+					c.writeArmed = true
+				}
+				endTraceRegion(lockHold)
+				c.mu.Unlock()
+				return nil
+			}
+			endTraceRegion(lockHold)
+			c.mu.Unlock()
+			return err
+		}
+		if n == 0 {
+			endTraceRegion(lockHold)
+			c.mu.Unlock()
+			return io.ErrNoProgress
+		}
+
+		// The common case is a single successful write that drains the entire
+		// response. Finish that transition while still holding the lock instead
+		// of unlocking and immediately reacquiring it just to discover an empty
+		// queue and remove EPOLLOUT interest.
+		if len(c.writeInFlight) == 0 && len(c.writeBuf) == 0 && c.writeBytes == 0 {
+			c.writePending.Store(false)
+			closeAfterWrite := c.closeAfterWrite
+			if c.clearWriteDeadlineAfterDrain {
+				c.writeDeadline = time.Time{}
+				c.writeDeadlineActive.Store(false)
+				c.clearWriteDeadlineAfterDrain = false
+			}
+			if c.writeTimer != nil {
+				c.writeTimer.Stop()
+				c.writeTimer = nil
+			}
+			if c.writeArmed {
+				if c.loop.workerOwnedIO || !c.workerActive.Load() {
+					if err := c.modifyEventsLocked(false); err != nil {
+						endTraceRegion(lockHold)
+						c.mu.Unlock()
+						return err
+					}
+				}
+				c.writeArmed = false
+			}
+			endTraceRegion(lockHold)
+			c.mu.Unlock()
+			if closeAfterWrite {
+				return c.Close()
+			}
+			return nil
+		}
+		endTraceRegion(lockHold)
+		c.mu.Unlock()
+	}
+}
+
+func (l *Loop) queueReady(c *Conn) {
+	if c == nil || c.closed.Load() {
+		return
+	}
+	l.writeMu.Lock()
+	l.readyPending = append(l.readyPending, c)
+	signal := !l.wakePending
+	l.wakePending = true
+	l.writeMu.Unlock()
+	if signal {
+		l.wakeDispatcher()
+	}
+}
+
+// queueWrite coalesces pending output notifications per connection. Normal
+// writes use the existing eventfd wakeup; EPOLLOUT is reserved for sockets
+// that returned EAGAIN and therefore need kernel-driven retry notification.
+func (l *Loop) queueWrite(c *Conn) {
+	if c != nil && c.poller != nil {
+		c.poller.queueWrite(c)
+		return
+	}
+	if c == nil || c.closed.Load() || !c.writeQueued.CompareAndSwap(false, true) {
+		return
+	}
+	l.writeMu.Lock()
+	l.writePending = append(l.writePending, c)
+	signal := !l.wakePending
+	l.wakePending = true
+	l.writeMu.Unlock()
+	if signal {
+		l.wakeDispatcher()
+	}
+}
+
+func (l *Loop) wakeDispatcher() {
+	var one [8]byte
+	one[0] = 1
+	_, _ = unix.Write(l.wakefd, one[:])
+}
+
+func (l *Loop) dispatchReady(c *Conn) {
+	if c == nil || c.closed.Load() || c.scheduled.Load() {
+		return
+	}
+	if l.ready == nil {
+		l.schedule(c)
+		return
+	}
+	if l.ready(c) {
+		l.schedule(c)
+		return
+	}
+	if c.ReadError() != nil && !c.closePendingOutput() {
+		_ = c.Close()
+	}
+}
+
+func (l *Loop) drainPendingTasks() {
+	// Swap the pending slices with the previous batch buffers instead of
+	// copying every queued connection into a second slice. Producers append to
+	// the now-detached pending buffers while the dispatcher drains this batch.
+	l.writeMu.Lock()
+	readyBatch := l.readyPending
+	l.readyPending = l.readyBatch[:0]
+	l.readyBatch = readyBatch
+	writeBatch := l.writePending
+	l.writePending = l.writeBatch[:0]
+	l.writeBatch = writeBatch
+	l.wakePending = false
+	l.writeMu.Unlock()
+
+	for _, c := range writeBatch {
+		c.writeQueued.Store(false)
+		if c.closed.Load() {
+			continue
+		}
+		if l.workerOwnedIO && len(l.workerQueues) > 0 {
+			// The dispatcher only transfers deferred output to the connection's
+			// owner shard. Socket writes remain serialized with that worker's
+			// read/handler turn, including EAGAIN and EPOLLOUT retries.
+			l.schedule(c)
+			continue
+		}
+		if err := c.writeReady(); err != nil {
+			_ = c.Close()
+		}
+	}
+	for _, c := range readyBatch {
+		l.dispatchReady(c)
+	}
+
+	// Clear pointer slots only after processing, then make these buffers
+	// available for the next swap. This also prevents completed connections
+	// from being retained by the reusable batch capacity.
+	for i := range readyBatch {
+		readyBatch[i] = nil
+	}
+	for i := range writeBatch {
+		writeBatch[i] = nil
+	}
+	// Batch buffers are dispatcher-owned; producers only touch the pending
+	// slices under writeMu, so resetting these detached buffers needs no lock.
+	l.readyBatch = readyBatch[:0]
+	l.writeBatch = writeBatch[:0]
+}
+
+func (c *Conn) closePendingOutput() bool {
+	c.mu.Lock()
+	pending := c.closeAfterWrite && c.writeBytes > 0
+	c.mu.Unlock()
+	return pending
+}
+
+// CloseAfterWrite closes the socket once queued response bytes have drained.
+// It is used for HTTP Connection: close and protocol-error responses.
+func (c *Conn) CloseAfterWrite() error {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.writeBytes == 0 {
+		c.mu.Unlock()
+		return c.Close()
+	}
+	c.closeAfterWrite = true
+	c.closeAfterWritePending.Store(true)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Conn) LocalAddr() net.Addr {
+	if c.localAddr != nil {
+		return c.localAddr
+	}
+	if c.netConn != nil {
+		return c.netConn.LocalAddr()
+	}
+	return nil
+}
+
+func (c *Conn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
+	if c.netConn != nil {
+		return c.netConn.RemoteAddr()
+	}
+	return nil
+}
+func (c *Conn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+// SetReadDeadline is owned by the native loop rather than the Go runtime
+// poller. Accepted sockets are read exclusively through epoll, so registering
+// a second runtime-poller deadline for every RequestCtx would add needless
+// poller bookkeeping and split deadline ownership across two event loops.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	c.readDeadline = t
+	c.readDeadlineActive.Store(!t.IsZero())
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	expired := !t.IsZero() && !time.Now().Before(t)
+	if expired {
+		if c.readErr == nil {
+			c.readErr = os.ErrDeadlineExceeded
+		}
+		c.cond.Broadcast()
+	} else if !t.IsZero() {
+		delay := time.Until(t)
+		c.readTimer = time.AfterFunc(delay, func() {
+			c.mu.Lock()
+			expired := !c.closed.Load() && !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline)
+			if expired {
+				if c.readErr == nil {
+					c.readErr = os.ErrDeadlineExceeded
+				}
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			if expired {
+				_ = c.Close()
+			}
+		})
+	}
+	c.mu.Unlock()
+	if expired {
+		_ = c.Close()
+	}
+	return nil
+}
+
+// ReadDeadlineActive and WriteDeadlineActive let the HTTP adapter avoid
+// taking the connection mutex merely to clear a deadline that was never set.
+func (c *Conn) ReadDeadlineActive() bool  { return c.readDeadlineActive.Load() }
+func (c *Conn) WriteDeadlineActive() bool { return c.writeDeadlineActive.Load() }
+
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	if t.IsZero() && c.writeBytes > 0 {
+		// Flush is asynchronous: retain the active deadline until queued bytes
+		// drain, rather than clearing it when the handler returns.
+		c.clearWriteDeadlineAfterDrain = true
+	} else {
+		c.writeDeadline = t
+		c.clearWriteDeadlineAfterDrain = false
+	}
+	c.writeDeadlineActive.Store(!c.writeDeadline.IsZero())
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	c.armWriteTimerLocked()
+	c.mu.Unlock()
+	return nil
+}
+
+// Close unregisters the descriptor and wakes any worker blocked in Read.
+func (c *Conn) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	c.loop.remove(c)
+	c.mu.Lock()
+	if c.readErr == nil {
+		c.readErr = net.ErrClosed
+	}
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	c.writeBuf = nil
+	c.writeInFlight = nil
+	c.writeInFlightOff = 0
+	c.writeSpare = nil
+	c.writeBytes = 0
+	c.writePending.Store(false)
+	c.closeAfterWritePending.Store(false)
+	callback := c.onClose
+	c.onClose = nil
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	var err error
+	if c.netConn != nil {
+		err = c.netConn.Close()
+	} else {
+		err = unix.Close(c.fd)
+	}
+	if callback != nil {
+		callback()
+	}
+	return err
+}
+
+func (l *Loop) remove(c *Conn) {
+	l.connsMu.Lock()
+	if l.conns[c.fd] == c {
+		delete(l.conns, c.fd)
+	}
+	if c.poller == nil && c.fd >= 0 && c.fd < len(l.connsFast) && l.connsFast[c.fd].Load() == c {
+		l.connsFast[c.fd].Store(nil)
+	}
+	l.connsMu.Unlock()
+	epfd := l.epfd
+	if c.poller != nil {
+		c.poller.remove(c)
+		epfd = c.poller.epfd
+	}
+	_ = unix.EpollCtl(epfd, unix.EPOLL_CTL_DEL, c.fd, nil)
+	c.setReadError(net.ErrClosed)
+}
+
+// Shutdown stops accepting work and closes all registered connections.
+func (l *Loop) Shutdown(ctx context.Context) error {
+	l.shutdown()
+	select {
+	case <-l.serveDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *Loop) shutdown() {
+	l.closeOnce.Do(func() {
+		l.closed.Store(true)
+		close(l.stopCh)
+		l.lifecycleMu.RLock()
+		listener := l.listener
+		l.lifecycleMu.RUnlock()
+		if listener != nil {
+			_ = listener.Close()
+		}
+		l.connsMu.RLock()
+		all := make([]*Conn, 0, len(l.conns))
+		for _, c := range l.conns {
+			all = append(all, c)
+		}
+		l.connsMu.RUnlock()
+		for _, c := range all {
+			_ = c.Close()
+		}
+		for _, poller := range l.workerPollers {
+			poller.wake()
+		}
+		_ = unix.Close(l.epfd)
+		_ = unix.Close(l.wakefd)
+	})
+}
