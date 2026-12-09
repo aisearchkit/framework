@@ -14,7 +14,9 @@ permissions:
 
 concurrency:
   group: transport-performance-${{ github.ref }}
-  cancel-in-progress: false
+  # New commits supersede stale benchmark runs; never let an obsolete
+  # revision block the performance gate for the current PR head.
+  cancel-in-progress: true
 
 jobs:
   compare:
