@@ -454,6 +454,10 @@ func (l *Loop) processWorkerConn(c *Conn) {
 		trace.Log(traceCtx, "epoll.queue", "worker-started")
 	}
 	if !c.closed.Load() {
+		// The worker owns this connection's response queue until it drains it.
+		// Avoid waking the dispatcher for every ordinary response; only EAGAIN
+		// needs EPOLLOUT interest and a later dispatcher retry.
+		c.workerActive.Store(true)
 		handlerRegion := startTraceRegion("epoll.worker-handler")
 		err := l.handler(c)
 		endTraceRegion(handlerRegion)
@@ -462,7 +466,12 @@ func (l *Loop) processWorkerConn(c *Conn) {
 		}
 		if err != nil && !errors.Is(err, ErrWouldBlock) {
 			_ = c.Close()
+		} else if !c.closed.Load() {
+			if writeErr := c.writeReady(); writeErr != nil {
+				_ = c.Close()
+			}
 		}
+		c.workerActive.Store(false)
 	}
 	c.scheduled.Store(false)
 	if !c.closed.Load() {
@@ -782,9 +791,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeBytes += total
 	c.armWriteTimerLocked()
-	// Worker-owned I/O drains this queue before rearming EPOLLONESHOT.
-	// The legacy mode uses the coalesced dispatcher wakeup path.
-	if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+	// An active request worker drains its own response queue before yielding.
+	// Writes from outside a worker use the coalesced dispatcher wakeup path.
+	if !c.workerActive.Load() {
 		c.loop.queueWrite(c)
 	}
 	return total, nil
