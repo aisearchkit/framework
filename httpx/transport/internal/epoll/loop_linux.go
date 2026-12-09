@@ -129,6 +129,7 @@ type Conn struct {
 	registered                   bool
 	closeAfterWrite              bool
 	closeAfterWritePending       atomic.Bool
+	pendingReady                 atomic.Bool
 	closed                       atomic.Bool
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
@@ -563,9 +564,9 @@ func (l *Loop) processWorkerConn(c *Conn) {
 }
 
 // processWorkerOwnedConn keeps the complete nonblocking socket-I/O cycle on
-// the worker that owns the connection task. EPOLLONESHOT prevents another
-// readiness notification from racing this task; the worker rearms only after
-// reads, protocol work and queued writes have reached a stable state.
+// the worker that owns the connection task. Shared-poller mode uses EPOLLONESHOT
+// and rearms after each turn; independent worker pollers use EPOLLET and consume
+// any edge observed during the turn before releasing connection ownership.
 func (l *Loop) processWorkerOwnedConn(c *Conn) {
 	if c.closed.Load() || l.closed.Load() {
 		return
@@ -580,44 +581,61 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 			c.loop.queueWrite(c)
 		}
 	}()
-	// EPOLLONESHOT gives this worker exclusive ownership until rearm. Drain
-	// all currently available bytes before framing the request: processing a
-	// large body one 4 KiB read per rearm would add a worker dispatch and an
-	// EPOLL_CTL_MOD for every fragment. One EAGAIN terminates the batch.
-	if err := l.readReadyWorkerOwned(c); err != nil {
-		if errors.Is(err, io.EOF) {
-			c.markReadClosed()
-			c.setReadError(io.EOF)
-		} else {
-			c.setReadError(err)
-			_ = c.Close()
-			return
-		}
-	}
-	if !c.closed.Load() {
-		ready := l.ready == nil
-		if l.ready != nil {
-			ready = l.ready(c)
-		}
-		if ready {
-			err := l.handler(c)
-			if err != nil && !errors.Is(err, ErrWouldBlock) {
+
+	for {
+		// Each worker owns the socket for this complete turn. Drain the ET
+		// socket to EAGAIN before framing; no other goroutine reads or writes it.
+		if err := l.readReadyWorkerOwned(c); err != nil {
+			if errors.Is(err, io.EOF) {
+				c.markReadClosed()
+				c.setReadError(io.EOF)
+			} else {
+				c.setReadError(err)
 				_ = c.Close()
 				return
 			}
-		} else if c.ReadError() != nil && !c.closePendingOutput() {
-			_ = c.Close()
+		}
+		if !c.closed.Load() {
+			ready := l.ready == nil
+			if l.ready != nil {
+				ready = l.ready(c)
+			}
+			if ready {
+				if err := l.handler(c); err != nil && !errors.Is(err, ErrWouldBlock) {
+					_ = c.Close()
+					return
+				}
+			} else if c.ReadError() != nil && !c.closePendingOutput() {
+				_ = c.Close()
+				return
+			}
+		}
+		if !c.closed.Load() && c.writePending.Load() {
+			if err := c.writeReady(); err != nil {
+				_ = c.Close()
+				return
+			}
+		}
+		if c.closed.Load() || l.closed.Load() {
 			return
 		}
-	}
-	if !c.closed.Load() && c.writePending.Load() {
-		if err := c.writeReady(); err != nil {
-			_ = c.Close()
-			return
+
+		if c.poller == nil {
+			c.rearmWorkerOwned()
+			break
 		}
-	}
-	if !c.closed.Load() {
-		c.rearmWorkerOwned()
+
+		// EPOLLET can deliver another edge while the worker is in the handler.
+		// Consume it before releasing ownership. Clear scheduled before the
+		// second check so a racing edge is either consumed here or queued anew.
+		if c.pendingReady.Swap(false) {
+			continue
+		}
+		c.scheduled.Store(false)
+		if c.pendingReady.Swap(false) && c.scheduled.CompareAndSwap(false, true) {
+			continue
+		}
+		break
 	}
 	l.promotePending()
 }
@@ -628,20 +646,11 @@ func (c *Conn) rearmWorkerOwned() {
 	if c.closed.Load() || !c.registered {
 		return
 	}
-	if c.poller != nil {
-		// Publish the idle task state while the connection lock excludes a
-		// concurrent Write; rearming afterwards cannot lose a new readiness edge.
-		c.scheduled.Store(false)
-	}
 	events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLONESHOT)
 	if c.writeArmed {
 		events |= unix.EPOLLOUT
 	}
-	epfd := c.loop.epfd
-	if c.poller != nil {
-		epfd = c.poller.epfd
-	}
-	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
+	if err := unix.EpollCtl(c.loop.epfd, unix.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
 		go c.Close()
 	}
 }
@@ -885,7 +894,9 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 	if !c.closeAfterWrite {
 		events = unix.EPOLLIN | unix.EPOLLRDHUP
 	}
-	if c.poller != nil || c.loop.workerOwnedIO {
+	if c.poller != nil {
+		events |= unix.EPOLLET
+	} else if c.loop.workerOwnedIO {
 		events |= unix.EPOLLONESHOT
 	}
 	if writable {
@@ -983,7 +994,7 @@ func (c *Conn) writeReady() error {
 						c.writeTimer = nil
 					}
 					if c.writeArmed {
-						if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+						if c.poller != nil || !c.loop.workerOwnedIO || !c.workerActive.Load() {
 							if err := c.modifyEventsLocked(false); err != nil {
 								endTraceRegion(lockHold)
 								c.mu.Unlock()
@@ -1046,7 +1057,7 @@ func (c *Conn) writeReady() error {
 					trace.Log(traceCtx, "epoll.output", "write-eagain")
 				}
 				if !c.writeArmed {
-					if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+					if c.poller != nil || !c.loop.workerOwnedIO || !c.workerActive.Load() {
 						if armErr := c.modifyEventsLocked(true); armErr != nil {
 							endTraceRegion(lockHold)
 							c.mu.Unlock()
@@ -1086,7 +1097,7 @@ func (c *Conn) writeReady() error {
 				c.writeTimer = nil
 			}
 			if c.writeArmed {
-				if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+				if c.poller != nil || !c.loop.workerOwnedIO || !c.workerActive.Load() {
 					if err := c.modifyEventsLocked(false); err != nil {
 						endTraceRegion(lockHold)
 						c.mu.Unlock()
