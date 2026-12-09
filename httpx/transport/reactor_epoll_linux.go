@@ -18,6 +18,17 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// defaultReactorWorkers reserves one P for the epoll dispatcher. The
+// dispatcher performs socket reads, readiness framing and queued writes; using
+// every P for request workers oversubscribes the same CPU budget and increases
+// runnable contention under load. At least one worker is always retained.
+func defaultReactorWorkers(procs int) int {
+	if procs <= 1 {
+		return 1
+	}
+	return procs - 1
+}
+
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
 	if requiresStandardTransport(server) {
 		return false, nil
@@ -29,10 +40,7 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	if maxBody <= 0 {
 		maxBody = fasthttp.DefaultMaxRequestBodySize
 	}
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
+	workers := defaultReactorWorkers(runtime.GOMAXPROCS(0))
 	if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 		if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 			workers = value

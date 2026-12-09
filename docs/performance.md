@@ -1314,3 +1314,26 @@ This is an experiment, not a claimed performance win. It must pass the normal
 correctness/Race CI and the isolated three-run Standard/Reactor performance
 gate before being retained. In particular, throughput and p95/p99 at 512,
 1024, and 4096 connections must meet the existing Standard thresholds.
+
+
+### Reserve a P for the epoll dispatcher (2026-12-09)
+
+The previous default assigned `GOMAXPROCS` workers while also running one
+active epoll dispatcher. A controlled CI comparison at `GOMAXPROCS=2` showed
+that one request worker performed better than two workers:
+
+| Idle connections | Standard req/s | Reactor req/s | Reactor p95 | Reactor p99 |
+|---:|---:|---:|---:|---:|
+| 512 | 59,794 | 41,634 | 2,715 µs | 4,440 µs |
+| 1,024 | 66,323 | 40,021 | 2,838 µs | 4,449 µs |
+| 4,096 | 67,039 | 40,049 | 2,489 µs | 4,267 µs |
+
+Against the immediately preceding two-worker run, one worker improved Reactor
+throughput by roughly 25-33% and reduced p95/p99 at all three connection counts.
+The runs are separate hosted-runner samples, so the size of the gain is
+observational; the consistent direction justifies reserving one P by default.
+The default is now `max(1, GOMAXPROCS-1)`, with
+`FRAMEWORK_EPOLL_WORKERS` retained as an explicit override. This is an
+incremental improvement, not a performance-gate pass: throughput remains
+roughly 30-40% below Standard, and p95/p99 plus buffered-upload metrics still
+miss their thresholds. Do not promote Reactor to Auto on this evidence.
