@@ -855,10 +855,13 @@ func TestWorkerPollerConsumesEdgeWhileConnectionOwned(t *testing.T) {
 	if _, err := io.WriteString(conn, "two\n"); err != nil {
 		t.Fatal(err)
 	}
-	// The poller is also the worker, so it cannot call EpollWait while the
-	// handler owns this connection. The kernel must retain the ET edge until
-	// the handler returns and the poller resumes its event loop.
-	time.Sleep(20 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for !serverConn.pendingReady.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !serverConn.pendingReady.Load() {
+		t.Fatal("edge arriving during handler was not recorded")
+	}
 	close(release)
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	response := make([]byte, len("ONE\nTWO\n"))
