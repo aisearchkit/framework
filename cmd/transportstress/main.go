@@ -159,7 +159,9 @@ func run(cfg config) (report, error) {
 	out.NumCPU, out.GOMAXPROCS, out.CPUModel = runtime.NumCPU(), runtime.GOMAXPROCS(0), readCPUModel()
 	out.UploadSizeBytes = cfg.uploadSize
 	if cfg.backend == "reactor" {
-		out.EpollWorkers = runtime.GOMAXPROCS(0)
+		// Keep report metadata aligned with Reactor's default, which reserves
+		// one P for the epoll dispatcher. An explicit override wins below.
+		out.EpollWorkers = runtime.GOMAXPROCS(0) - 1
 		if out.EpollWorkers < 1 {
 			out.EpollWorkers = 1
 		}
