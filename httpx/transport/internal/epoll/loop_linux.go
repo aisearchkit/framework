@@ -14,13 +14,11 @@ import (
 	"runtime"
 	"runtime/trace"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/v3danth/gouring"
 	"golang.org/x/sys/unix"
 )
 
@@ -60,15 +58,6 @@ type ReadyHandler func(*Conn) bool
 // pool. Read readiness is coalesced per connection: at most one queued/running
 // handler task exists for a connection, regardless of the number of EPOLLIN
 // notifications received while it is active.
-type uringWriteItem struct {
-	conn   *Conn
-	buf    []byte
-	result int32
-	done   bool
-}
-
-const uringWriteBatchSize = 64
-
 type Loop struct {
 	epfd         int
 	wakefd       int
@@ -99,10 +88,6 @@ type Loop struct {
 	writeBatch   []*Conn
 	wakePending  bool
 	serveError   error
-	writeRing    *gouring.Ring
-	uringEnabled atomic.Bool
-	uringItems   []uringWriteItem
-	uringOrphans [][]byte
 }
 
 // Conn is a socket registered in its Loop. The event dispatcher owns socket
@@ -175,8 +160,7 @@ func New(workers int) (*Loop, error) {
 		queueDepth: queueDepth,
 		accepted:   make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
-		serveDone:  make(chan struct{}),
-		uringItems: make([]uringWriteItem, 0, uringWriteBatchSize),
+		serveDone: make(chan struct{}),
 	}, nil
 }
 
@@ -204,12 +188,6 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	l.lifecycleMu.Lock()
 	l.listener, l.handler, l.ready, l.onAccept = listener, handler, ready, onAccept
 	l.lifecycleMu.Unlock()
-	if err := l.initWriteRing(); err != nil {
-		l.shutdown()
-		close(l.workerQueue)
-		close(l.serveDone)
-		return err
-	}
 	for i := 0; i < l.workers; i++ {
 		l.workersWG.Add(1)
 		go l.worker(l.workerQueue)
@@ -223,41 +201,11 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	// observe l.closed after their current task and leave without draining it.
 	close(l.workerQueue)
 	l.workersWG.Wait()
-	if l.writeRing != nil {
-		_ = l.writeRing.Close()
-		l.writeRing = nil
-		l.uringEnabled.Store(false)
-	}
 	close(l.serveDone)
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF) {
 		return nil
 	}
 	return err
-}
-
-// IOUringEnabled reports whether the loop initialized its optional batched
-// socket-write engine. Auto mode falls back to write(2) when unavailable.
-func (l *Loop) IOUringEnabled() bool { return l.uringEnabled.Load() }
-
-func (l *Loop) initWriteRing() error {
-	mode := strings.ToLower(strings.TrimSpace(os.Getenv("FRAMEWORK_EPOLL_IO_URING")))
-	switch mode {
-	case "", "auto", "on":
-	case "off":
-		return nil
-	default:
-		return fmt.Errorf("epoll: invalid FRAMEWORK_EPOLL_IO_URING mode %q", mode)
-	}
-	ring, err := gouring.New(uringWriteBatchSize)
-	if err != nil {
-		if mode == "on" {
-			return fmt.Errorf("epoll: io_uring was required but unavailable: %w", err)
-		}
-		return nil
-	}
-	l.writeRing = ring
-	l.uringEnabled.Store(true)
-	return nil
 }
 
 func (l *Loop) acceptLoop() {
@@ -978,7 +926,15 @@ func (l *Loop) drainPendingTasks() {
 	l.wakePending = false
 	l.writeMu.Unlock()
 
-	l.writeReadyBatch(writeBatch)
+	for _, c := range writeBatch {
+		c.writeQueued.Store(false)
+		if c.closed.Load() {
+			continue
+		}
+		if err := c.writeReady(); err != nil {
+			_ = c.Close()
+		}
+	}
 	for _, c := range readyBatch {
 		l.dispatchReady(c)
 	}
@@ -996,239 +952,6 @@ func (l *Loop) drainPendingTasks() {
 	// slices under writeMu, so resetting these detached buffers needs no lock.
 	l.readyBatch = readyBatch[:0]
 	l.writeBatch = writeBatch[:0]
-}
-
-func (l *Loop) writeReadyBatch(batch []*Conn) {
-	if l.writeRing == nil {
-		for _, c := range batch {
-			c.writeQueued.Store(false)
-			if c.closed.Load() {
-				continue
-			}
-			if err := c.writeReady(); err != nil {
-				_ = c.Close()
-			}
-		}
-		return
-	}
-
-	for start := 0; start < len(batch); {
-		items := l.uringItems[:0]
-		for start < len(batch) && len(items) < cap(l.uringItems) {
-			c := batch[start]
-			start++
-			c.writeQueued.Store(false)
-			if c.closed.Load() {
-				continue
-			}
-			c.mu.Lock()
-			if c.closed.Load() {
-				c.mu.Unlock()
-				continue
-			}
-			if len(c.writeInFlight) == 0 {
-				if len(c.writeBuf) == 0 {
-					c.mu.Unlock()
-					if err := c.writeReady(); err != nil {
-						_ = c.Close()
-					}
-					continue
-				}
-				c.writeInFlight = c.writeBuf
-				c.writeInFlightOff = 0
-				c.writeBuf = c.writeSpare[:0]
-				c.writeSpare = nil
-			}
-			remaining := c.writeInFlight[c.writeInFlightOff:]
-			if len(remaining) == 0 {
-				c.mu.Unlock()
-				continue
-			}
-			items = append(items, uringWriteItem{conn: c, buf: remaining})
-		}
-		if len(items) == 0 {
-			l.uringItems = items[:0]
-			continue
-		}
-
-		queueErr := error(nil)
-		for i := range items {
-			if err := l.writeRing.Send(items[i].conn.fd, items[i].buf, uint64(i)); err != nil {
-				queueErr = err
-				break
-			}
-		}
-		if queueErr != nil {
-			// No SQEs have been submitted yet. Closing the ring discards the
-			// queued entries safely, so the same buffers can use write(2).
-			_ = l.writeRing.Close()
-			l.writeRing = nil
-			l.uringEnabled.Store(false)
-			for i := range items {
-				items[i].conn.mu.Unlock()
-			}
-			for i := range items {
-				if err := items[i].conn.writeReady(); err != nil {
-					_ = items[i].conn.Close()
-				}
-			}
-			for ; start < len(batch); start++ {
-				c := batch[start]
-				c.writeQueued.Store(false)
-				if !c.closed.Load() {
-					if err := c.writeReady(); err != nil {
-						_ = c.Close()
-					}
-				}
-			}
-			l.uringItems = items[:0]
-			return
-		}
-
-		done := func(tag uint64, result int32) {
-			if tag < uint64(len(items)) {
-				items[tag].result = result
-				items[tag].done = true
-			}
-		}
-		if err := l.writeRing.Submit(uint32(len(items)), done); err != nil {
-			// Submit errors are terminal for this ring: the kernel may still
-			// reference these buffers. Retain them and close their connections
-			// rather than reusing memory or risking a duplicate response.
-			_ = l.writeRing.Close()
-			l.writeRing = nil
-			l.uringEnabled.Store(false)
-			for i := range items {
-				l.uringOrphans = append(l.uringOrphans, items[i].buf)
-				items[i].conn.mu.Unlock()
-				_ = items[i].conn.Close()
-			}
-			for ; start < len(batch); start++ {
-				c := batch[start]
-				c.writeQueued.Store(false)
-				if !c.closed.Load() {
-					if err := c.writeReady(); err != nil {
-						_ = c.Close()
-					}
-				}
-			}
-			l.uringItems = items[:0]
-			return
-		}
-		l.writeRing.Reap(done)
-		allCompleted := true
-		for i := range items {
-			if !items[i].done {
-				allCompleted = false
-				break
-			}
-		}
-		if !allCompleted {
-			_ = l.writeRing.Close()
-			l.writeRing = nil
-			l.uringEnabled.Store(false)
-			for i := range items {
-				l.uringOrphans = append(l.uringOrphans, items[i].buf)
-				items[i].conn.mu.Unlock()
-				_ = items[i].conn.Close()
-			}
-			for ; start < len(batch); start++ {
-				c := batch[start]
-				c.writeQueued.Store(false)
-				if !c.closed.Load() {
-					if err := c.writeReady(); err != nil {
-						_ = c.Close()
-					}
-				}
-			}
-			l.uringItems = items[:0]
-			return
-		}
-		for i := range items {
-			l.finishUringWrite(&items[i])
-		}
-		l.uringItems = items[:0]
-	}
-}
-
-// finishUringWrite applies one completion while the connection lock acquired
-// by writeReadyBatch is still held.
-func (l *Loop) finishUringWrite(item *uringWriteItem) {
-	c := item.conn
-	if c.closed.Load() {
-		c.mu.Unlock()
-		return
-	}
-	result := item.result
-	var writeErr error
-	closeAfterWrite := false
-	if result < 0 {
-		errno := syscall.Errno(-result)
-		if errors.Is(errno, unix.EINTR) {
-			c.loop.queueWrite(c)
-		} else if errors.Is(errno, unix.EAGAIN) || errors.Is(errno, unix.EWOULDBLOCK) {
-			if !c.writeArmed {
-				if err := c.modifyEventsLocked(true); err != nil {
-					writeErr = err
-				} else {
-					c.writeArmed = true
-				}
-			}
-		} else {
-			writeErr = errno
-		}
-	} else if result == 0 {
-		writeErr = io.ErrNoProgress
-	} else {
-		n := int(result)
-		if n > len(item.buf) {
-			writeErr = fmt.Errorf("epoll: io_uring sent %d bytes from a %d-byte buffer", n, len(item.buf))
-		} else {
-			c.writeInFlightOff += n
-			c.writeBytes -= n
-			if c.writeInFlightOff == len(c.writeInFlight) {
-				if cap(c.writeInFlight) <= 64<<10 {
-					c.writeSpare = c.writeInFlight[:0]
-				}
-				c.writeInFlight = nil
-				c.writeInFlightOff = 0
-			}
-			if n < len(item.buf) {
-				if !c.writeArmed {
-					if err := c.modifyEventsLocked(true); err != nil {
-						writeErr = err
-					} else {
-						c.writeArmed = true
-					}
-				}
-			} else if c.writeBytes == 0 && len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 {
-				if c.clearWriteDeadlineAfterDrain {
-					c.writeDeadline = time.Time{}
-					c.clearWriteDeadlineAfterDrain = false
-				}
-				if c.writeTimer != nil {
-					c.writeTimer.Stop()
-					c.writeTimer = nil
-				}
-				if c.writeArmed {
-					if err := c.modifyEventsLocked(false); err != nil {
-						writeErr = err
-					} else {
-						c.writeArmed = false
-					}
-				}
-				closeAfterWrite = c.closeAfterWrite
-			} else {
-				c.loop.queueWrite(c)
-			}
-		}
-	}
-	c.mu.Unlock()
-	if writeErr != nil {
-		_ = c.Close()
-	} else if closeAfterWrite {
-		_ = c.Close()
-	}
 }
 
 func (c *Conn) closePendingOutput() bool {

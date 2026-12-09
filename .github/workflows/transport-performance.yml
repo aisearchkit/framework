@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 45
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_IO_URING: auto
       CONNECTIONS: '512,1024,4096'
       RUNS: '3'
       HOLD: '3s'

@@ -28,7 +28,7 @@ Keep the transport boundary accepting `*fasthttp.Server` and `net.Listener`:
 - On Linux, `transport.Reactor` owns a native `epoll` loop, connection input
   buffers, and a bounded worker scheduler. It does not depend on
   `github.com/cloudwego/netpoll`.
-- The epoll dispatcher owns incremental HTTP/1.x frame readiness. Response sends may use an optional batched io_uring send ring; restricted or unsupported environments fall back to the epoll write path. Its socket
+- The epoll dispatcher owns incremental HTTP/1.x frame readiness. Its socket
   input uses a circular buffer to avoid repeated unread-byte compaction; when
   the ring wraps, it linearizes only at the existing contiguous parser boundary.
   This removes one class of buffer movement but is not end-to-end zero-copy. It buffers
