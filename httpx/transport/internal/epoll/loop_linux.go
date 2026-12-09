@@ -88,6 +88,8 @@ type Loop struct {
 	writeMu      sync.Mutex
 	readyPending []*Conn
 	readyBatch   []*Conn
+	writePending []*Conn
+	writeBatch   []*Conn
 	wakePending  bool
 	serveError   error
 }
@@ -117,6 +119,7 @@ type Conn struct {
 	writeTimer                   *time.Timer
 	clearWriteDeadlineAfterDrain bool
 	writeArmed                   bool
+	writeQueued                  atomic.Bool
 	registered                   bool
 	closeAfterWrite              bool
 	closed                       atomic.Bool
@@ -775,15 +778,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeBytes += total
 	c.armWriteTimerLocked()
-	if !c.writeArmed {
-		armRegion := startTraceRegion("epoll.output.epoll-ctl-mod")
-		if err := c.modifyEventsLocked(true); err != nil {
-			endTraceRegion(armRegion)
-			return 0, err
-		}
-		endTraceRegion(armRegion)
-		c.writeArmed = true
-	}
+	// Wake the dispatcher through the loop's coalesced eventfd path. Only
+	// arm EPOLLOUT if the socket actually applies backpressure (EAGAIN).
+	c.loop.queueWrite(c)
 	return total, nil
 }
 
@@ -1002,10 +999,31 @@ func (l *Loop) queueReady(c *Conn) {
 	l.wakePending = true
 	l.writeMu.Unlock()
 	if signal {
-		var one [8]byte
-		one[0] = 1
-		_, _ = unix.Write(l.wakefd, one[:])
+		l.wakeDispatcher()
 	}
+}
+
+// queueWrite coalesces pending output notifications per connection. Normal
+// writes use the existing eventfd wakeup; EPOLLOUT is reserved for sockets
+// that returned EAGAIN and therefore need kernel-driven retry notification.
+func (l *Loop) queueWrite(c *Conn) {
+	if c == nil || c.closed.Load() || !c.writeQueued.CompareAndSwap(false, true) {
+		return
+	}
+	l.writeMu.Lock()
+	l.writePending = append(l.writePending, c)
+	signal := !l.wakePending
+	l.wakePending = true
+	l.writeMu.Unlock()
+	if signal {
+		l.wakeDispatcher()
+	}
+}
+
+func (l *Loop) wakeDispatcher() {
+	var one [8]byte
+	one[0] = 1
+	_, _ = unix.Write(l.wakefd, one[:])
 }
 
 func (l *Loop) dispatchReady(c *Conn) {
@@ -1034,8 +1052,24 @@ func (l *Loop) drainPendingTasks() {
 	}
 	l.readyPending = l.readyPending[:0]
 	l.readyBatch = readyBatch
+	writeBatch := l.writeBatch[:0]
+	writeBatch = append(writeBatch, l.writePending...)
+	for i := range l.writePending {
+		l.writePending[i] = nil
+	}
+	l.writePending = l.writePending[:0]
+	l.writeBatch = writeBatch
 	l.wakePending = false
 	l.writeMu.Unlock()
+	for _, c := range writeBatch {
+		c.writeQueued.Store(false)
+		if c.closed.Load() {
+			continue
+		}
+		if err := c.writeReady(); err != nil {
+			_ = c.Close()
+		}
+	}
 	for _, c := range readyBatch {
 		l.dispatchReady(c)
 	}
@@ -1044,6 +1078,10 @@ func (l *Loop) drainPendingTasks() {
 		l.readyBatch[i] = nil
 	}
 	l.readyBatch = l.readyBatch[:0]
+	for i := range l.writeBatch {
+		l.writeBatch[i] = nil
+	}
+	l.writeBatch = l.writeBatch[:0]
 	l.writeMu.Unlock()
 }
 
