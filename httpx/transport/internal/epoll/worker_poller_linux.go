@@ -6,15 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// workerPoller owns an independent epoll instance. Its event-loop goroutine
-// is also the connection worker, so readiness, protocol handling and writes
-// stay on one owner without a per-request task-channel handoff.
+// workerPoller owns an independent epoll instance and a shard-local task
+// queue. Its workers own complete connection turns; readiness and deferred
+// writes are handed only within the same shard.
 type workerPoller struct {
 	loop       *Loop
 	epfd       int
@@ -22,6 +23,7 @@ type workerPoller struct {
 	accepted   chan net.Conn
 	tasks      chan *Conn
 	workersWG  sync.WaitGroup
+	workers    int
 	connsMu    sync.RWMutex
 	conns      map[int]*Conn
 	writeMu    sync.Mutex
@@ -56,8 +58,13 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 }
 
 func (l *Loop) serveWorkerPollers() error {
-	pollers := make([]*workerPoller, 0, l.workers)
-	for i := 0; i < l.workers; i++ {
+	pollerCount := min(l.workers, runtime.GOMAXPROCS(0))
+	if pollerCount < 1 {
+		pollerCount = 1
+	}
+	workersPerPoller := (l.workers + pollerCount - 1) / pollerCount
+	pollers := make([]*workerPoller, 0, pollerCount)
+	for i := 0; i < pollerCount; i++ {
 		poller, err := newWorkerPoller(l, l.queueDepth*8)
 		if err != nil {
 			for _, created := range pollers {
@@ -68,6 +75,7 @@ func (l *Loop) serveWorkerPollers() error {
 			close(l.serveDone)
 			return err
 		}
+		poller.workers = workersPerPoller
 		pollers = append(pollers, poller)
 	}
 	l.workerPollers = pollers
@@ -84,8 +92,10 @@ func (l *Loop) serveWorkerPollers() error {
 	pollerErrors := make(chan error, len(pollers))
 	var pollersWG sync.WaitGroup
 	for _, poller := range pollers {
-		poller.workersWG.Add(1)
-		go poller.worker()
+		for i := 0; i < poller.workers; i++ {
+			poller.workersWG.Add(1)
+			go poller.worker()
+		}
 		pollersWG.Add(1)
 		go func(p *workerPoller) {
 			defer pollersWG.Done()
