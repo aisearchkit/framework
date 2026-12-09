@@ -59,57 +59,62 @@ type ReadyHandler func(*Conn) bool
 // connection to one of several independent epoll loops that execute its I/O
 // and handler inline without a per-request dispatcher handoff.
 type Loop struct {
-	epfd              int
-	wakefd            int
-	lifecycleMu       sync.RWMutex
-	listener          net.Listener
-	handler           Handler
-	ready             ReadyHandler
-	onAccept          func(*Conn) error
-	workers           int
-	workerOwnedIO     bool
-	workerPollerMode  bool
-	workerPollers     []*workerPoller
-	nextWorkerPoller  atomic.Uint64
-	workerQueue       chan *Conn
-	queueDepth        int
-	pendingMu         sync.Mutex
-	pending           []*Conn
-	pendingHead       int
-	pendingCount      atomic.Int64
-	accepted          chan net.Conn
-	connsMu           sync.RWMutex
-	conns             map[int]*Conn
-	closed            atomic.Bool
-	stopCh            chan struct{}
-	serveDone         chan struct{}
-	workersWG         sync.WaitGroup
-	acceptWG          sync.WaitGroup
-	closeOnce         sync.Once
-	writeMu           sync.Mutex
-	readyPending      []*Conn
-	readyBatch        []*Conn
-	writePending      []*Conn
-	writeBatch        []*Conn
-	wakePending       bool
-	serveError        error
-	waitCalls         atomic.Uint64
-	waitEvents        atomic.Uint64
-	emptyWaits        atomic.Uint64
-	maxBatch          atomic.Uint64
-	tasksScheduled    atomic.Uint64
-	coalescedEdges    atomic.Uint64
-	statsEnabled      bool
-	readCalls         atomic.Uint64
-	readBytes         atomic.Uint64
-	writeCalls        atomic.Uint64
-	writeBytes        atomic.Uint64
-	writeShort        atomic.Uint64
-	writeEAGAIN       atomic.Uint64
-	directWriteCalls  atomic.Uint64
-	directWriteShort  atomic.Uint64
-	directWriteEAGAIN atomic.Uint64
-	epollCtlCalls     atomic.Uint64
+	epfd               int
+	wakefd             int
+	lifecycleMu        sync.RWMutex
+	listener           net.Listener
+	handler            Handler
+	ready              ReadyHandler
+	onAccept           func(*Conn) error
+	workers            int
+	workerOwnedIO      bool
+	workerPollerMode   bool
+	workerPollers      []*workerPoller
+	nextWorkerPoller   atomic.Uint64
+	nextWorkerShard    atomic.Uint64
+	workerQueue        chan *Conn
+	workerQueues       []chan *Conn
+	workerPending      [][]*Conn
+	workerPendingHead  []int
+	workerPendingCount []atomic.Int64
+	queueDepth         int
+	pendingMu          sync.Mutex
+	pending            []*Conn
+	pendingHead        int
+	pendingCount       atomic.Int64
+	accepted           chan net.Conn
+	connsMu            sync.RWMutex
+	conns              map[int]*Conn
+	closed             atomic.Bool
+	stopCh             chan struct{}
+	serveDone          chan struct{}
+	workersWG          sync.WaitGroup
+	acceptWG           sync.WaitGroup
+	closeOnce          sync.Once
+	writeMu            sync.Mutex
+	readyPending       []*Conn
+	readyBatch         []*Conn
+	writePending       []*Conn
+	writeBatch         []*Conn
+	wakePending        bool
+	serveError         error
+	waitCalls          atomic.Uint64
+	waitEvents         atomic.Uint64
+	emptyWaits         atomic.Uint64
+	maxBatch           atomic.Uint64
+	tasksScheduled     atomic.Uint64
+	coalescedEdges     atomic.Uint64
+	statsEnabled       bool
+	readCalls          atomic.Uint64
+	readBytes          atomic.Uint64
+	writeCalls         atomic.Uint64
+	writeBytes         atomic.Uint64
+	writeShort         atomic.Uint64
+	writeEAGAIN        atomic.Uint64
+	directWriteCalls   atomic.Uint64
+	directWriteShort   atomic.Uint64
+	directWriteEAGAIN  atomic.Uint64
+	epollCtlCalls      atomic.Uint64
 }
 
 // Conn is a socket registered in its Loop. Depending on the selected mode,
@@ -153,6 +158,7 @@ type Conn struct {
 	closed                       atomic.Bool
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
+	workerShard                  int
 	wake                         chan struct{}
 	userData                     any
 	traceContext                 atomic.Pointer[connTraceContext]
@@ -229,18 +235,37 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 	if l.workerPollerMode {
 		return l.serveWorkerPollers()
 	}
-	for i := 0; i < l.workers; i++ {
-		l.workersWG.Add(1)
-		go l.worker(l.workerQueue)
+	if l.workerOwnedIO {
+		l.workerQueues = make([]chan *Conn, l.workers)
+		l.workerPending = make([][]*Conn, l.workers)
+		l.workerPendingHead = make([]int, l.workers)
+		l.workerPendingCount = make([]atomic.Int64, l.workers)
+		capacity := max(1, l.queueDepth*8)
+		for i := range l.workerQueues {
+			l.workerQueues[i] = make(chan *Conn, capacity)
+			l.workersWG.Add(1)
+			go l.worker(l.workerQueues[i])
+		}
+	} else {
+		for i := 0; i < l.workers; i++ {
+			l.workersWG.Add(1)
+			go l.worker(l.workerQueue)
+		}
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
 	err := l.dispatch()
 	l.shutdown()
 	l.acceptWG.Wait()
-	// Closing the single shared queue wakes idle workers. Busy workers
-	// observe l.closed after their current task and leave without draining it.
-	close(l.workerQueue)
+	// Closing worker queues wakes idle workers. Busy workers observe l.closed
+	// after their current connection turn and leave without draining backlogs.
+	if l.workerOwnedIO {
+		for _, queue := range l.workerQueues {
+			close(queue)
+		}
+	} else {
+		close(l.workerQueue)
+	}
 	l.workersWG.Wait()
 	close(l.serveDone)
 	l.reportStats()
@@ -395,6 +420,9 @@ func (l *Loop) registerAccepted() {
 				continue
 			}
 			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			if l.workerOwnedIO && len(l.workerQueues) > 0 {
+				c.workerShard = int((l.nextWorkerShard.Add(1) - 1) % uint64(len(l.workerQueues)))
+			}
 			c.cond = sync.NewCond(&c.mu)
 			events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
 			if l.workerOwnedIO {
@@ -555,8 +583,6 @@ func (l *Loop) schedule(c *Conn) {
 	if c.closed.Load() || l.closed.Load() {
 		return
 	}
-	// One task owns the connection at a time. In worker-owned ET mode, an
-	// additional edge is remembered and consumed by that owner before release.
 	if !c.scheduled.CompareAndSwap(false, true) {
 		if l.workerOwnedIO {
 			l.coalescedEdges.Add(1)
@@ -566,6 +592,28 @@ func (l *Loop) schedule(c *Conn) {
 	}
 	l.tasksScheduled.Add(1)
 	traceCtx := c.currentTraceContext()
+	if l.workerOwnedIO && len(l.workerQueues) > 0 {
+		shard := c.workerShard
+		if l.workerPendingCount[shard].Load() == 0 {
+			select {
+			case l.workerQueues[shard] <- c:
+				if traceCtx != nil {
+					trace.Log(traceCtx, "epoll.queue", "owner-shard-enqueued")
+				}
+				return
+			default:
+			}
+		}
+		l.pendingMu.Lock()
+		l.workerPending[shard] = append(l.workerPending[shard], c)
+		l.workerPendingCount[shard].Add(1)
+		l.pendingCount.Add(1)
+		l.pendingMu.Unlock()
+		if traceCtx != nil {
+			trace.Log(traceCtx, "epoll.queue", "owner-shard-overflow")
+		}
+		return
+	}
 	if l.pendingCount.Load() == 0 {
 		select {
 		case l.workerQueue <- c:
@@ -599,6 +647,9 @@ func (l *Loop) worker(queue <-chan *Conn) {
 			return
 		}
 		l.processWorkerConn(first)
+		if l.workerOwnedIO && l.pendingCount.Load() > 0 {
+			l.promotePending()
+		}
 	}
 }
 
@@ -706,9 +757,6 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 		}
 		break
 	}
-	if c.poller == nil {
-		l.promotePending()
-	}
 }
 
 func (l *Loop) promotePending() {
@@ -718,6 +766,43 @@ func (l *Loop) promotePending() {
 	l.pendingMu.Lock()
 	defer l.pendingMu.Unlock()
 	if l.closed.Load() {
+		return
+	}
+	if l.workerOwnedIO && len(l.workerQueues) > 0 {
+		for shard, pending := range l.workerPending {
+			head := l.workerPendingHead[shard]
+			for head < len(pending) {
+				c := pending[head]
+				if c == nil || c.closed.Load() {
+					pending[head] = nil
+					head++
+					l.workerPendingCount[shard].Add(-1)
+					l.pendingCount.Add(-1)
+					continue
+				}
+				queued := false
+				select {
+				case l.workerQueues[shard] <- c:
+					queued = true
+				default:
+				}
+				if !queued {
+					break
+				}
+				pending[head] = nil
+				head++
+				l.workerPendingCount[shard].Add(-1)
+				l.pendingCount.Add(-1)
+			}
+			l.workerPendingHead[shard] = head
+			if head == len(pending) {
+				l.workerPending[shard] = pending[:0]
+				l.workerPendingHead[shard] = 0
+			} else if head > 1024 && head*2 >= len(pending) {
+				l.workerPending[shard] = append(pending[:0], pending[head:]...)
+				l.workerPendingHead[shard] = 0
+			}
+		}
 		return
 	}
 	for l.pendingHead < len(l.pending) {
