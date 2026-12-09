@@ -633,3 +633,68 @@ func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWorkerPollerHandlesFragmentedRequestAndResponse(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{10})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			delete(partial, c)
+			mu.Unlock()
+			if i := bytes.IndexByte(line, 10); i >= 0 {
+				line = line[:i]
+			}
+			_, err := c.Write(bytes.ToUpper(line))
+			return err
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	first := "hel" + strings.Repeat("x", 8<<10)
+	if _, err := io.WriteString(conn, first); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := io.WriteString(conn, "lo\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	want := strings.ToUpper(first + "lo")
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("response length = %d, want %d", len(got), len(want))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}

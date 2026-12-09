@@ -75,27 +75,28 @@ type latencyResult struct {
 }
 
 type report struct {
-	Backend         string        `json:"backend"`
-	GoVersion       string        `json:"go_version"`
-	GOOS            string        `json:"goos"`
-	GOARCH          string        `json:"goarch"`
-	NumCPU          int           `json:"num_cpu"`
-	GOMAXPROCS      int           `json:"gomaxprocs"`
-	CPUModel        string        `json:"cpu_model"`
-	UploadSizeBytes int           `json:"upload_size_bytes"`
-	EpollWorkers    int           `json:"epoll_workers,omitempty"`
-	EpollWorkerIO   bool          `json:"epoll_worker_io"`
-	TLS             bool          `json:"tls"`
-	Idle            []snapshot    `json:"idle_snapshots"`
-	HoldSeconds     float64       `json:"hold_seconds"`
-	ChurnCycles     int           `json:"churn_cycles"`
-	ChurnDuration   float64       `json:"churn_duration_seconds"`
-	Latency         latencyResult `json:"latency"`
-	TLSLatency      latencyResult `json:"tls_latency"`
-	Streaming       latencyResult `json:"concurrent_streaming_upload"`
-	BufferedUpload  latencyResult `json:"buffered_upload"`
-	TLSStreaming    latencyResult `json:"tls_concurrent_streaming_upload"`
-	Notes           []string      `json:"notes"`
+	Backend           string        `json:"backend"`
+	GoVersion         string        `json:"go_version"`
+	GOOS              string        `json:"goos"`
+	GOARCH            string        `json:"goarch"`
+	NumCPU            int           `json:"num_cpu"`
+	GOMAXPROCS        int           `json:"gomaxprocs"`
+	CPUModel          string        `json:"cpu_model"`
+	UploadSizeBytes   int           `json:"upload_size_bytes"`
+	EpollWorkers      int           `json:"epoll_workers,omitempty"`
+	EpollWorkerIO     bool          `json:"epoll_worker_io"`
+	EpollWorkerPoller bool          `json:"epoll_worker_poller"`
+	TLS               bool          `json:"tls"`
+	Idle              []snapshot    `json:"idle_snapshots"`
+	HoldSeconds       float64       `json:"hold_seconds"`
+	ChurnCycles       int           `json:"churn_cycles"`
+	ChurnDuration     float64       `json:"churn_duration_seconds"`
+	Latency           latencyResult `json:"latency"`
+	TLSLatency        latencyResult `json:"tls_latency"`
+	Streaming         latencyResult `json:"concurrent_streaming_upload"`
+	BufferedUpload    latencyResult `json:"buffered_upload"`
+	TLSStreaming      latencyResult `json:"tls_concurrent_streaming_upload"`
+	Notes             []string      `json:"notes"`
 }
 
 func main() {
@@ -175,6 +176,7 @@ func run(cfg config) (report, error) {
 			out.EpollWorkers = 64
 		}
 		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
+		out.EpollWorkerPoller = os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
 		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 				out.EpollWorkers = value
@@ -185,7 +187,7 @@ func run(cfg config) (report, error) {
 		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
 		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
 		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
-		"epoll_worker_io records whether the benchmark actually enabled EPOLLONESHOT worker-owned socket I/O; compare this field before attributing results to that architecture.",
+		"epoll_worker_io records whether worker-owned socket I/O is enabled; epoll_worker_poller records whether each worker owns an independent epoll instance.",
 		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
 	}
 	addr, shutdown, err := startServer(cfg.backend, false, false)
