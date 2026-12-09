@@ -114,6 +114,7 @@ type Conn struct {
 	writeInFlightOff             int
 	writeSpare                   []byte // reusable buffer returned after in-flight drain
 	writeBytes                   int
+	writePending                 atomic.Bool
 	writeDeadline                time.Time
 	writeDeadlineActive          atomic.Bool
 	writeTimer                   *time.Timer
@@ -403,8 +404,60 @@ func (l *Loop) readReady(c *Conn) error {
 	}
 }
 
+// readReadyWorkerOwned drains a one-shot connection while holding its state
+// lock once, rather than reacquiring it for every successful read syscall.
+// The socket is nonblocking and EPOLLONESHOT excludes another I/O owner; Close
+// and deadline callbacks may wait briefly for this bounded drain.
+func (l *Loop) readReadyWorkerOwned(c *Conn) error {
+	region := startTraceRegion("epoll.socket-read")
+	defer endTraceRegion(region)
+	c.mu.Lock()
+	readAny := false
+	for {
+		if len(c.input.data) == 0 && cap(c.spare) > 0 {
+			c.input = newByteRing(c.spare)
+			c.spare = nil
+		}
+		free := c.input.writable()
+		readRegion := startTraceRegion("epoll.read-buffer.syscall")
+		n, err := unix.Read(c.fd, free)
+		endTraceRegion(readRegion)
+		if n > 0 {
+			c.input.commitWrite(n)
+			readAny = true
+		}
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				if readAny && c.readWaiters.Load() > 0 {
+					c.cond.Broadcast()
+				}
+				c.mu.Unlock()
+				return nil
+			}
+			c.mu.Unlock()
+			return err
+		}
+		if n == 0 {
+			if readAny && c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			return io.EOF
+		}
+	}
+}
+
 func (l *Loop) schedule(c *Conn) {
-	if c.closed.Load() || l.closed.Load() || !c.scheduled.CompareAndSwap(false, true) {
+	if c.closed.Load() || l.closed.Load() {
+		return
+	}
+	// EPOLLONESHOT leaves the descriptor disabled until its worker rearms it,
+	// so the dispatcher is the only producer of a task for this connection.
+	// Avoid a redundant per-request CAS on this path.
+	if !l.workerOwnedIO && !c.scheduled.CompareAndSwap(false, true) {
 		return
 	}
 	traceCtx := c.currentTraceContext()
@@ -503,7 +556,7 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 	// all currently available bytes before framing the request: processing a
 	// large body one 4 KiB read per rearm would add a worker dispatch and an
 	// EPOLL_CTL_MOD for every fragment. One EAGAIN terminates the batch.
-	if err := l.readReady(c); err != nil {
+	if err := l.readReadyWorkerOwned(c); err != nil {
 		if errors.Is(err, io.EOF) {
 			c.markReadClosed()
 			c.setReadError(io.EOF)
@@ -529,14 +582,13 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 			return
 		}
 	}
-	if !c.closed.Load() {
+	if !c.closed.Load() && c.writePending.Load() {
 		if err := c.writeReady(); err != nil {
 			_ = c.Close()
 			return
 		}
 	}
 	if !c.closed.Load() {
-		c.scheduled.Store(false)
 		c.rearmWorkerOwned()
 	}
 	l.promotePending()
@@ -871,6 +923,7 @@ func (c *Conn) writeReady() error {
 		}
 		if len(c.writeInFlight) == 0 {
 			if len(c.writeBuf) == 0 {
+				c.writePending.Store(false)
 				closeAfterWrite := c.closeAfterWrite && c.writeBytes == 0
 				if c.writeBytes == 0 {
 					if c.clearWriteDeadlineAfterDrain {
@@ -974,6 +1027,7 @@ func (c *Conn) writeReady() error {
 		// of unlocking and immediately reacquiring it just to discover an empty
 		// queue and remove EPOLLOUT interest.
 		if len(c.writeInFlight) == 0 && len(c.writeBuf) == 0 && c.writeBytes == 0 {
+			c.writePending.Store(false)
 			closeAfterWrite := c.closeAfterWrite
 			if c.clearWriteDeadlineAfterDrain {
 				c.writeDeadline = time.Time{}
@@ -1229,6 +1283,7 @@ func (c *Conn) Close() error {
 	c.writeInFlightOff = 0
 	c.writeSpare = nil
 	c.writeBytes = 0
+	c.writePending.Store(false)
 	callback := c.onClose
 	c.onClose = nil
 	c.cond.Broadcast()
