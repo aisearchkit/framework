@@ -698,3 +698,91 @@ func TestWorkerPollerHandlesFragmentedRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWorkerPollerKeepsPollingWhileHandlerRuns(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{'\n'})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			index := bytes.IndexByte(line, '\n')
+			if index < 0 {
+				mu.Unlock()
+				return errors.New("incomplete line dispatched")
+			}
+			request := append([]byte(nil), line[:index]...)
+			partial[c] = append(partial[c][:0], line[index+1:]...)
+			mu.Unlock()
+			if bytes.Equal(request, []byte("first")) {
+				close(started)
+				<-release
+			}
+			response := append(bytes.ToUpper(request), '\n')
+			_, err := c.Write(response)
+			return err
+		})
+	}()
+	first, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if _, err := io.WriteString(first, "first\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	second, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := io.WriteString(second, "second\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response := make([]byte, len("SECOND\n"))
+	if _, err := io.ReadFull(second, response); err != nil {
+		t.Fatalf("second connection stalled behind first handler: %v", err)
+	}
+	if string(response) != "SECOND\n" {
+		t.Fatalf("response = %q", response)
+	}
+	close(release)
+	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	firstResponse := make([]byte, len("FIRST\n"))
+	if _, err := io.ReadFull(first, firstResponse); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -129,6 +129,8 @@ type Conn struct {
 	registered                   bool
 	closeAfterWrite              bool
 	closeAfterWritePending       atomic.Bool
+	pollerBusy                   atomic.Bool
+	pollerPending                atomic.Bool
 	closed                       atomic.Bool
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
