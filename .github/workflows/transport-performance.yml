@@ -25,6 +25,9 @@ jobs:
     timeout-minutes: 45
     env:
       GOMAXPROCS: '2'
+      # Reserve one P for the epoll dispatcher; compare one request worker
+      # under the constrained two-P CI profile before changing the default.
+      FRAMEWORK_EPOLL_WORKERS: '1'
       CONNECTIONS: '512,1024,4096'
       RUNS: '3'
       HOLD: '3s'
