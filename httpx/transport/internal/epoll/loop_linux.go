@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	defaultReadBuffer   = 4 << 10
-	maxQueuedWriteBytes = 16 << 20
+	defaultReadBuffer      = 4 << 10
+	nativeDirectWriteLimit = 4 << 10
+	maxQueuedWriteBytes    = 16 << 20
 )
 
 func startTraceRegion(name string) *trace.Region {
@@ -692,8 +693,9 @@ func (c *Conn) appendBuffered(dst []byte) []byte {
 	return dst
 }
 
-// Write copies p into the connection's bounded output queue. The epoll
-// dispatcher drains it on EPOLLOUT; callers never wait for peer read progress.
+// Write attempts one small nonblocking socket write when no older output is
+// pending. Responses that fit are completed without an eventfd round trip;
+// backpressured or larger writes use the bounded dispatcher-owned output queue.
 func (c *Conn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -714,6 +716,52 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if total > maxQueuedWriteBytes-c.writeBytes {
 		return 0, errors.New("epoll: output queue limit exceeded")
 	}
+
+	// Small responses are usually accepted by the socket in one syscall. Do
+	// that write while holding the connection lock so it cannot overtake an
+	// older queued response or race the dispatcher. Unlike the earlier direct
+	// write experiment, EPOLLOUT is armed only after actual EAGAIN, and large
+	// payloads stay on the dispatcher queue.
+	if total <= nativeDirectWriteLimit && c.writeBytes == 0 &&
+		len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 && !c.writeArmed {
+		remaining := p
+		for len(remaining) > 0 {
+			writeRegion := startTraceRegion("epoll.output.small-direct-write")
+			n, err := unix.Write(c.fd, remaining)
+			endTraceRegion(writeRegion)
+			if n > 0 {
+				remaining = remaining[n:]
+			}
+			if err != nil {
+				if errors.Is(err, unix.EINTR) {
+					continue
+				}
+				if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
+					return total - len(remaining), err
+				}
+				break
+			}
+			if n == 0 {
+				return total - len(remaining), io.ErrNoProgress
+			}
+		}
+		if len(remaining) == 0 {
+			return total, nil
+		}
+		c.writeInFlight = append(c.writeSpare[:0], remaining...)
+		c.writeSpare = nil
+		c.writeBytes = len(remaining)
+		c.armWriteTimerLocked()
+		if err := c.modifyEventsLocked(true); err != nil {
+			return total, err
+		}
+		c.writeArmed = true
+		if traceCtx != nil {
+			trace.Logf(traceCtx, "epoll.output", "direct-write-backpressure=%d", len(remaining))
+		}
+		return total, nil
+	}
+
 	appendRegion := startTraceRegion("epoll.output.append-copy")
 	c.writeBuf = append(c.writeBuf, p...)
 	endTraceRegion(appendRegion)
@@ -722,8 +770,8 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeBytes += total
 	c.armWriteTimerLocked()
-	// Wake the dispatcher through the loop's coalesced eventfd path. Only
-	// arm EPOLLOUT if the socket actually applies backpressure (EAGAIN).
+	// Wake the dispatcher through the coalesced eventfd path. EPOLLOUT is
+	// reserved for sockets that have demonstrated kernel backpressure.
 	c.loop.queueWrite(c)
 	return total, nil
 }
