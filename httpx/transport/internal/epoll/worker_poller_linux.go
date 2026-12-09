@@ -110,6 +110,8 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 	l.shutdown()
 	l.acceptWG.Wait()
+	// Wake shared workers blocked on the global queue before waiting for them.
+	close(l.workerQueue)
 	l.workersWG.Wait()
 	close(l.serveDone)
 	if errors.Is(serveErr, net.ErrClosed) || errors.Is(serveErr, syscall.EBADF) {
