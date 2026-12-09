@@ -28,8 +28,6 @@ jobs:
         connections: [512, 1024, 4096]
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKER_IO: '1'
-      FRAMEWORK_EPOLL_WORKERS: '4'
       CONNECTIONS: ${{ matrix.connections }}
       RUNS: '3'
       HOLD: '3s'
@@ -60,7 +58,8 @@ jobs:
             echo "uname=$(uname -a)"
             echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
             echo "gomaxprocs=$GOMAXPROCS"
-            echo "epoll_workers=$FRAMEWORK_EPOLL_WORKERS"
+            echo "epoll_worker_io=${FRAMEWORK_EPOLL_WORKER_IO:-0}"
+            echo "epoll_workers=${FRAMEWORK_EPOLL_WORKERS:-default}"
           } | tee "$OUT_DIR/environment.txt"
       - name: Run isolated Standard/Reactor comparison
         run: ./scripts/transport-stress.sh
@@ -79,8 +78,6 @@ jobs:
     timeout-minutes: 30
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKER_IO: '1'
-      FRAMEWORK_EPOLL_WORKERS: '4'
       PARALLELISM: '32'
     steps:
       - name: Checkout source
