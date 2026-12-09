@@ -129,8 +129,6 @@ type Conn struct {
 	registered                   bool
 	closeAfterWrite              bool
 	closeAfterWritePending       atomic.Bool
-	pollerBusy                   atomic.Bool
-	pollerPending                atomic.Bool
 	closed                       atomic.Bool
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
@@ -630,11 +628,20 @@ func (c *Conn) rearmWorkerOwned() {
 	if c.closed.Load() || !c.registered {
 		return
 	}
+	if c.poller != nil {
+		// Publish the idle task state while the connection lock excludes a
+		// concurrent Write; rearming afterwards cannot lose a new readiness edge.
+		c.scheduled.Store(false)
+	}
 	events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLONESHOT)
 	if c.writeArmed {
 		events |= unix.EPOLLOUT
 	}
-	if err := unix.EpollCtl(c.loop.epfd, unix.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
+	epfd := c.loop.epfd
+	if c.poller != nil {
+		epfd = c.poller.epfd
+	}
+	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{Events: events, Fd: int32(c.fd)}); err != nil {
 		go c.Close()
 	}
 }
@@ -878,9 +885,7 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 	if !c.closeAfterWrite {
 		events = unix.EPOLLIN | unix.EPOLLRDHUP
 	}
-	if c.poller != nil {
-		events |= unix.EPOLLET
-	} else if c.loop.workerOwnedIO {
+	if c.poller != nil || c.loop.workerOwnedIO {
 		events |= unix.EPOLLONESHOT
 	}
 	if writable {
@@ -978,7 +983,7 @@ func (c *Conn) writeReady() error {
 						c.writeTimer = nil
 					}
 					if c.writeArmed {
-						if c.poller != nil || !c.loop.workerOwnedIO || !c.workerActive.Load() {
+						if !c.loop.workerOwnedIO || !c.workerActive.Load() {
 							if err := c.modifyEventsLocked(false); err != nil {
 								endTraceRegion(lockHold)
 								c.mu.Unlock()
@@ -1041,7 +1046,7 @@ func (c *Conn) writeReady() error {
 					trace.Log(traceCtx, "epoll.output", "write-eagain")
 				}
 				if !c.writeArmed {
-					if c.poller != nil || !c.loop.workerOwnedIO || !c.workerActive.Load() {
+					if !c.loop.workerOwnedIO || !c.workerActive.Load() {
 						if armErr := c.modifyEventsLocked(true); armErr != nil {
 							endTraceRegion(lockHold)
 							c.mu.Unlock()
@@ -1081,7 +1086,7 @@ func (c *Conn) writeReady() error {
 				c.writeTimer = nil
 			}
 			if c.writeArmed {
-				if c.poller != nil || !c.loop.workerOwnedIO || !c.workerActive.Load() {
+				if !c.loop.workerOwnedIO || !c.workerActive.Load() {
 					if err := c.modifyEventsLocked(false); err != nil {
 						endTraceRegion(lockHold)
 						c.mu.Unlock()

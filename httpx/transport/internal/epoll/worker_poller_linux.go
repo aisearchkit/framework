@@ -8,33 +8,29 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// workerPoller owns an independent epoll instance. Connections assigned to it
-// are read, processed and written by its event-loop goroutine; request events
-// never pass through the shared dispatcher or worker task queue.
-type pollerTaskResult struct {
-	conn *Conn
-	err  error
-}
-
+// workerPoller owns an independent epoll instance and a local bounded worker
+// queue. Its dispatcher only transfers one-shot readiness; the selected worker
+// owns the complete nonblocking read/handler/write/rearm cycle for that turn.
 type workerPoller struct {
-	loop       *Loop
-	epfd       int
-	wakefd     int
-	accepted   chan net.Conn
-	connsMu    sync.RWMutex
-	conns      map[int]*Conn
-	writeMu    sync.Mutex
-	writeQueue []*Conn
-	writeBatch []*Conn
-	wakeQueued bool
-	tasks      chan *Conn
-	completed  chan pollerTaskResult
-	pending    []*Conn
+	loop         *Loop
+	epfd         int
+	wakefd       int
+	accepted     chan net.Conn
+	connsMu      sync.RWMutex
+	conns        map[int]*Conn
+	writeMu      sync.Mutex
+	writeQueue   []*Conn
+	writeBatch   []*Conn
+	wakeQueued   bool
+	tasks        chan *Conn
+	pending      []*Conn
+	pendingCount atomic.Int64
 }
 
 func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
@@ -59,7 +55,6 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
 		tasks:      make(chan *Conn, queueSize),
-		completed:  make(chan pollerTaskResult, queueSize),
 		pending:    make([]*Conn, 0, queueSize),
 	}, nil
 }
@@ -149,7 +144,6 @@ func (p *workerPoller) run() error {
 				p.drainWake()
 				p.registerAccepted()
 				p.drainPendingWrites()
-				p.drainCompleted()
 				p.promotePending()
 				continue
 			}
@@ -159,26 +153,10 @@ func (p *workerPoller) run() error {
 			if conn == nil || conn.closed.Load() {
 				continue
 			}
-			readyEvents := events[i].Events
-			if readyEvents&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
-				conn.setReadError(net.ErrClosed)
-				_ = conn.Close()
+			if !conn.scheduled.CompareAndSwap(false, true) {
 				continue
 			}
-			if readyEvents&unix.EPOLLOUT != 0 {
-				conn.workerActive.Store(true)
-				err := conn.writeReady()
-				conn.workerActive.Store(false)
-				if err != nil {
-					_ = conn.Close()
-					continue
-				}
-			}
-			if readyEvents&(unix.EPOLLIN|unix.EPOLLRDHUP) != 0 {
-				if err := p.readAndSchedule(conn); err != nil {
-					_ = conn.Close()
-				}
-			}
+			p.enqueue(conn)
 		}
 	}
 	return nil
@@ -211,7 +189,7 @@ func (p *workerPoller) registerAccepted() {
 			}
 			conn := &Conn{loop: p.loop, poller: p, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
 			conn.cond = sync.NewCond(&conn.mu)
-			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: int32(fd)}
+			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLONESHOT, Fd: int32(fd)}
 			if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, event); err != nil {
 				_ = nc.Close()
 				continue
@@ -246,45 +224,13 @@ func (p *workerPoller) registerAccepted() {
 	}
 }
 
-func (p *workerPoller) readAndSchedule(conn *Conn) error {
-	if conn.closed.Load() || conn.pollerBusy.Load() {
-		return nil
-	}
-	if err := p.loop.readReadyWorkerOwned(conn); err != nil {
-		if errors.Is(err, io.EOF) {
-			conn.markReadClosed()
-			conn.setReadError(io.EOF)
-		} else {
-			conn.setReadError(err)
-			return err
-		}
-	}
-	return p.scheduleIfReady(conn)
-}
-
-func (p *workerPoller) scheduleIfReady(conn *Conn) error {
-	if conn.closed.Load() || conn.pollerBusy.Load() {
-		return nil
-	}
-	ready := p.loop.ready == nil
-	if p.loop.ready != nil {
-		ready = p.loop.ready(conn)
-	}
-	if !ready {
-		if conn.ReadError() != nil && !conn.closePendingOutput() {
-			return conn.ReadError()
-		}
-		return nil
-	}
-	if !conn.pollerBusy.CompareAndSwap(false, true) {
-		return nil
-	}
+func (p *workerPoller) enqueue(conn *Conn) {
 	select {
 	case p.tasks <- conn:
 	default:
+		p.pendingCount.Add(1)
 		p.pending = append(p.pending, conn)
 	}
-	return nil
 }
 
 func (p *workerPoller) runWorker() {
@@ -296,58 +242,48 @@ func (p *workerPoller) runWorker() {
 		case <-p.loop.stopCh:
 			return
 		case conn := <-p.tasks:
-			if conn == nil || conn.closed.Load() {
-				if conn != nil {
-					conn.pollerBusy.Store(false)
-				}
-				p.wake()
+			if conn == nil {
 				continue
 			}
-			err := p.loop.handler(conn)
-			if errors.Is(err, ErrWouldBlock) {
-				err = nil
+			if !conn.closed.Load() {
+				p.loop.processWorkerOwnedConn(conn)
+			} else {
+				conn.scheduled.Store(false)
 			}
-			select {
-			case p.completed <- pollerTaskResult{conn: conn, err: err}:
+			if conn.writeQueued.Load() || p.pendingCount.Load() > 0 {
 				p.wake()
-			case <-p.loop.stopCh:
-				return
 			}
 		}
 	}
 }
 
-func (p *workerPoller) drainCompleted() {
-	for {
-		select {
-		case result := <-p.completed:
-			conn := result.conn
-			if conn == nil {
-				continue
-			}
-			conn.pollerBusy.Store(false)
-			if result.err != nil {
-				_ = conn.Close()
-				continue
-			}
-			if conn.closed.Load() {
-				continue
-			}
-			// A handler may leave a pipelined request in the input ring even
-			// when no new edge arrives. Resume framing before returning to epoll.
-			if conn.pollerPending.Swap(false) {
-				if err := p.readAndSchedule(conn); err != nil {
-					_ = conn.Close()
-				}
-			} else if conn.hasBufferedInput() {
-				if err := p.scheduleIfReady(conn); err != nil {
-					_ = conn.Close()
-				}
-			}
-		default:
-			return
+func (p *workerPoller) drainPendingWrites() {
+	p.writeMu.Lock()
+	batch := p.writeQueue
+	p.writeQueue = p.writeBatch[:0]
+	p.writeBatch = batch
+	p.wakeQueued = false
+	p.writeMu.Unlock()
+	for _, conn := range batch {
+		if conn.closed.Load() {
+			conn.writeQueued.Store(false)
+			continue
 		}
+		if conn.scheduled.CompareAndSwap(false, true) {
+			conn.writeQueued.Store(false)
+			p.enqueue(conn)
+			continue
+		}
+		// The current worker still owns this connection. Keep its notification
+		// pending; that worker will wake the poller after releasing ownership.
+		p.writeMu.Lock()
+		p.writeQueue = append(p.writeQueue, conn)
+		p.writeMu.Unlock()
 	}
+	for i := range batch {
+		batch[i] = nil
+	}
+	p.writeBatch = batch[:0]
 }
 
 func (p *workerPoller) promotePending() {
@@ -357,6 +293,7 @@ func (p *workerPoller) promotePending() {
 		case p.tasks <- conn:
 			p.pending[0] = nil
 			p.pending = p.pending[1:]
+			p.pendingCount.Add(-1)
 		default:
 			return
 		}
@@ -375,31 +312,6 @@ func (p *workerPoller) queueWrite(conn *Conn) {
 	if signal {
 		p.wake()
 	}
-}
-
-func (p *workerPoller) drainPendingWrites() {
-	p.writeMu.Lock()
-	batch := p.writeQueue
-	p.writeQueue = p.writeBatch[:0]
-	p.writeBatch = batch
-	p.wakeQueued = false
-	p.writeMu.Unlock()
-	for _, conn := range batch {
-		conn.writeQueued.Store(false)
-		if !conn.closed.Load() {
-			conn.workerActive.Store(true)
-			if err := conn.writeReady(); err != nil {
-				conn.workerActive.Store(false)
-				_ = conn.Close()
-			} else {
-				conn.workerActive.Store(false)
-			}
-		}
-	}
-	for i := range batch {
-		batch[i] = nil
-	}
-	p.writeBatch = batch[:0]
 }
 
 func (p *workerPoller) drainWake() {
