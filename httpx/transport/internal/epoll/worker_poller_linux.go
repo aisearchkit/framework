@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,19 +13,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// workerPoller owns an independent epoll instance and a shard-local task
-// queue. Its workers own complete connection turns; readiness and deferred
-// writes are handed only within the same shard.
+// workerPoller owns an independent epoll instance and the complete I/O
+// lifecycle for its connections. It handles readiness, protocol callbacks
+// and deferred writes without handing a connection to another goroutine.
 type workerPoller struct {
 	loop       *Loop
 	epfd       int
 	wakefd     int
 	accepted   chan net.Conn
-	taskQueues []chan *Conn
-	nextWorker atomic.Uint32
 	nextKey    atomic.Uint32
-	workersWG  sync.WaitGroup
-	workers    int
 	connsMu    sync.RWMutex
 	conns      map[int32]*Conn
 	writeMu    sync.Mutex
@@ -60,13 +55,10 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 }
 
 func (l *Loop) serveWorkerPollers() error {
-	pollerCount := min(l.workers, max(1, runtime.GOMAXPROCS(0)*2))
+	pollerCount := l.workers
 	if pollerCount < 1 {
 		pollerCount = 1
 	}
-	// Keep enough independent pollers to spread readiness events across
-	// CPU-local shards, while assigning the remaining workers to local queues.
-	workersPerPoller := (l.workers + pollerCount - 1) / pollerCount
 	pollers := make([]*workerPoller, 0, pollerCount)
 	for i := 0; i < pollerCount; i++ {
 		poller, err := newWorkerPoller(l, l.queueDepth*8)
@@ -78,15 +70,6 @@ func (l *Loop) serveWorkerPollers() error {
 			l.shutdown()
 			close(l.serveDone)
 			return err
-		}
-		poller.workers = workersPerPoller
-		poller.taskQueues = make([]chan *Conn, workersPerPoller)
-		for worker := range poller.taskQueues {
-			capacity := l.queueDepth * 8 / workersPerPoller
-			if capacity < 1 {
-				capacity = 1
-			}
-			poller.taskQueues[worker] = make(chan *Conn, capacity)
 		}
 		pollers = append(pollers, poller)
 	}
@@ -104,10 +87,6 @@ func (l *Loop) serveWorkerPollers() error {
 	pollerErrors := make(chan error, len(pollers))
 	var pollersWG sync.WaitGroup
 	for _, poller := range pollers {
-		for _, queue := range poller.taskQueues {
-			poller.workersWG.Add(1)
-			go poller.worker(queue)
-		}
 		pollersWG.Add(1)
 		go func(p *workerPoller) {
 			defer pollersWG.Done()
@@ -130,12 +109,9 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 	l.shutdown()
 	l.acceptWG.Wait()
-	// Poller loops close their local task queues; drain each shard's worker
-	// before reporting the loop stopped.
+	// Each poller owns the complete connection I/O turn; no cross-goroutine
+	// task queue needs draining after the poller loop stops.
 	pollersWG.Wait()
-	for _, poller := range pollers {
-		poller.workersWG.Wait()
-	}
 	close(l.serveDone)
 	l.reportStats()
 	if errors.Is(serveErr, net.ErrClosed) || errors.Is(serveErr, syscall.EBADF) {
@@ -145,11 +121,6 @@ func (l *Loop) serveWorkerPollers() error {
 }
 
 func (p *workerPoller) run() error {
-	defer func() {
-		for _, queue := range p.taskQueues {
-			close(queue)
-		}
-	}()
 	defer unix.Close(p.wakefd)
 	defer unix.Close(p.epfd)
 	events := make([]unix.EpollEvent, 256)
@@ -184,9 +155,7 @@ func (p *workerPoller) run() error {
 				conn.pendingReady.Store(true)
 				continue
 			}
-			if !p.enqueue(conn) {
-				return nil
-			}
+			p.loop.processWorkerOwnedConn(conn)
 		}
 	}
 	return nil
@@ -275,34 +244,6 @@ func (p *workerPoller) registerAccepted() {
 	}
 }
 
-func (p *workerPoller) enqueue(conn *Conn) bool {
-	if len(p.taskQueues) == 0 {
-		return false
-	}
-	start := int(p.nextWorker.Add(1)-1) % len(p.taskQueues)
-	for offset := range p.taskQueues {
-		queue := p.taskQueues[(start+offset)%len(p.taskQueues)]
-		select {
-		case queue <- conn:
-			return true
-		default:
-		}
-	}
-	select {
-	case p.taskQueues[start] <- conn:
-		return true
-	case <-p.loop.stopCh:
-		return false
-	}
-}
-
-func (p *workerPoller) worker(queue <-chan *Conn) {
-	defer p.workersWG.Done()
-	for conn := range queue {
-		p.loop.processWorkerOwnedConn(conn)
-	}
-}
-
 // queueWrite hands deferred output back to the poller that owns this socket.
 // One eventfd notification covers the whole pending batch.
 func (p *workerPoller) queueWrite(conn *Conn) {
@@ -331,9 +272,7 @@ func (p *workerPoller) drainPendingWrites() {
 		if conn.closed.Load() || !conn.scheduled.CompareAndSwap(false, true) {
 			continue
 		}
-		if !p.enqueue(conn) {
-			return
-		}
+		p.loop.processWorkerOwnedConn(conn)
 	}
 	for i := range batch {
 		batch[i] = nil

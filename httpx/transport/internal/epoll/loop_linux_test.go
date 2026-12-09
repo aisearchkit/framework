@@ -862,13 +862,9 @@ func TestWorkerPollerConsumesEdgeWhileConnectionOwned(t *testing.T) {
 	if _, err := io.WriteString(conn, "two\n"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !serverConn.pendingReady.Load() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !serverConn.pendingReady.Load() {
-		t.Fatal("edge arriving during handler was not recorded")
-	}
+	// The poller itself owns this connection turn, so it cannot observe the
+	// next edge until the handler returns. The kernel retains ET readiness.
+	time.Sleep(20 * time.Millisecond)
 	close(release)
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	response := make([]byte, len("ONE\nTWO\n"))
