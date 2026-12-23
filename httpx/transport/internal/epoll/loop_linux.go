@@ -117,6 +117,21 @@ type Loop struct {
 	directWriteShort   atomic.Uint64
 	directWriteEAGAIN  atomic.Uint64
 	epollCtlCalls      atomic.Uint64
+	epollWaitNs        atomic.Uint64
+	eventBatchNs       atomic.Uint64
+	scheduleNs         atomic.Uint64
+	workerQueueWaitNs  atomic.Uint64
+	workerRunNs        atomic.Uint64
+	workerTurns        atomic.Uint64
+	queueDirect        atomic.Uint64
+	queueOverflow      atomic.Uint64
+	wakeWrites         atomic.Uint64
+	shardWaitNs        [64]atomic.Uint64
+	shardRunNs         [64]atomic.Uint64
+	shardTurns         [64]atomic.Uint64
+	shardQueueSum      [64]atomic.Uint64
+	shardQueueMax      [64]atomic.Uint64
+	shardQueueSamples  [64]atomic.Uint64
 }
 
 // Conn is a socket registered in its Loop. Depending on the selected mode,
@@ -163,6 +178,7 @@ type Conn struct {
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
 	workerShard                  int
+	scheduledAt                  atomic.Int64
 	wake                         chan struct{}
 	userData                     any
 	traceContext                 atomic.Pointer[connTraceContext]
@@ -329,13 +345,24 @@ func (l *Loop) dispatch() error {
 	events := make([]unix.EpollEvent, 256)
 	for !l.closed.Load() {
 		l.registerAccepted()
+		var waitStarted time.Time
+		if l.statsEnabled {
+			waitStarted = time.Now()
+		}
 		n, err := unix.EpollWait(l.epfd, events, 100)
+		if l.statsEnabled {
+			l.epollWaitNs.Add(uint64(time.Since(waitStarted)))
+		}
 		l.recordEpollWait(n)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
 			return err
+		}
+		var batchStarted time.Time
+		if l.statsEnabled {
+			batchStarted = time.Now()
 		}
 		for i := 0; i < n; i++ {
 			fd := int(events[i].Fd)
@@ -405,6 +432,9 @@ func (l *Loop) dispatch() error {
 					endTraceRegion(writeReadyRegion)
 				}
 			}
+		}
+		if l.statsEnabled {
+			l.eventBatchNs.Add(uint64(time.Since(batchStarted)))
 		}
 	}
 	return nil
@@ -597,12 +627,34 @@ func (l *Loop) reportStats() {
 	if waits > 0 {
 		average = float64(events) / float64(waits)
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d\n",
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d\n",
 		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
-		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load())
+		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
+		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load())
+	if l.workerOwnedIO && len(l.workerQueues) > 0 {
+		fmt.Fprint(os.Stderr, "epoll-worker-shards")
+		for shard := range l.workerQueues {
+			turns := l.shardTurns[shard].Load()
+			wait := l.shardWaitNs[shard].Load()
+			run := l.shardRunNs[shard].Load()
+			depthSum := l.shardQueueSum[shard].Load()
+			depthSamples := l.shardQueueSamples[shard].Load()
+			depthAverage := float64(0)
+			if depthSamples > 0 {
+				depthAverage = float64(depthSum) / float64(depthSamples)
+			}
+			fmt.Fprintf(os.Stderr, " shard=%d turns=%d queue_wait_ns=%d worker_run_ns=%d queue_depth_avg=%.2f queue_depth_max=%d", shard, turns, wait, run, depthAverage, l.shardQueueMax[shard].Load())
+		}
+		fmt.Fprintln(os.Stderr)
+	}
 }
 
 func (l *Loop) schedule(c *Conn) {
+	var scheduleStarted time.Time
+	if l.statsEnabled {
+		scheduleStarted = time.Now()
+		defer func() { l.scheduleNs.Add(uint64(time.Since(scheduleStarted))) }()
+	}
 	if c.closed.Load() || l.closed.Load() {
 		return
 	}
@@ -614,12 +666,28 @@ func (l *Loop) schedule(c *Conn) {
 		return
 	}
 	l.tasksScheduled.Add(1)
+	if l.statsEnabled {
+		c.scheduledAt.Store(time.Now().UnixNano())
+	}
 	traceCtx := c.currentTraceContext()
 	if l.workerOwnedIO && len(l.workerQueues) > 0 {
 		shard := c.workerShard
 		if l.workerPendingCount[shard].Load() == 0 {
+			depth := uint64(len(l.workerQueues[shard]))
+			if l.statsEnabled {
+				l.shardQueueSum[shard].Add(depth)
+				l.shardQueueSamples[shard].Add(1)
+				for current := l.shardQueueMax[shard].Load(); depth > current; current = l.shardQueueMax[shard].Load() {
+					if l.shardQueueMax[shard].CompareAndSwap(current, depth) {
+						break
+					}
+				}
+			}
 			select {
 			case l.workerQueues[shard] <- c:
+				if l.statsEnabled {
+					l.queueDirect.Add(1)
+				}
 				if traceCtx != nil {
 					trace.Log(traceCtx, "epoll.queue", "owner-shard-enqueued")
 				}
@@ -628,6 +696,9 @@ func (l *Loop) schedule(c *Conn) {
 			}
 		}
 		l.pendingMu.Lock()
+		if l.statsEnabled {
+			l.queueOverflow.Add(1)
+		}
 		l.workerPending[shard] = append(l.workerPending[shard], c)
 		l.workerPendingCount[shard].Add(1)
 		l.pendingCount.Add(1)
@@ -640,12 +711,18 @@ func (l *Loop) schedule(c *Conn) {
 	if l.pendingCount.Load() == 0 {
 		select {
 		case l.workerQueue <- c:
+			if l.statsEnabled {
+				l.queueDirect.Add(1)
+			}
 			if traceCtx != nil {
 				trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
 			}
 			return
 		default:
 		}
+	}
+	if l.statsEnabled {
+		l.queueOverflow.Add(1)
 	}
 	l.pendingMu.Lock()
 	l.pending = append(l.pending, c)
@@ -677,6 +754,30 @@ func (l *Loop) worker(queue <-chan *Conn) {
 }
 
 func (l *Loop) processWorkerConn(c *Conn) {
+	var workerStarted time.Time
+	if l.statsEnabled {
+		workerStarted = time.Now()
+		if queuedAt := c.scheduledAt.Swap(0); queuedAt > 0 {
+			queueWait := uint64(workerStarted.UnixNano() - queuedAt)
+			l.workerQueueWaitNs.Add(queueWait)
+			shard := c.workerShard
+			if shard >= 0 && shard < len(l.shardWaitNs) {
+				l.shardWaitNs[shard].Add(queueWait)
+			}
+		}
+		l.workerTurns.Add(1)
+		shard := c.workerShard
+		if shard >= 0 && shard < len(l.shardTurns) {
+			l.shardTurns[shard].Add(1)
+		}
+		defer func() {
+			duration := uint64(time.Since(workerStarted))
+			l.workerRunNs.Add(duration)
+			if shard >= 0 && shard < len(l.shardRunNs) {
+				l.shardRunNs[shard].Add(duration)
+			}
+		}()
+	}
 	if l.workerOwnedIO {
 		l.processWorkerOwnedConn(c)
 		return
@@ -806,6 +907,9 @@ func (l *Loop) promotePending() {
 				queued := false
 				select {
 				case l.workerQueues[shard] <- c:
+					if l.statsEnabled {
+						l.queueDirect.Add(1)
+					}
 					queued = true
 				default:
 				}
@@ -838,6 +942,9 @@ func (l *Loop) promotePending() {
 		}
 		select {
 		case l.workerQueue <- c:
+			if l.statsEnabled {
+				l.queueDirect.Add(1)
+			}
 		default:
 			return
 		}
@@ -1361,6 +1468,9 @@ func (l *Loop) queueWrite(c *Conn) {
 }
 
 func (l *Loop) wakeDispatcher() {
+	if l.statsEnabled {
+		l.wakeWrites.Add(1)
+	}
 	var one [8]byte
 	one[0] = 1
 	_, _ = unix.Write(l.wakefd, one[:])

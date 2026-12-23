@@ -1594,3 +1594,51 @@ varied between runs:
 
 The second run again passed memory, idle-goroutine and error checks, but failed
 all main-request throughput/latency gates and the 4,096-connection upload gates.
+
+### Dispatcher and worker-handoff instrumentation (2026-12-23)
+
+`FRAMEWORK_EPOLL_STATS=1` now reports diagnostic-only timing totals for
+`epoll_wait`, dispatcher event-batch processing, `schedule`, worker queue wait,
+and worker execution. It also reports direct versus overflow enqueues and
+per-worker-shard task counts, queue-wait totals, execution totals, and sampled
+queue depth. Timing calls and queue-depth sampling are guarded by the stats
+flag; this instrumentation is not enabled in normal runs.
+
+A local Linux/amd64 run (`GOMAXPROCS=2`, four workers, 5,000 small requests,
+64 concurrent clients) showed, for the request phase:
+
+- `event_batch_ns`: about 1.8 ms total across about 5,000 events (roughly
+  0.36 us/event).
+- `schedule_ns`: about 0.83 ms total (roughly 0.17 us/task).
+- `worker_queue_wait_ns`: about 4.26 s cumulative across 5,000 tasks (roughly
+  0.85 ms/task).
+- `worker_run_ns`: about 73.7 ms cumulative (roughly 14.7 us/task).
+- Worker shard task counts were balanced (about 1,225–1,275 turns each); each
+  shard's sampled queue depth averaged about six, with a maximum around 14.
+
+These are cumulative measurements across concurrent workers. `epoll_wait_ns`
+is blocking wall time, not dispatcher CPU time, and must not be interpreted as
+CPU cost. The dispatcher event-batch and enqueue code itself accounts for a
+small amount of measured time; worker queue wait is the much larger latency
+component. The similar per-shard queue-wait totals and task counts do not
+indicate a single hot shard.
+
+A runtime trace scheduler-delay profile attributed about 455 ms (10.2% of the
+sampled scheduler-delay total) to `runtime.selectnbsend`, with the Reactor
+`Loop.schedule` path in its cumulative stack. This is a scheduler-delay
+profile, not a CPU profile; it is a lead to investigate worker wake/runnable
+latency, not proof that channel sends consume 10% of CPU.
+
+A queue-capacity sweep (`FRAMEWORK_EPOLL_QUEUE_DEPTH=1,2,4,8`, two independent
+runs per setting) did not identify a stable winner. Queue depth 1 reduced the
+sampled queue-depth average but increased overflow into the pending queue;
+queue depths 2/4/8 produced similar average worker wait, while throughput and
+upload results varied between runs. The matrix had only two samples and is
+exploratory, not an acceptance result. The default queue depth remains
+unchanged.
+
+Current conclusion: the dispatcher is not yet demonstrated to be the primary
+CPU bottleneck. The next controlled experiment should isolate worker runnable
+latency and task-queue service time, ideally with per-worker runtime trace
+correlation and an equivalent Standard trace, before changing queue topology
+or moving work into the dispatcher.
