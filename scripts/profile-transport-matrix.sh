@@ -17,6 +17,7 @@ BIN="$OUT_DIR/transportprofile"
   echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
   echo "gomaxprocs=$GOMAXPROCS"
   echo "epoll_workers=$EPOLL_WORKERS"
+  echo "reactor_io_mode=default-dispatcher-owned"
   echo "duration=$DURATION"
   echo "parallelism=$PARALLELISM"
   echo "runner=${RUNNER_NAME:-local}"
@@ -32,7 +33,9 @@ run_case() {
   [[ "$backend" == reactor ]] && port=18081
   [[ "$stats" == 1 ]] && export FRAMEWORK_EPOLL_STATS=1 || unset FRAMEWORK_EPOLL_STATS || true
   export GOMAXPROCS FRAMEWORK_EPOLL_WORKERS="$EPOLL_WORKERS"
-  export FRAMEWORK_EPOLL_WORKER_IO=1
+  # A measures the default Dispatcher-owned Reactor write path. Do not
+  # inherit Worker-owned IO or Worker Poller settings from the shell.
+  unset FRAMEWORK_EPOLL_WORKER_IO FRAMEWORK_EPOLL_WORKER_POLLER
   local -a trace_args=()
   [[ -n "$trace_mode" ]] && trace_args=(-trace "$prefix.trace")
 
@@ -99,4 +102,15 @@ samples are diagnostic only and are not valid performance-gate measurements.
 Scheduler-delay profiles are derived from execution traces and are not CPU
 profiles. Queue residence is not itself Worker runnable latency; use the
 Worker goroutine Waiting -> Runnable -> Running transitions in the raw trace.
+
+The Reactor stats=1 log additionally reports write_queue_enqueues (successful
+per-connection queue insertions), write_queue_coalesced (duplicate insertions
+suppressed by writeQueued), write_queue_batches and write_queue_batch_conns
+(non-empty dispatcher batches and total connections drained), write_copy_bytes
+(bytes appended into the output buffer), write_queue_wait_ns (summed enqueue-to
+dispatcher-drain residence), and eventfd_write_calls/eventfd_read_calls
+(successful syscall invocations). Divide counters by benchmark requests for
+per-request values. Queue wait is an aggregate residence-time sum, not end-to-end
+request latency. The default Reactor mode is Dispatcher-owned IO; Worker-owned
+IO and Worker Poller environment flags are explicitly unset for every case.
 TXT
