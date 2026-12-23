@@ -103,6 +103,37 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+  diagnostics:
+    name: Worker scheduler diagnostics (four-way controlled comparison)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      GOMAXPROCS: '2'
+      FRAMEWORK_EPOLL_WORKERS: '4'
+      DURATION: '15s'
+      PARALLELISM: '64'
+      OUT_DIR: artifacts/transport-diagnostics
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Capture Standard/Reactor diagnostics on one runner
+        run: ./scripts/profile-transport-matrix.sh
+      - name: Upload raw CPU profiles, execution traces and scheduler profiles
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-worker-diagnostics
+          path: artifacts/transport-diagnostics/
+          if-no-files-found: warn
+          retention-days: 90
+
   aggregate:
     name: Aggregate results, generate HTML and enforce gate
     runs-on: ubuntu-24.04

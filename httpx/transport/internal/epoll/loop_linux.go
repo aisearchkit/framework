@@ -770,7 +770,7 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 		if workerTraceCtx != nil {
 			trace.Logf(workerTraceCtx, "epoll.worker", "dequeue conn_event=%d shard=%d", first.eventKey, first.workerShard)
 		}
-		l.processWorkerConn(first)
+		l.processWorkerConn(first, workerTraceCtx)
 		if workerTraceCtx != nil {
 			trace.Logf(workerTraceCtx, "epoll.worker", "turn-complete conn_event=%d shard=%d", first.eventKey, first.workerShard)
 		}
@@ -780,7 +780,7 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 	}
 }
 
-func (l *Loop) processWorkerConn(c *Conn) {
+func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 	var workerStarted time.Time
 	traceCtx := c.currentTraceContext()
 	shard := c.workerShard
@@ -796,6 +796,9 @@ func (l *Loop) processWorkerConn(c *Conn) {
 			if traceCtx != nil {
 				trace.Logf(traceCtx, "epoll.worker", "dequeue shard=%d queue_wait_ns=%d", shard, queueWait)
 			}
+			if workerTraceCtx != nil {
+				trace.Logf(workerTraceCtx, "epoll.worker", "queue-wait shard=%d queue_wait_ns=%d", shard, queueWait)
+			}
 		}
 		l.workerTurns.Add(1)
 		if shard >= 0 && shard < len(l.shardTurns) {
@@ -810,6 +813,9 @@ func (l *Loop) processWorkerConn(c *Conn) {
 			}
 			if traceCtx != nil {
 				trace.Logf(traceCtx, "epoll.worker", "run-complete shard=%d worker_run_ns=%d", shard, duration)
+			}
+			if workerTraceCtx != nil {
+				trace.Logf(workerTraceCtx, "epoll.worker", "turn-run shard=%d worker_run_ns=%d", shard, duration)
 			}
 		}()
 	}

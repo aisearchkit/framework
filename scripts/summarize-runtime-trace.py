@@ -11,6 +11,8 @@ import sys
 REGION_BEGIN = re.compile(r'RegionBegin Time=(\d+).*Type="([^"]+)"')
 REGION_END = re.compile(r'RegionEnd Time=(\d+).*Type="([^"]+)"')
 STATE = re.compile(r'StateTransition Time=(\d+) GoID=(\d+) ([A-Za-z]+)->([A-Za-z]+) Reason="([^"]*)"')
+WORKER_TASK = re.compile(r'G=(\d+).*TaskBegin Time=(\d+).*Type="epoll\.worker\.([0-9]+)"')
+WORKER_METRIC = re.compile(r'Log Time=(\d+).*Category="epoll\.worker" Message="(queue-wait|turn-run) shard=(-?\d+) (queue_wait_ns|worker_run_ns)=(\d+)"')
 QUEUE_EVENT = re.compile(
     r'G=(\d+).*Log Time=(\d+).*Task=(\d+).*Category="epoll.queue" '
     r'Message="(frame-header-complete|frame-complete|jobs-enqueued|overflow-enqueued|overflow-promoted|worker-started|worker-finished)"'
@@ -26,6 +28,9 @@ def main() -> int:
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert proc.stdout is not None
     for line in proc.stdout:
+        worker_task = WORKER_TASK.search(line)
+        if worker_task:
+            worker_ids.add(worker_task.group(1))
         event = QUEUE_EVENT.search(line)
         if event and event.group(4) == "worker-started":
             worker_ids.add(event.group(1))
@@ -40,9 +45,18 @@ def main() -> int:
     tasks: dict[str, dict[str, int]] = {}
     worker_wakes: dict[str, list[int]] = collections.defaultdict(list)
     worker_runs: dict[str, list[int]] = collections.defaultdict(list)
+    queue_wait_samples: list[int] = []
+    worker_run_samples: list[int] = []
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert proc.stdout is not None
     for line in proc.stdout:
+        metric = WORKER_METRIC.search(line)
+        if metric:
+            value = int(metric.group(5))
+            if metric.group(2) == "queue-wait" and metric.group(4) == "queue_wait_ns":
+                queue_wait_samples.append(value)
+            elif metric.group(2) == "turn-run" and metric.group(4) == "worker_run_ns":
+                worker_run_samples.append(value)
         state = STATE.search(line)
         if state and state.group(2) in worker_ids:
             timestamp, gid, before, after, reason = state.groups()
@@ -133,7 +147,9 @@ def main() -> int:
     report_wait("total overflow → worker start", total_overflow_wait)
     service = [e["worker-finished"] - e["worker-started"] for e in tasks.values()
                if "worker-started" in e and "worker-finished" in e]
-    report_wait("worker handler service time", service)
+    report_wait("worker handler service time (legacy connection events)", service)
+    report_wait("worker queue residence (stats samples)", queue_wait_samples)
+    report_wait("worker turn duration (stats samples)", worker_run_samples)
     return 0
 
 

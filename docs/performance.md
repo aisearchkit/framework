@@ -1708,3 +1708,26 @@ Worker waits for Go runtime scheduling. The execution trace is required to
 separate those intervals. These counters do not claim to measure runnable
 latency directly, and no queue, Worker-count, or shard-assignment policy has
 been changed.
+
+### Same-runner Standard/Reactor diagnostic matrix
+
+`scripts/profile-transport-matrix.sh` and the `diagnostics` workflow job run
+four controlled cases sequentially on one `ubuntu-24.04` runner: Standard with
+stats disabled/enabled and Reactor with `FRAMEWORK_EPOLL_STATS` disabled/enabled.
+All cases share one Go build, Go version, GOMAXPROCS, configured Worker count,
+client parallelism, request endpoint and duration. The Standard stats toggle is
+a control case; it should not activate Reactor-only counters.
+
+The job captures untraced server CPU profiles separately from four diagnostic
+execution traces. Each trace is retained as a raw `.trace`; its scheduler-delay
+profile is exported as `.sched.pprof`, with a text summary and pprof top output.
+Trace-on throughput is attribution-only because runtime tracing perturbs the
+scheduler. CPU profile runs are the untraced comparison for instrumentation
+overhead. All raw artifacts are retained for inspection; the diagnostics job
+does not modify or relax the aggregate performance acceptance gate.
+
+The trace summarizer identifies named `epoll.worker.N` runtime tasks, matches
+Worker goroutine state transitions, and reports Waiting → Runnable → Running
+latency separately from queue-residence and Worker-turn samples. Queue
+residence remains a distinct metric and must not be presented as scheduler
+runnable latency.

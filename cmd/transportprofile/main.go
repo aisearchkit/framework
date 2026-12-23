@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"runtime/trace"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -53,6 +54,7 @@ func runServer(args []string) error {
 	backend := flags.String("backend", "standard", "standard or reactor")
 	address := flags.String("addr", "127.0.0.1:18080", "listen address")
 	prefix := flags.String("profile-prefix", "transport", "profile output prefix")
+	tracePath := flags.String("trace", "", "write a Go execution trace to this path")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -85,6 +87,23 @@ func runServer(args []string) error {
 		_ = listener.Close()
 		return err
 	}
+	var traceFile *os.File
+	if *tracePath != "" {
+		traceFile, err = os.Create(*tracePath)
+		if err != nil {
+			pprof.StopCPUProfile()
+			_ = cpuFile.Close()
+			_ = listener.Close()
+			return err
+		}
+		if err := trace.Start(traceFile); err != nil {
+			_ = traceFile.Close()
+			pprof.StopCPUProfile()
+			_ = cpuFile.Close()
+			_ = listener.Close()
+			return err
+		}
+	}
 
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- selected.Serve(server, listener) }()
@@ -101,6 +120,12 @@ func runServer(args []string) error {
 		_ = listener.Close()
 	}
 	serveErr := <-serveDone
+	if traceFile != nil {
+		trace.Stop()
+		if err := traceFile.Close(); err != nil && shutdownErr == nil {
+			shutdownErr = err
+		}
+	}
 	pprof.StopCPUProfile()
 	if err := cpuFile.Close(); err != nil && shutdownErr == nil {
 		shutdownErr = err
