@@ -1424,3 +1424,44 @@ Regression validation:
   poller mode — passed; validates response integrity after delayed client reads.
 - Full `go test ./...` in the default configuration — passed.
 - Full `go test ./httpx/transport` in worker-I/O and worker-poller modes — passed.
+
+### Per-poller worker-queue experiment (rejected)
+
+A second scheduler prototype moved connection turns from the epoll poller
+loop to a bounded local worker queue, allowing the poller to keep draining
+readiness while workers executed handlers. With two pollers and
+`GOMAXPROCS=2`, one worker per poller regressed the empty-response benchmark
+from about 32.6 to 47.7 us/op and the 64 KiB response from about 52.7 to
+62.4 us/op. Increasing to two or four workers per poller did not recover the
+loss (empty responses remained about 42.7 us/op; 64 KiB responses about
+62–65 us/op). The extra queue handoff and scheduling cost outweighed the
+benefit of keeping the poller loop unblocked. This prototype was removed;
+connection turns remain inline on their owning poller until a design can
+reduce handoff cost without serializing unrelated connections.
+
+### Worker-queue ownership and request-body read-hint experiments (rejected)
+
+Additional three-run transportstress matrices compared the current per-connection
+worker-shard queue with a shared worker queue, using `GOMAXPROCS=2`, 64 clients,
+500 churn cycles, 5,000 small requests, and 64 KiB buffered uploads.
+
+- The shared queue with two workers improved the small-request throughput
+  ratio to Standard to roughly 0.74–0.79 across the three connection counts,
+  compared with roughly 0.51–0.56 in the CI four-shard configuration. However,
+  p95 varied from near parity to +45%, and 64 KiB upload throughput remained
+  27–46% lower. One and four workers were less consistent.
+- The shared-queue prototype also failed the existing
+  `TestReactorHonorsMaxConnsPerIP` and
+  `TestReactorHonorsGlobalConcurrencyLimit` cases: rejection responses queued
+  during accept were not reliably delivered. The unsharded queue option was
+  removed; per-connection worker ownership remains in place.
+
+A separate fixed-Content-Length read hint prototype paused after the first full
+4 KiB socket read, parsed the header, and pre-sized the connection ring for a
+64 KiB body. In an isolated upload run it reduced `read_calls` from 394 to 193
+for 64 buffered uploads (including readiness/EAGAIN reads). Despite that syscall
+reduction, the full matrix showed inconsistent or worse request latency, and
+worker-I/O runs intermittently timed out in connection-limit rejection tests.
+The hint and early-yield path were removed. A lower read syscall count is not
+accepted unless request lifecycle, rejection handling, and end-to-end latency
+all remain correct.
