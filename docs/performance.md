@@ -1569,3 +1569,14 @@ accounted for about 17.36 s over 2.64 million requests, and `runtime.netpoll`
 about 1.05 s. These profile stacks are not a perfect syscall-for-syscall
 comparison, but they point to event wait/dispatch as a stronger next hypothesis
 than swapping the write wrapper.
+
+### Dynamic worker-shard assignment experiment (local, 2026-12-23)
+
+A follow-up scheduler experiment assigned each ready connection task to the next
+worker shard instead of keeping a connection on the shard selected at accept time. It preserved the per-connection `scheduled` exclusion and retained
+bounded per-worker queues. In a three-run local matrix, the 512-connection case
+improved request throughput/p95 and 64 KiB upload throughput, but the 1,024 and
+4,096 connection cases regressed request throughput and p95; upload results
+also changed direction across connection counts. This is not a stable
+improvement and the dynamic-shard code was reverted. The existing per-connection
+shard ownership remains the baseline.
