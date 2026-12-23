@@ -1642,3 +1642,37 @@ CPU bottleneck. The next controlled experiment should isolate worker runnable
 latency and task-queue service time, ideally with per-worker runtime trace
 correlation and an equivalent Standard trace, before changing queue topology
 or moving work into the dispatcher.
+
+### Hosted profile correlation and least-loaded-shard trial
+
+The hosted profile from run
+[51323683877](https://github.com/aisearchkit/framework/actions/runs/51323683877)
+provides a second view of the same problem. The profile workload completed
+1,646,061 Reactor requests versus 2,675,754 Standard requests. CPU-profile
+sample totals were 26.87 s and 30.23 s respectively, or approximately 16.3 us
+per Reactor request versus 11.3 us per Standard request. These are sampled CPU
+profile totals, not a wall-clock latency metric.
+
+`Loop.schedule` had about 0.46 s cumulative samples (1.71%); `Loop.dispatch`
+about 0.22 s (0.82%). The Reactor profile showed `EpollWait` at 5.38 s
+cumulative (20.0%), while Standard's `runtime.netpoll` was about 1.06 s
+cumulative (3.51%). This is not a direct apples-to-apples function comparison,
+but it argues against treating dispatcher Go code as the main CPU consumer.
+Both profiles were dominated by syscall stacks (`Syscall6` flat 77.4% Reactor,
+79.0% Standard). Reactor's `unix.Write` cumulative cost was about 12.8 s for
+1.65 million requests, versus Standard's `net.Conn.Write` about 17.3 s for
+2.68 million requests. Per request, Reactor's write path is still more costly.
+
+The server-side stats line recorded 508.96 s cumulative worker queue wait over
+1.64 million turns (about 310 us/turn), versus 22.12 s cumulative worker run
+(about 13.5 us/turn). Shard task counts were 443k / 397k / 496k / 307k; the
+lowest-loaded shard handled about 38% fewer turns than the busiest. This is
+consistent with uneven connection-to-shard traffic distribution, although it
+does not by itself prove that rebalancing will improve end-to-end throughput.
+
+An opt-in least-loaded-shard prototype (`FRAMEWORK_EPOLL_BALANCE_SHARDS=1`)
+was tried using each shard's active flag, queue length and pending count. The
+focused half-close/backpressure tests passed, but the 1,024-connection stress
+matrix hit a client request timeout. The experiment was reverted; it is not in
+the runtime. This reinforces the requirement to preserve per-connection
+serialization and backpressure semantics before considering a new scheduler.
