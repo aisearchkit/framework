@@ -1529,3 +1529,25 @@ trading CPU/allocation pressure for excessive retained memory.
 A separate shared-epoll/multiple-waiter prototype was also rejected. It could
 not reliably preserve the existing event/handler progress contract and caused
 idle keep-alive tests to hang; no shared-poller code remains in the runtime.
+
+The hosted CI run for commit `b4900fa` (run
+[51310458447](https://github.com/aisearchkit/framework/actions/runs/51310458447))
+did not reproduce a general upload or throughput win. Its aggregate ratios were:
+
+| Idle connections | Request throughput | Request p95 | Request p99 | 64 KiB upload throughput | Upload p95 |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 0.583 | 1.500x | 1.254x | 0.942 | 0.845x |
+| 1,024 | 0.440 | 2.285x | 2.306x | 0.574 | 1.715x |
+| 4,096 | 0.505 | 1.876x | 1.918x | 0.696 | 1.358x |
+
+Memory and goroutine gates passed, but every main-request throughput/latency gate
+failed, as did most upload gates. The local improvement is therefore host- and
+workload-sensitive and cannot be treated as an accepted performance gain.
+
+A follow-up worker-owned fast path that skipped the connection mutex in
+`TakeBuffered`/`RecycleBuffer` and avoided an unconditional deferred write-state
+lock was measured locally and reverted: it did not improve the 204-byte request
+benchmark or the 64 KiB upload benchmark consistently. The remaining CPU profile
+shows very little mutex contention. The next investigation should compare the
+raw socket write and custom `epoll_wait` costs against Go's runtime netpoll path,
+not add more speculative lock elision.
