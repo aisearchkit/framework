@@ -1580,3 +1580,17 @@ improved request throughput/p95 and 64 KiB upload throughput, but the 1,024 and
 also changed direction across connection counts. This is not a stable
 improvement and the dynamic-shard code was reverted. The existing per-connection
 shard ownership remains the baseline.
+
+A second hosted run of the same code (`f4fde93`, run
+[51312491802](https://github.com/aisearchkit/framework/actions/runs/51312491802))
+confirmed that the main-request gap is persistent, even though the upload result
+varied between runs:
+
+| Idle connections | Request throughput | Request p95 | Request p99 | 64 KiB upload throughput | Upload p95 |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 0.575 | 1.527x | 1.416x | 1.083 | 0.961x |
+| 1,024 | 0.482 | 1.933x | 1.932x | 0.955 | 1.025x |
+| 4,096 | 0.536 | 1.726x | 1.432x | 0.880 | 1.144x |
+
+The second run again passed memory, idle-goroutine and error checks, but failed
+all main-request throughput/latency gates and the 4,096-connection upload gates.
