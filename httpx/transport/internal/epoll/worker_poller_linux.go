@@ -151,6 +151,9 @@ func (p *workerPoller) run() error {
 			if conn == nil || conn.closed.Load() {
 				continue
 			}
+			if events[i].Events&unix.EPOLLRDHUP != 0 {
+				conn.readHangupPending.Store(true)
+			}
 			if !conn.scheduled.CompareAndSwap(false, true) {
 				conn.pendingReady.Store(true)
 				continue

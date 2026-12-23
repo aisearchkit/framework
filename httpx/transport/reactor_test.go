@@ -1160,3 +1160,56 @@ func TestReactorPreservesMultipartFormPreParsing(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReactorLargeResponseSurvivesBackpressure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("vectored-response-"), (8<<20)/len("vectored-response-"))
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Response-Mode", "queued")
+		ctx.Response.SetBodyRaw(body)
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Let the server fill the socket send buffer so the nonblocking write path
+	// must preserve and resume the unsent response suffix after EAGAIN.
+	time.Sleep(50 * time.Millisecond)
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read large response: %v", err)
+	}
+	headerEnd := bytes.Index(response, []byte("\r\n\r\n"))
+	if headerEnd < 0 {
+		t.Fatalf("missing response header terminator: %q", response[:min(len(response), 256)])
+	}
+	if !bytes.Contains(response[:headerEnd], []byte("X-Response-Mode: queued")) {
+		t.Fatalf("missing response header: %q", response[:headerEnd])
+	}
+	if !bytes.Equal(response[headerEnd+4:], body) {
+		t.Fatalf("response body mismatch: got %d bytes, want %d", len(response)-headerEnd-4, len(body))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatal(err)
+	}
+}

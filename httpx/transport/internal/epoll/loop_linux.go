@@ -158,6 +158,7 @@ type Conn struct {
 	closeAfterWrite              bool
 	closeAfterWritePending       atomic.Bool
 	pendingReady                 atomic.Bool
+	readHangupPending            atomic.Bool
 	closed                       atomic.Bool
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
@@ -361,6 +362,9 @@ func (l *Loop) dispatch() error {
 				continue
 			}
 			if l.workerOwnedIO {
+				if events[i].Events&unix.EPOLLRDHUP != 0 {
+					conn.readHangupPending.Store(true)
+				}
 				if events[i].Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
 					conn.setReadError(net.ErrClosed)
 					_ = conn.Close()
@@ -507,8 +511,9 @@ func (l *Loop) readReady(c *Conn) error {
 }
 
 // readReadyWorkerOwned consumes an edge-triggered connection while holding its
-// state lock once. A short read means the socket's currently queued bytes were
-// drained; only a full buffer requires another syscall. The worker remains the
+// state lock once. A short read normally means the socket's queued bytes were
+// drained; when EPOLLRDHUP was reported, keep reading after a short read so a
+// queued FIN is observed before the edge is consumed. The worker remains the
 // exclusive I/O owner until it consumes pendingReady and releases scheduled.
 func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
@@ -539,6 +544,7 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 				continue
 			}
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				c.readHangupPending.Store(false)
 				if readAny && c.readWaiters.Load() > 0 {
 					c.cond.Broadcast()
 				}
@@ -549,13 +555,14 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 			return err
 		}
 		if n == 0 {
+			c.readHangupPending.Store(false)
 			if readAny && c.readWaiters.Load() > 0 {
 				c.cond.Broadcast()
 			}
 			c.mu.Unlock()
 			return io.EOF
 		}
-		if n < len(free) {
+		if n < len(free) && !c.readHangupPending.Load() {
 			if readAny && c.readWaiters.Load() > 0 {
 				c.cond.Broadcast()
 			}

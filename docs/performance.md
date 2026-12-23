@@ -1346,3 +1346,81 @@ The default is now `max(1, GOMAXPROCS-1)`, with
 incremental improvement, not a performance-gate pass: throughput remains
 roughly 30-40% below Standard, and p95/p99 plus buffered-upload metrics still
 miss their thresholds. Do not promote Reactor to Auto on this evidence.
+
+## Socket I/O and response-write investigation (2026-12-23)
+
+Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254, `GOMAXPROCS=2`. The
+transportstress matrix used independent Standard/Reactor processes, 64 request
+clients, 3,000 requests, 200 churn cycles, 64 KiB uploads, and two idle
+connection populations. The response microbenchmarks use a persistent
+fasthttp client and fixed response bodies.
+
+### Syscall observations
+
+With worker-owned I/O enabled, the small 204 workload performs approximately
+one socket read and one socket write per request. A 64 KiB or 1 MiB response
+using the existing fasthttp serializer performs two socket writes: the header
+is flushed and the body is written separately. This is visible in
+`FRAMEWORK_EPOLL_STATS=1` (`write_calls` is about 2x completed requests for
+large responses). There were no short writes or EAGAINs in the loopback
+microbenchmarks; backpressure is covered separately by the 8 MiB response test.
+
+### Worker scheduling comparison
+
+Independent `BenchmarkHTTPTransport` runs showed the per-worker epoll-poller
+mode avoids the shared-dispatcher handoff and improves Reactor latency, but it
+still does not beat Standard. At two Ps, the three-run median results were:
+
+| Workload | Standard | Reactor worker-poller (2) | Reactor delta |
+|---|---:|---:|---:|
+| Empty 204 | 23.0 us/op | 32.6 us/op | +41.7% |
+| 64 KiB response | 40.4 us/op | 52.7 us/op | +30.4% |
+| 1 MiB response | 329.4 us/op | 461.5 us/op | +40.1% |
+
+The worker-poller worker-count sweep was workload-dependent: one poller was
+best for empty responses, while two pollers were better for 64 KiB responses;
+four pollers did not consistently improve either. No worker count is promoted
+as a universal default. Standard remains the production default.
+
+### Response batching experiments (not retained)
+
+Two prototypes were measured and rejected as default implementations:
+
+1. A pooled 128 KiB `bufio.Writer` for medium responses reduced socket writes
+   from two to one, but did not produce a stable latency improvement. It also
+   increases per-active-response scratch-buffer residency.
+2. A raw `unix.Writev` path combined the header and body into one syscall and
+   reduced 64 KiB/1 MiB response writes from two syscalls to one. However, the
+   64 KiB benchmark did not show a reliable end-to-end gain, while the 1 MiB
+   response benchmark regressed materially (roughly 0.54–0.69 ms/op in repeated
+   runs versus roughly 0.46 ms/op for the existing Reactor path in the same
+   host session). The profile attributed substantial CPU time to the raw
+   syscall path. The prototype was removed rather than retaining a lower
+   syscall count that made the actual workload slower.
+
+This is an important acceptance rule: syscall count is a diagnostic metric,
+not the optimization objective. Keep an implementation only when repeated
+end-to-end throughput/latency improves without breaking partial-write,
+backpressure, deadline, half-close, or shutdown semantics.
+
+### Stability correction: edge-triggered half-close
+
+Worker-owned I/O previously stopped reading after a short read, assuming that
+all queued bytes had been drained. With `EPOLLRDHUP`, a complete request and a
+FIN can arrive in the same edge: the first read can return the request bytes
+(short of the ring capacity), while a subsequent read is required to observe
+EOF. Returning early consumed the only edge and could leave the response
+unsent. The dispatcher and worker-poller now preserve an RDHUP-pending flag;
+`readReadyWorkerOwned` continues draining only for that flagged event until it
+observes EOF or EAGAIN. Normal short reads still return immediately, avoiding
+an extra read syscall on the common path.
+
+Regression validation:
+
+- `TestReactorCompletesBufferedRequestBeforePeerHalfClose`, 10 repetitions
+  with `FRAMEWORK_EPOLL_WORKER_IO=1` — passed.
+- The same test, 10 repetitions with `FRAMEWORK_EPOLL_WORKER_POLLER=1` — passed.
+- `TestReactorLargeResponseSurvivesBackpressure`, 5 repetitions in worker-
+  poller mode — passed; validates response integrity after delayed client reads.
+- Full `go test ./...` in the default configuration — passed.
+- Full `go test ./httpx/transport` in worker-I/O and worker-poller modes — passed.
