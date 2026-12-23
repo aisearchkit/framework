@@ -12,7 +12,7 @@ import (
 
 type Context struct {
 	Request *fasthttp.RequestCtx
-	params  map[string]string
+	params  routeParams
 	ctx     context.Context
 	logger  *slog.Logger
 }
@@ -29,8 +29,11 @@ func (c *Context) Context() context.Context {
 func (c *Context) SetContext(ctx context.Context) { c.ctx = ctx }
 
 // Logger returns the logger injected by the owning App.
-func (c *Context) Logger() *slog.Logger         { return logging.DefaultIfNil(c.logger) }
-func (c *Context) Param(name string) string     { return c.params[name] }
+func (c *Context) Logger() *slog.Logger { return logging.DefaultIfNil(c.logger) }
+
+// Param returns a named route parameter. The returned string is owned by the caller;
+// the router borrows the request path only until the current handler returns.
+func (c *Context) Param(name string) string     { return c.params.get(name) }
 func (c *Context) Query(name string) string     { return string(c.Request.QueryArgs().Peek(name)) }
 func (c *Context) Header(name string) string    { return string(c.Request.Request.Header.Peek(name)) }
 func (c *Context) SetHeader(name, value string) { c.Request.Response.Header.Set(name, value) }

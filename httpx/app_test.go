@@ -412,3 +412,20 @@ func TestAppServesRoutesThroughNativeReactor(t *testing.T) {
 		t.Fatal("native reactor did not stop")
 	}
 }
+
+func BenchmarkHandlerParamRead(b *testing.B) {
+	app := New()
+	app.GET("/hello/:name", func(c *Context) error { return c.String(200, c.Param("name")) })
+	handler := app.Handler()
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	req.SetRequestURI("/hello/world")
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(req, nil, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctx.Response.Reset()
+		handler(ctx)
+	}
+}
