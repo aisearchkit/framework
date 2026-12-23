@@ -1465,3 +1465,17 @@ worker-I/O runs intermittently timed out in connection-limit rejection tests.
 The hint and early-yield path were removed. A lower read syscall count is not
 accepted unless request lifecycle, rejection handling, and end-to-end latency
 all remain correct.
+
+
+### Worker count tuning for worker-owned I/O
+
+With `GOMAXPROCS=2`, the three-run sharded worker-I/O matrix compared one,
+two, and four workers. Two workers gave the most balanced result across the
+512/1,024/4,096 connection matrix: throughput was 0.680/0.689/0.646 of
+Standard, p95 was 1.328/1.263/1.383x, and buffered-upload throughput was
+0.674/0.753/0.665 of Standard. One worker was more variable, and four workers
+showed greater tail latency and lower throughput in the latest CI run
+(0.537/0.537/0.462 throughput ratios; p95 1.623/1.802/2.149x). The performance
+workflow now uses two workers to match the configured two Ps instead of
+oversubscribing with four. This is a tuning improvement, not acceptance: the
+required throughput and latency gates still need to pass on CI.
