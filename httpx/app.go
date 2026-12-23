@@ -140,10 +140,10 @@ func (a *App) Handler() fasthttp.RequestHandler {
 	return func(req *fasthttp.RequestCtx) {
 		c := a.contextPool.Get().(*Context)
 		c.Request = req
-		c.params = nil
+		c.params = routeParams{}
 		c.ctx = nil
 		c.logger = a.cfg.Logger
-		defer func() { c.Request = nil; c.params = nil; c.ctx = nil; c.logger = nil; a.contextPool.Put(c) }()
+		defer func() { c.Request = nil; c.params = routeParams{}; c.ctx = nil; c.logger = nil; a.contextPool.Put(c) }()
 		if err := dispatch(c); err != nil {
 			if a.cfg.OnError != nil {
 				a.cfg.OnError(c, err)

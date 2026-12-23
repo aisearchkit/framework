@@ -24,6 +24,9 @@ go test -race ./...
 go vet ./...
 go build ./...
 go mod verify
+
+# Complete local verification sequence (format, tests, race, vet, build, modules).
+make check
 ```
 
 ## Code guidelines
@@ -34,9 +37,9 @@ go mod verify
 - Avoid global mutable state and hidden runtime behavior.
 - Prefer the Go standard library unless an additional dependency provides clear value.
 - Add unit tests for behavior changes and regression tests for bug fixes.
-- Add or update benchmarks for performance-sensitive code; include allocation measurements where relevant.
+- Add or update benchmarks for performance-sensitive code; include allocation measurements where relevant. Establish a baseline before optimizing and record repeatable results.
 - Update documentation and examples when public behavior changes.
-- Run `gofmt` on changed Go files and keep `go.mod`/`go.sum` tidy.
+- Run `gofmt` on changed Go files and keep `go.mod`/`go.sum` tidy. Document ownership, buffer lifetime, concurrency invariants, and failure behavior for non-trivial code.
 
 ## Pull request process
 

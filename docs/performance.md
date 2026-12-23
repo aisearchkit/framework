@@ -574,3 +574,35 @@ performance parity. The remaining work is architectural: reduce callback
 scheduling cost without blocking Netpoll pollers, and improve the small-upload
 path. These changes should be handled as a follow-up rather than hiding the
 remaining acceptance gap.
+
+## Router parameter-capture optimization (2026-12-23)
+
+The route matcher previously allocated a `map[string]string` and eagerly
+converted every matched parameter segment to a string, even when the handler
+never called `Context.Param`. The matcher now stores up to four parameter
+name/value pairs inline in a small value, borrows the request path bytes for
+the duration of the handler, and converts a value to a string only when
+`Context.Param` is called. More than four parameters use a bounded-by-route
+overflow slice. The request path must not be retained after the handler; this
+lifetime is part of the router contract.
+
+Benchmark: `go test ./httpx -run '^$' -bench 'BenchmarkHandler(ParamRead)?$' -benchmem -benchtime=2s -count=5`.
+Environment: Linux/amd64, Go 1.27.4, AMD EPYC 9254, GOMAXPROCS=2. Five-run
+median for the existing `BenchmarkHandler` (dynamic route, parameter not read):
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| ns/op | 180.9 | 101.0 | -44.2% |
+| B/op | 341 | 0 | -100% |
+| allocs/op | 3 | 0 | -3 allocations |
+
+A companion `BenchmarkHandlerParamRead` measures the case where the handler
+actually reads the parameter: approximately 110.6 ns/op, 5 B/op, and 1 alloc/op
+in this run. The string allocation is intentionally deferred until the API
+returns an owned string. These are in-process microbenchmarks; they do not
+predict end-to-end HTTP throughput.
+
+Regression coverage verifies parameter backtracking, four inline parameters,
+terminal wildcard capture, and zero allocations when a matched parameter is
+not read. See `docs/engineering/verification-contracts.md` for the borrowed
+request-path lifetime contract.
