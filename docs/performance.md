@@ -1469,13 +1469,13 @@ all remain correct.
 
 ### Worker count tuning for worker-owned I/O
 
-With `GOMAXPROCS=2`, the three-run sharded worker-I/O matrix compared one,
-two, and four workers. Two workers gave the most balanced result across the
-512/1,024/4,096 connection matrix: throughput was 0.680/0.689/0.646 of
-Standard, p95 was 1.328/1.263/1.383x, and buffered-upload throughput was
-0.674/0.753/0.665 of Standard. One worker was more variable, and four workers
-showed greater tail latency and lower throughput in the latest CI run
-(0.537/0.537/0.462 throughput ratios; p95 1.623/1.802/2.149x). The performance
-workflow now uses two workers to match the configured two Ps instead of
-oversubscribing with four. This is a tuning improvement, not acceptance: the
-required throughput and latency gates still need to pass on CI.
+With `GOMAXPROCS=2`, a three-run Box matrix suggested two sharded workers were
+more balanced than one or four: throughput was 0.680/0.689/0.646 of Standard,
+p95 was 1.328/1.263/1.383x, and buffered-upload throughput was
+0.674/0.753/0.665 of Standard. This did not reproduce on the hosted CI runner:
+the two-worker run produced throughput ratios 0.504/0.500/0.537, p95 ratios
+1.732/1.968/1.728, and upload-throughput ratios 0.636/0.549/0.379. The
+four-worker CI run was also below acceptance, but was not consistently worse
+across all scenarios. The workflow therefore retains its original four-worker
+setting rather than promoting a host-specific tuning result. Worker count
+remains an open workload/host-dependent variable.
