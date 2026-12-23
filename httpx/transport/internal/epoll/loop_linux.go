@@ -40,6 +40,14 @@ func endTraceRegion(region *trace.Region) {
 	}
 }
 
+func recordAtomicMax(value *atomic.Uint64, candidate uint64) {
+	for current := value.Load(); candidate > current; current = value.Load() {
+		if value.CompareAndSwap(current, candidate) {
+			return
+		}
+	}
+}
+
 // ErrWouldBlock asks the scheduler to resume this connection on its next read event.
 var ErrWouldBlock = errors.New("epoll: more input required")
 
@@ -127,7 +135,9 @@ type Loop struct {
 	queueOverflow      atomic.Uint64
 	wakeWrites         atomic.Uint64
 	shardWaitNs        [64]atomic.Uint64
+	shardWaitMaxNs     [64]atomic.Uint64
 	shardRunNs         [64]atomic.Uint64
+	shardRunMaxNs      [64]atomic.Uint64
 	shardTurns         [64]atomic.Uint64
 	shardQueueSum      [64]atomic.Uint64
 	shardQueueMax      [64]atomic.Uint64
@@ -265,12 +275,12 @@ func (l *Loop) ServeWithHandlers(listener net.Listener, onAccept func(*Conn) err
 		for i := range l.workerQueues {
 			l.workerQueues[i] = make(chan *Conn, capacity)
 			l.workersWG.Add(1)
-			go l.worker(l.workerQueues[i])
+			go l.worker(l.workerQueues[i], i)
 		}
 	} else {
 		for i := 0; i < l.workers; i++ {
 			l.workersWG.Add(1)
-			go l.worker(l.workerQueue)
+			go l.worker(l.workerQueue, i)
 		}
 	}
 	l.acceptWG.Add(1)
@@ -643,7 +653,12 @@ func (l *Loop) reportStats() {
 			if depthSamples > 0 {
 				depthAverage = float64(depthSum) / float64(depthSamples)
 			}
-			fmt.Fprintf(os.Stderr, " shard=%d turns=%d queue_wait_ns=%d worker_run_ns=%d queue_depth_avg=%.2f queue_depth_max=%d", shard, turns, wait, run, depthAverage, l.shardQueueMax[shard].Load())
+			avgWaitUs, avgRunUs := float64(0), float64(0)
+			if turns > 0 {
+				avgWaitUs = float64(wait) / float64(turns) / 1000
+				avgRunUs = float64(run) / float64(turns) / 1000
+			}
+			fmt.Fprintf(os.Stderr, " shard=%d turns=%d queue_wait_ns=%d queue_wait_avg_us=%.2f queue_wait_max_ns=%d worker_run_ns=%d worker_run_avg_us=%.2f worker_run_max_ns=%d queue_depth_avg=%.2f queue_depth_max=%d", shard, turns, wait, avgWaitUs, l.shardWaitMaxNs[shard].Load(), run, avgRunUs, l.shardRunMaxNs[shard].Load(), depthAverage, l.shardQueueMax[shard].Load())
 		}
 		fmt.Fprintln(os.Stderr)
 	}
@@ -736,8 +751,14 @@ func (l *Loop) schedule(c *Conn) {
 // worker consumes the shared bounded FIFO queue. A shared queue avoids the
 // per-request scan of worker shards and naturally assigns the next task to the
 // first worker that becomes available.
-func (l *Loop) worker(queue <-chan *Conn) {
+func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 	defer l.workersWG.Done()
+	var workerTraceCtx context.Context
+	var workerTraceTask *trace.Task
+	if trace.IsEnabled() {
+		workerTraceCtx, workerTraceTask = trace.NewTask(context.Background(), fmt.Sprintf("epoll.worker.%d", workerID))
+		defer workerTraceTask.End()
+	}
 	for {
 		if l.closed.Load() {
 			return
@@ -746,7 +767,13 @@ func (l *Loop) worker(queue <-chan *Conn) {
 		if !ok || first == nil || l.closed.Load() {
 			return
 		}
+		if workerTraceCtx != nil {
+			trace.Logf(workerTraceCtx, "epoll.worker", "dequeue conn_event=%d shard=%d", first.eventKey, first.workerShard)
+		}
 		l.processWorkerConn(first)
+		if workerTraceCtx != nil {
+			trace.Logf(workerTraceCtx, "epoll.worker", "turn-complete conn_event=%d shard=%d", first.eventKey, first.workerShard)
+		}
 		if l.workerOwnedIO && l.pendingCount.Load() > 0 {
 			l.promotePending()
 		}
@@ -755,18 +782,22 @@ func (l *Loop) worker(queue <-chan *Conn) {
 
 func (l *Loop) processWorkerConn(c *Conn) {
 	var workerStarted time.Time
+	traceCtx := c.currentTraceContext()
+	shard := c.workerShard
 	if l.statsEnabled {
 		workerStarted = time.Now()
 		if queuedAt := c.scheduledAt.Swap(0); queuedAt > 0 {
 			queueWait := uint64(workerStarted.UnixNano() - queuedAt)
 			l.workerQueueWaitNs.Add(queueWait)
-			shard := c.workerShard
 			if shard >= 0 && shard < len(l.shardWaitNs) {
 				l.shardWaitNs[shard].Add(queueWait)
+				recordAtomicMax(&l.shardWaitMaxNs[shard], queueWait)
+			}
+			if traceCtx != nil {
+				trace.Logf(traceCtx, "epoll.worker", "dequeue shard=%d queue_wait_ns=%d", shard, queueWait)
 			}
 		}
 		l.workerTurns.Add(1)
-		shard := c.workerShard
 		if shard >= 0 && shard < len(l.shardTurns) {
 			l.shardTurns[shard].Add(1)
 		}
@@ -775,6 +806,10 @@ func (l *Loop) processWorkerConn(c *Conn) {
 			l.workerRunNs.Add(duration)
 			if shard >= 0 && shard < len(l.shardRunNs) {
 				l.shardRunNs[shard].Add(duration)
+				recordAtomicMax(&l.shardRunMaxNs[shard], duration)
+			}
+			if traceCtx != nil {
+				trace.Logf(traceCtx, "epoll.worker", "run-complete shard=%d worker_run_ns=%d", shard, duration)
 			}
 		}()
 	}
@@ -782,7 +817,6 @@ func (l *Loop) processWorkerConn(c *Conn) {
 		l.processWorkerOwnedConn(c)
 		return
 	}
-	traceCtx := c.currentTraceContext()
 	if traceCtx != nil {
 		trace.Log(traceCtx, "epoll.queue", "worker-started")
 	}

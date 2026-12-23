@@ -1676,3 +1676,35 @@ focused half-close/backpressure tests passed, but the 1,024-connection stress
 matrix hit a client request timeout. The experiment was reverted; it is not in
 the runtime. This reinforces the requirement to preserve per-connection
 serialization and backpressure semantics before considering a new scheduler.
+
+### Worker trace correlation and shard service-time visibility (2026-12-23)
+
+The next diagnostic increment keeps the scheduling model unchanged and adds
+correlation rather than a new dispatch policy:
+
+- Each shared-queue Worker goroutine is represented as a named runtime-trace
+task (`epoll.worker.N`). Its dequeue and turn-complete events include the
+connection event key and assigned shard, making Worker goroutine activity
+visible alongside Go scheduler state in an execution trace.
+- Connection trace contexts receive queue-dequeue events with the measured
+queue residence time and shard, followed by measured Worker turn duration.
+This links the request/connection trace to the Worker trace without relying on
+wall-clock correlation across goroutines.
+- Per-shard stats now include average and maximum queue wait and Worker run
+time, in addition to cumulative totals and queue-depth samples. This helps
+separate a shard with many expensive turns from one with a long queue.
+
+The runtime-trace task instrumentation is active only while `runtime/trace` is
+enabled when the Worker goroutine starts; start the trace before starting the
+server so the long-lived Worker tasks are present in the capture. Aggregate
+timing and per-shard max counters remain behind
+`FRAMEWORK_EPOLL_STATS=1`. Trace collection itself is diagnostic and must not
+be used as the uninstrumented throughput result; compare trace-on and trace-off
+runs to quantify its overhead.
+
+The measurements are intentionally descriptive: queue residence still
+includes both time waiting for a Worker to receive the task and time a runnable
+Worker waits for Go runtime scheduling. The execution trace is required to
+separate those intervals. These counters do not claim to measure runnable
+latency directly, and no queue, Worker-count, or shard-assignment policy has
+been changed.
