@@ -1551,3 +1551,21 @@ benchmark or the 64 KiB upload benchmark consistently. The remaining CPU profile
 shows very little mutex contention. The next investigation should compare the
 raw socket write and custom `epoll_wait` costs against Go's runtime netpoll path,
 not add more speculative lock elision.
+
+### Raw write versus Go net.Conn write microbenchmark
+
+A standalone loopback TCP microbenchmark compared `net.Conn.Write` with one
+`syscall.Write` on the accepted socket, using a 1-byte payload to avoid filling
+the nonblocking send queue. Across five 3-second samples, `net.Conn.Write` was
+about 7.1–7.6 us/op and raw `syscall.Write` about 6.7–7.6 us/op. The ranges
+substantially overlap. A 64-byte variant hit partial writes/EAGAIN in the raw
+case and was not treated as a valid apples-to-apples comparison.
+
+This does not support replacing Reactor's raw write with `net.Conn.Write` as a
+standalone optimization. In the hosted profile, Reactor's `unix.Write` path
+accounted for about 13.24 s cumulative over 1.66 million requests, while
+`unix.EpollWait` accounted for about 4.92 s. Standard's `net.Conn.Write` path
+accounted for about 17.36 s over 2.64 million requests, and `runtime.netpoll`
+about 1.05 s. These profile stacks are not a perfect syscall-for-syscall
+comparison, but they point to event wait/dispatch as a stronger next hypothesis
+than swapping the write wrapper.
