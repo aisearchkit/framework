@@ -1479,3 +1479,53 @@ four-worker CI run was also below acceptance, but was not consistently worse
 across all scenarios. The workflow therefore retains its original four-worker
 setting rather than promoting a host-specific tuning result. Worker count
 remains an open workload/host-dependent variable.
+
+### Cross-connection pooled request-buffer experiment (2026-12-23)
+
+The 64 KiB buffered-upload profile identified `byteRing.grow` as an avoidable
+allocation source. Before this experiment, the ring grew through the 4/8/16/32/64/128 KiB
+classes for each upload. `TakeBuffered` transferred the final ring allocation to
+request state, and the intermediate allocations were discarded; a persistent
+upload connection therefore repeated the same growth and copy sequence on every
+request.
+
+The retained prototype adds power-of-two shared buffer pools for 4 KiB through
+1 MiB ring storage. Ring growth returns superseded storage to the matching pool;
+large completed request buffers are returned after the handler has finished,
+while small buffers retain the existing per-connection spare-buffer behavior.
+Buffers larger than 1 MiB are not retained by the shared pool. The pool is
+process-local and uses `sync.Pool`, so it is opportunistic rather than a hard
+memory-capacity guarantee.
+
+On the same Linux/amd64 Box host (`GOMAXPROCS=2`, four Reactor workers, worker-owned
+I/O), the profiled persistent-connection 64 KiB upload benchmark changed from
+114.7 us/op, 257,153 B/op and 7 allocs/op to 63.6 us/op, 202 B/op and 6 allocs/op.
+This is a substantial reduction in allocation pressure and a repeatable local
+latency improvement; it is not evidence of parity with Standard.
+
+A three-run independent-process stress matrix (512/1,024/4,096 idle connections,
+64 clients, 5,000 requests, 500 churn cycles and 64 KiB buffered uploads) showed:
+
+| Idle connections | Request throughput ratio | Request p95 ratio | Upload throughput ratio | Upload p95 ratio |
+|---:|---:|---:|---:|---:|
+| 512 | 0.591 | 1.639x | 0.906 | 1.086x |
+| 1,024 | 0.666 | 1.516x | 1.125 | 1.013x |
+| 4,096 | 0.719 | 1.064x | 1.554 | 0.599x |
+
+HeapAlloc and RSS remained below Standard (ratios 0.61–0.62 and 0.53–0.57
+respectively), with zero request errors. The 64 KiB upload path improved materially
+at 1,024 and 4,096 connections, but missed the upload gate at 512 connections.
+The main request throughput and p95 gates still fail at every connection count;
+the complete aggregate gate therefore remains failed. Keep Standard as the
+reference and do not merge on the strength of the upload result alone.
+
+The 1 MiB buffered-upload benchmark remains a separate unresolved case: Reactor
+was approximately 0.84–1.02 ms/op versus 0.22 ms/op for Standard, with about
+2.35 MB/op and 18 allocs/op. The 2 MiB ring capacity needed for a 1 MiB body plus
+headers is intentionally outside the current shared pool limit. Extending the
+pool to retain 2 MiB buffers without a memory-residency analysis would risk
+trading CPU/allocation pressure for excessive retained memory.
+
+A separate shared-epoll/multiple-waiter prototype was also rejected. It could
+not reliably preserve the existing event/handler progress contract and caused
+idle keep-alive tests to hang; no shared-poller code remains in the runtime.

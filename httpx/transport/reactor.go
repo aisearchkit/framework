@@ -66,15 +66,14 @@ func releaseNativeWriter(bw *bufio.Writer, pooled bool) {
 // are when StreamRequestBody is false); streaming bodies and TLS listeners use
 // the standard transport.
 type Reactor struct {
-	mu             sync.Mutex
-	nativeLoop     interface{ Shutdown(context.Context) error }
-	fallback       bool
-	serving        bool
-	active         atomic.Int64
-	ipMu           sync.Mutex
-	ipCounts       map[string]int
-	ctxPool        sync.Pool
-	requestBufPool sync.Pool
+	mu         sync.Mutex
+	nativeLoop interface{ Shutdown(context.Context) error }
+	fallback   bool
+	serving    bool
+	active     atomic.Int64
+	ipMu       sync.Mutex
+	ipCounts   map[string]int
+	ctxPool    sync.Pool
 }
 
 func NewReactor() *Reactor    { return &Reactor{} }
@@ -204,30 +203,16 @@ func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnS
 	}
 	old := state.pending
 	var next []byte
-	if pooled := r.requestBufPool.Get(); pooled != nil {
-		candidate := pooled.([]byte)
-		if cap(candidate) >= required {
-			next = candidate[:len(old)]
-		}
-	}
-	if next == nil {
+	if allocator, ok := conn.(interface{ AcquireBuffer(int) []byte }); ok {
+		next = allocator.AcquireBuffer(required)[:len(old)]
+	} else {
 		next = make([]byte, len(old), required)
 	}
 	copyRegion := startTraceRegion("reactor.request-buffer.grow-copy")
 	copy(next, old)
 	endTraceRegion(copyRegion)
 	state.pending = next
-	if cap(old) > 64<<10 {
-		r.releaseRequestBuffer(old)
-	} else {
-		conn.RecycleBuffer(old)
-	}
-}
-
-func (r *Reactor) releaseRequestBuffer(buf []byte) {
-	if cap(buf) > 64<<10 && cap(buf) <= 1<<20 {
-		r.requestBufPool.Put(buf[:0])
-	}
+	conn.RecycleBuffer(old)
 }
 
 func (r *Reactor) serveFallback(server *fasthttp.Server, listener net.Listener) error {

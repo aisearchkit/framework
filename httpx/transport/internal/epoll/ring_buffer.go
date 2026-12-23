@@ -2,9 +2,50 @@
 
 package epoll
 
+import "sync"
+
 // byteRing is a connection-owned circular input buffer. It avoids compacting
 // unread bytes after partial consumption; data is linearized only when a
 // caller explicitly requests a contiguous view of wrapped input.
+const maxPooledByteRingCapacity = 1 << 20
+
+var byteRingStoragePools [9]sync.Pool
+
+// acquireByteRingStorage reuses power-of-two buffers across connections. The
+// 4 KiB..1 MiB classes cover normal request frames; larger frames remain
+// allocatable but are deliberately not retained in the shared pool.
+func acquireByteRingStorage(required int) []byte {
+	capacity := defaultReadBuffer
+	for capacity < required {
+		capacity <<= 1
+	}
+	if capacity <= maxPooledByteRingCapacity {
+		index := 0
+		for size := defaultReadBuffer; size < capacity; size <<= 1 {
+			index++
+		}
+		if pooled := byteRingStoragePools[index].Get(); pooled != nil {
+			return pooled.([]byte)[:capacity]
+		}
+	}
+	return make([]byte, capacity)
+}
+
+func releaseByteRingStorage(storage []byte) {
+	capacity := cap(storage)
+	if capacity < defaultReadBuffer || capacity > maxPooledByteRingCapacity {
+		return
+	}
+	index := 0
+	for size := defaultReadBuffer; size < capacity; size <<= 1 {
+		index++
+	}
+	if defaultReadBuffer<<index != capacity {
+		return
+	}
+	byteRingStoragePools[index].Put(storage[:capacity])
+}
+
 type byteRing struct {
 	data        []byte
 	read, write int
@@ -20,7 +61,7 @@ func newByteRing(storage []byte) byteRing {
 
 func (r *byteRing) writable() []byte {
 	if len(r.data) == 0 {
-		r.data = make([]byte, defaultReadBuffer)
+		r.data = acquireByteRingStorage(defaultReadBuffer)
 	}
 	if r.size == len(r.data) {
 		r.grow()
@@ -54,7 +95,7 @@ func (r *byteRing) grow() {
 	if capacity < defaultReadBuffer {
 		capacity = defaultReadBuffer
 	}
-	next := make([]byte, capacity)
+	next := acquireByteRingStorage(capacity)
 	if r.size > 0 {
 		first := r.size
 		if first > len(old)-r.read {
@@ -66,6 +107,7 @@ func (r *byteRing) grow() {
 	r.data = next
 	r.read = 0
 	r.write = r.size
+	releaseByteRingStorage(old)
 }
 
 func (r *byteRing) consume(n int) {

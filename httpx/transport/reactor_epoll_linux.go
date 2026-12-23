@@ -272,7 +272,7 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		state.pending = state.pending[:frame]
 		processErr := r.processBytes(server, maxBody, conn, state)
 		if cap(frameBuffer) > 64<<10 && frame > headerEnd+4 {
-			r.releaseRequestBuffer(frameBuffer)
+			conn.RecycleBuffer(frameBuffer)
 		}
 		if processErr != nil {
 			return processErr
@@ -286,11 +286,7 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		return conn.Close()
 	}
 	if len(state.pending) == 0 {
-		if cap(state.pending) > 64<<10 {
-			r.releaseRequestBuffer(state.pending)
-		} else {
-			conn.RecycleBuffer(state.pending)
-		}
+		conn.RecycleBuffer(state.pending)
 		state.pending = nil
 	}
 	return errReactorWouldBlock
@@ -474,6 +470,7 @@ func (c epollReactorConn) Close() error               { return c.Conn.CloseAfter
 func (c epollReactorConn) Writer() reactorConnWriter  { return epollReactorWriter{Conn: c.Conn} }
 func (c epollReactorConn) TakeBuffered() []byte       { return c.Conn.TakeBuffered() }
 func (c epollReactorConn) RecycleBuffer(p []byte)     { c.Conn.RecycleBuffer(p) }
+func (c epollReactorConn) AcquireBuffer(n int) []byte { return c.Conn.AcquireBuffer(n) }
 func (c epollReactorConn) ReadError() error           { return c.Conn.ReadError() }
 func (c epollReactorConn) ReadDeadlineActive() bool   { return c.Conn.ReadDeadlineActive() }
 func (c epollReactorConn) WriteDeadlineActive() bool  { return c.Conn.WriteDeadlineActive() }

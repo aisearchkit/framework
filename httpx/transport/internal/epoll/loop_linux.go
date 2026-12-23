@@ -926,7 +926,16 @@ func (c *Conn) TakeBuffered() []byte {
 	return out
 }
 
+// AcquireBuffer obtains a pooled, power-of-two buffer for request framing.
+func (c *Conn) AcquireBuffer(required int) []byte {
+	return acquireByteRingStorage(required)
+}
+
 func (c *Conn) RecycleBuffer(buf []byte) {
+	if cap(buf) > 64<<10 {
+		releaseByteRingStorage(buf)
+		return
+	}
 	if cap(buf) < defaultReadBuffer {
 		return
 	}
