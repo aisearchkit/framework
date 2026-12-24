@@ -1762,3 +1762,65 @@ Regression coverage verifies parameter backtracking, four inline parameters,
 terminal wildcard capture, and zero allocations when a matched parameter is
 not read. See `docs/engineering/verification-contracts.md` for the borrowed
 request-path lifetime contract.
+
+### Dispatcher-owned Reactor scheduling diagnostic baseline (2026-12-23)
+
+A controlled local matrix compared Standard and the default Dispatcher-owned
+Reactor path on one Linux/amd64 runner (AMD EPYC 9254, Go 1.27.4,
+GOMAXPROCS=2, four explicitly configured Reactor workers, 32 clients, five
+seconds per case). Worker-owned I/O and Worker Poller flags were explicitly
+unset. The raw CPU profiles, benchmark JSON, execution traces and
+scheduler-delay profiles are retained in the local
+`artifacts/transport-diagnostics-A/` directory; the profile script is
+reproducible with `scripts/profile-transport-matrix.sh`.
+
+Untraced CPU-profile samples per completed request were approximately 12.85 µs
+for Standard and 18.52 µs for Reactor with stats disabled (1.44x). With stats
+enabled they were approximately 12.56 µs and 18.05 µs respectively. These are
+sampling estimates, not wall-clock request latency or exact CPU cycles.
+
+The Reactor stats-enabled run recorded:
+
+- 375,545 successful write-queue enqueues for 375,545 requests (about one per
+  request), with zero duplicate/coalesced enqueues.
+- 50,777 non-empty write batches, or about 0.135 queue-wakeup writes per
+  request; each batch contained about 7.4 connections on average.
+- 24,034,934 copied response bytes, about 64 bytes per request.
+- 33.05 seconds of cumulative write-queue residence, about 88 µs per enqueue.
+- 15.61 seconds of cumulative Worker queue residence, about 41.6 µs per turn.
+
+The 88 µs and 41.6 µs values are aggregate queue-residence sums divided by
+request/turn counts. They are not end-to-end latency and cannot be expressed as
+a fraction of request latency without a matching untraced latency measurement.
+The `eventfd_write_calls` counter covers `wakeDispatcher` writes for the
+write/ready queues, not every write to the shared wakefd (the accept loop has
+its own write path). `eventfd_read_calls` counts successful dispatcher reads
+from that shared wakefd.
+
+The CPU profile showed more Go scheduler activity on Reactor: cumulative
+`runtime.findRunnable` was 18.17% versus 6.86% for Standard, and flat
+`runtime.futex` was 4.28% versus 0.75%. `Loop.schedule` itself was about 1.18%
+flat. `drainPendingTasks` cumulative time must not be treated as queue-management
+CPU alone because it includes `Conn.writeReady` and the socket write syscall.
+The trace-on runs reduced Reactor throughput by roughly 81-83%; their scheduler
+latencies are attribution-only and must not be used as normal-runtime latency
+or acceptance data.
+
+This baseline does not support prioritizing eventfd wake frequency or response
+copy volume: both are already low per request. The next runtime experiments
+should target Dispatcher-to-Worker scheduling and the request execution path,
+with untraced paired throughput, p95/p99 and upload results as acceptance
+criteria. A lower syscall count or queue-wait sum alone is not sufficient to
+retain a change.
+
+**Configuration caveat:** the local A matrix above explicitly used four
+Workers. With `GOMAXPROCS=2`, the current `defaultReactorWorkers` returns two,
+so that A sample isolates Dispatcher-owned I/O but is not the full production
+default worker-count configuration. The merged PR's performance and profile
+jobs also explicitly set four Workers and `FRAMEWORK_EPOLL_WORKER_IO=1`; their
+red performance gate therefore measured the opt-in Worker-owned-I/O mode, not
+the default Dispatcher-owned mode. The follow-up diagnostic workflow removes
+those overrides and records the effective default worker count. Its profile
+client parallelism is reduced to eight so the two-worker default can be
+profiled without client-side timeouts. Do not use the previous Worker-owned-I/O
+gate as evidence that the default Dispatcher-owned path has the same ratios.

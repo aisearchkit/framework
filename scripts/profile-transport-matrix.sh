@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$ROOT/artifacts/transport-diagnostics}"
 GOMAXPROCS="${GOMAXPROCS:-2}"
-EPOLL_WORKERS="${FRAMEWORK_EPOLL_WORKERS:-4}"
+EPOLL_WORKERS="${FRAMEWORK_EPOLL_WORKERS:-}"
 DURATION="${DURATION:-15s}"
-PARALLELISM="${PARALLELISM:-64}"
+PARALLELISM="${PARALLELISM:-8}"
 mkdir -p "$OUT_DIR"
 BIN="$OUT_DIR/transportprofile"
 (cd "$ROOT" && go build -o "$BIN" ./cmd/transportprofile)
@@ -16,7 +16,7 @@ BIN="$OUT_DIR/transportprofile"
   echo "uname=$(uname -a)"
   echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
   echo "gomaxprocs=$GOMAXPROCS"
-  echo "epoll_workers=$EPOLL_WORKERS"
+  echo "epoll_workers=${EPOLL_WORKERS:-default}"
   echo "reactor_io_mode=default-dispatcher-owned"
   echo "duration=$DURATION"
   echo "parallelism=$PARALLELISM"
@@ -32,8 +32,13 @@ run_case() {
   local port=18080
   [[ "$backend" == reactor ]] && port=18081
   [[ "$stats" == 1 ]] && export FRAMEWORK_EPOLL_STATS=1 || unset FRAMEWORK_EPOLL_STATS || true
-  export GOMAXPROCS FRAMEWORK_EPOLL_WORKERS="$EPOLL_WORKERS"
-  # A measures the default Dispatcher-owned Reactor write path. Do not
+  export GOMAXPROCS
+  if [[ -n "$EPOLL_WORKERS" ]]; then
+    export FRAMEWORK_EPOLL_WORKERS="$EPOLL_WORKERS"
+  else
+    unset FRAMEWORK_EPOLL_WORKERS || true
+  fi
+  # Measure the configured/default Dispatcher-owned Reactor path. Do not
   # inherit Worker-owned IO or Worker Poller settings from the shell.
   unset FRAMEWORK_EPOLL_WORKER_IO FRAMEWORK_EPOLL_WORKER_POLLER
   local -a trace_args=()
