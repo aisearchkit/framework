@@ -81,21 +81,33 @@ run_case() {
 }
 
 # Four untraced CPU-profile cases: same runner, same binary, same workload.
-for backend in standard reactor; do
-  for stats in 0 1; do
+# Reverse backend order for the second stats pair to reduce systematic drift.
+for stats in 0 1; do
+  if [[ "$stats" == 0 ]]; then
+    backends=(standard reactor)
+  else
+    backends=(reactor standard)
+  fi
+  for backend in "${backends[@]}"; do
     run_case "$backend" "$stats" ""
   done
 done
-# Four separate traced cases. Trace-on results are attribution-only and must
-# never be compared as throughput acceptance samples.
-for backend in standard reactor; do
-  for stats in 0 1; do
+# Four separate traced cases. Reverse the first pair's order relative to the
+# untraced matrix. Trace-on results are attribution-only, never acceptance data.
+for stats in 0 1; do
+  if [[ "$stats" == 0 ]]; then
+    backends=(reactor standard)
+  else
+    backends=(standard reactor)
+  fi
+  for backend in "${backends[@]}"; do
     run_case "$backend" "$stats" trace
   done
 done
 
 cat > "$OUT_DIR/README.txt" <<'TXT'
 Eight isolated server-process samples were captured sequentially on one runner.
+Backend order is alternated across stats pairs to reduce sequential runner drift.
 The four non-traced runs contain raw CPU profiles and benchmark JSON. The four
 trace runs contain raw Go execution traces, scheduler-delay pprof files, parsed
 runtime trace events and benchmark JSON. All cases use the same Go binary,

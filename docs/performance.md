@@ -1824,3 +1824,72 @@ those overrides and records the effective default worker count. Its profile
 client parallelism is reduced to eight so the two-worker default can be
 profiled without client-side timeouts. Do not use the previous Worker-owned-I/O
 gate as evidence that the default Dispatcher-owned path has the same ratios.
+
+### Initial default Dispatcher-owned Reactor CI baseline (2026-12-24, before Keep-Alive warmup correction)
+
+The first corrected CI matrix (before the later Keep-Alive warmup correction) ran with GOMAXPROCS=2, the runtime-default two
+Reactor Workers, Worker-owned I/O disabled, Worker Poller disabled, and three
+independent Standard/Reactor pairs at each idle-connection population. Each
+connection population ran on its own GitHub-hosted runner; Standard and Reactor
+within a population ran sequentially on that same runner, with the execution
+order alternated between repetitions. Do not compare absolute RPS across the
+512/1,024/4,096 jobs because those jobs can be assigned different host CPUs.
+
+The median of the three samples was:
+
+| Idle connections | Standard RPS | Reactor RPS | Reactor / Standard | Standard P95 | Reactor P95 | Standard P99 | Reactor P99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 78,085 | 50,203 | 0.643 | 1,691 µs | 2,118 µs | 2,655 µs | 3,465 µs |
+| 1,024 | 93,699 | 58,165 | 0.621 | 1,214 µs | 2,296 µs | 2,507 µs | 3,906 µs |
+| 4,096 | 90,188 | 45,823 | 0.508 | 1,229 µs | 2,346 µs | 1,946 µs | 3,596 µs |
+
+All recorded plain-request and upload workloads completed with zero errors.
+Buffered-upload throughput ratios were 0.861, 1.061, and 0.435 respectively.
+The strict Standard-relative performance gate therefore failed on throughput
+and tail latency in the default Reactor path. This is an observed baseline
+regression, not a passing performance result and not a reason to weaken the
+acceptance thresholds.
+
+The independent-process transportprofile run on the diagnostics runner also
+measured 186,118 RPS for Standard and 98,976 RPS for default Reactor (0 errors,
+15 seconds each; ratio 0.532). This avoids client CPU/profile contamination and
+corroborates the stress-matrix result. The stress harness itself runs its
+client and server in the same OS process, so its throughput and latency are
+co-located end-to-end measurements; its RSS, heap and goroutine values include
+both client and server. Use the separate-process profile benchmark for
+server-only CPU attribution.
+
+The stress harness now warms one persistent HTTP/1.1 connection per worker
+before timed request and upload samples. This excludes initial TCP connection
+setup and first-request effects from steady-state latency/upload measurements;
+connection churn remains a separate phase. warmup_requests records the
+excluded warmup count in each result. The workflow concurrency policy no
+longer cancels an in-progress push benchmark when a manual run is dispatched,
+so raw paired samples are retained.
+
+**Acceptance status:** this PR corrects the default-mode measurement and
+records the current regression. It does not claim Reactor has met the Standard
+performance threshold. Runtime optimization and re-validation remain a
+separate required step.
+
+A same-runner local confirmation was repeated after adding explicit Keep-Alive
+warmup to the stress harness (AMD EPYC 9254, GOMAXPROCS=2/default two Workers,
+Worker-owned I/O and Worker Poller disabled, three paired repetitions per
+connection population, 500 churn cycles, 5,000 requests, concurrency 64,
+64 KiB uploads, TLS disabled). The hold period was shortened to one second for
+this local confirmation. Median request throughput remained lower for Reactor:
+
+| Idle connections | Standard RPS | Reactor RPS | Reactor / Standard | Standard P95 | Reactor P95 | Standard P99 | Reactor P99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 45,388 | 29,643 | 0.653 | 3,095 µs | 4,437 µs | 4,178 µs | 7,951 µs |
+| 1,024 | 45,896 | 36,902 | 0.804 | 2,577 µs | 3,318 µs | 4,316 µs | 4,088 µs |
+| 4,096 | 49,898 | 32,603 | 0.653 | 2,330 µs | 4,066 µs | 3,611 µs | 8,686 µs |
+
+The warmed local buffered-upload throughput ratios were 1.197, 0.717, and
+0.583; concurrent streaming-upload ratios were 0.965, 1.108, and 0.703.
+All request and upload samples completed without errors. This is a reduced
+local confirmation, not a replacement for the full CI matrix, but it shows
+that excluding initial Keep-Alive connection setup does not remove the
+steady-state Reactor request-throughput regression. The diagnostic matrix now
+alternates Standard/Reactor order across stats pairs to reduce sequential
+runner drift.

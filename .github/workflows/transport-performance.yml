@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: transport-performance-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve raw paired samples; a manual dispatch must not cancel a push run.
+  cancel-in-progress: false
 
 jobs:
   benchmark:
