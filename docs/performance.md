@@ -1762,3 +1762,163 @@ Regression coverage verifies parameter backtracking, four inline parameters,
 terminal wildcard capture, and zero allocations when a matched parameter is
 not read. See `docs/engineering/verification-contracts.md` for the borrowed
 request-path lifetime contract.
+
+### Dispatcher-owned Reactor scheduling diagnostic baseline (2026-12-23)
+
+A controlled local matrix compared Standard and the default Dispatcher-owned
+Reactor path on one Linux/amd64 runner (AMD EPYC 9254, Go 1.27.4,
+GOMAXPROCS=2, four explicitly configured Reactor workers, 32 clients, five
+seconds per case). Worker-owned I/O and Worker Poller flags were explicitly
+unset. The raw CPU profiles, benchmark JSON, execution traces and
+scheduler-delay profiles are retained in the local
+`artifacts/transport-diagnostics-A/` directory; the profile script is
+reproducible with `scripts/profile-transport-matrix.sh`.
+
+Untraced CPU-profile samples per completed request were approximately 12.85 µs
+for Standard and 18.52 µs for Reactor with stats disabled (1.44x). With stats
+enabled they were approximately 12.56 µs and 18.05 µs respectively. These are
+sampling estimates, not wall-clock request latency or exact CPU cycles.
+
+The Reactor stats-enabled run recorded:
+
+- 375,545 successful write-queue enqueues for 375,545 requests (about one per
+  request), with zero duplicate/coalesced enqueues.
+- 50,777 non-empty write batches, or about 0.135 queue-wakeup writes per
+  request; each batch contained about 7.4 connections on average.
+- 24,034,934 copied response bytes, about 64 bytes per request.
+- 33.05 seconds of cumulative write-queue residence, about 88 µs per enqueue.
+- 15.61 seconds of cumulative Worker queue residence, about 41.6 µs per turn.
+
+The 88 µs and 41.6 µs values are aggregate queue-residence sums divided by
+request/turn counts. They are not end-to-end latency and cannot be expressed as
+a fraction of request latency without a matching untraced latency measurement.
+The `eventfd_write_calls` counter covers `wakeDispatcher` writes for the
+write/ready queues, not every write to the shared wakefd (the accept loop has
+its own write path). `eventfd_read_calls` counts successful dispatcher reads
+from that shared wakefd.
+
+The CPU profile showed more Go scheduler activity on Reactor: cumulative
+`runtime.findRunnable` was 18.17% versus 6.86% for Standard, and flat
+`runtime.futex` was 4.28% versus 0.75%. `Loop.schedule` itself was about 1.18%
+flat. `drainPendingTasks` cumulative time must not be treated as queue-management
+CPU alone because it includes `Conn.writeReady` and the socket write syscall.
+The trace-on runs reduced Reactor throughput by roughly 81-83%; their scheduler
+latencies are attribution-only and must not be used as normal-runtime latency
+or acceptance data.
+
+This baseline does not support prioritizing eventfd wake frequency or response
+copy volume: both are already low per request. The next runtime experiments
+should target Dispatcher-to-Worker scheduling and the request execution path,
+with untraced paired throughput, p95/p99 and upload results as acceptance
+criteria. A lower syscall count or queue-wait sum alone is not sufficient to
+retain a change.
+
+**Configuration caveat:** the local A matrix above explicitly used four
+Workers. With `GOMAXPROCS=2`, the current `defaultReactorWorkers` returns two,
+so that A sample isolates Dispatcher-owned I/O but is not the full production
+default worker-count configuration. The merged PR's performance and profile
+jobs also explicitly set four Workers and `FRAMEWORK_EPOLL_WORKER_IO=1`; their
+red performance gate therefore measured the opt-in Worker-owned-I/O mode, not
+the default Dispatcher-owned mode. The follow-up diagnostic workflow removes
+those overrides and records the effective default worker count. Its profile
+client parallelism is reduced to eight so the two-worker default can be
+profiled without client-side timeouts. Do not use the previous Worker-owned-I/O
+gate as evidence that the default Dispatcher-owned path has the same ratios.
+
+### Initial default Dispatcher-owned Reactor CI baseline (2026-12-24, before Keep-Alive warmup correction)
+
+The first corrected CI matrix (before the later Keep-Alive warmup correction) ran with GOMAXPROCS=2, the runtime-default two
+Reactor Workers, Worker-owned I/O disabled, Worker Poller disabled, and three
+independent Standard/Reactor pairs at each idle-connection population. Each
+connection population ran on its own GitHub-hosted runner; Standard and Reactor
+within a population ran sequentially on that same runner, with the execution
+order alternated between repetitions. Do not compare absolute RPS across the
+512/1,024/4,096 jobs because those jobs can be assigned different host CPUs.
+
+The median of the three samples was:
+
+| Idle connections | Standard RPS | Reactor RPS | Reactor / Standard | Standard P95 | Reactor P95 | Standard P99 | Reactor P99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 78,085 | 50,203 | 0.643 | 1,691 µs | 2,118 µs | 2,655 µs | 3,465 µs |
+| 1,024 | 93,699 | 58,165 | 0.621 | 1,214 µs | 2,296 µs | 2,507 µs | 3,906 µs |
+| 4,096 | 90,188 | 45,823 | 0.508 | 1,229 µs | 2,346 µs | 1,946 µs | 3,596 µs |
+
+All recorded plain-request and upload workloads completed with zero errors.
+Buffered-upload throughput ratios were 0.861, 1.061, and 0.435 respectively.
+The strict Standard-relative performance gate therefore failed on throughput
+and tail latency in the default Reactor path. This is an observed baseline
+regression, not a passing performance result and not a reason to weaken the
+acceptance thresholds.
+
+The independent-process transportprofile run on the diagnostics runner also
+measured 186,118 RPS for Standard and 98,976 RPS for default Reactor (0 errors,
+15 seconds each; ratio 0.532). This avoids client CPU/profile contamination and
+corroborates the stress-matrix result. The stress harness itself runs its
+client and server in the same OS process, so its throughput and latency are
+co-located end-to-end measurements; its RSS, heap and goroutine values include
+both client and server. Use the separate-process profile benchmark for
+server-only CPU attribution.
+
+The stress harness now warms one persistent HTTP/1.1 connection per worker
+before timed request and upload samples. This excludes initial TCP connection
+setup and first-request effects from steady-state latency/upload measurements;
+connection churn remains a separate phase. warmup_requests records the
+excluded warmup count in each result. The workflow concurrency policy no
+longer cancels an in-progress push benchmark when a manual run is dispatched,
+so raw paired samples are retained.
+
+**Acceptance status:** this PR corrects the default-mode measurement and
+records the current regression. It does not claim Reactor has met the Standard
+performance threshold. Runtime optimization and re-validation remain a
+separate required step.
+
+A same-runner local confirmation was repeated after adding explicit Keep-Alive
+warmup to the stress harness (AMD EPYC 9254, GOMAXPROCS=2/default two Workers,
+Worker-owned I/O and Worker Poller disabled, three paired repetitions per
+connection population, 500 churn cycles, 5,000 requests, concurrency 64,
+64 KiB uploads, TLS disabled). The hold period was shortened to one second for
+this local confirmation. Median request throughput remained lower for Reactor:
+
+| Idle connections | Standard RPS | Reactor RPS | Reactor / Standard | Standard P95 | Reactor P95 | Standard P99 | Reactor P99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 45,388 | 29,643 | 0.653 | 3,095 µs | 4,437 µs | 4,178 µs | 7,951 µs |
+| 1,024 | 45,896 | 36,902 | 0.804 | 2,577 µs | 3,318 µs | 4,316 µs | 4,088 µs |
+| 4,096 | 49,898 | 32,603 | 0.653 | 2,330 µs | 4,066 µs | 3,611 µs | 8,686 µs |
+
+The warmed local buffered-upload throughput ratios were 1.197, 0.717, and
+0.583; concurrent streaming-upload ratios were 0.965, 1.108, and 0.703.
+All request and upload samples completed without errors. This is a reduced
+local confirmation, not a replacement for the full CI matrix, but it shows
+that excluding initial Keep-Alive connection setup does not remove the
+steady-state Reactor request-throughput regression. The diagnostic matrix now
+alternates Standard/Reactor order across stats pairs to reduce sequential
+runner drift.
+
+### 4096-connection / 32-64 concurrency stability finding
+
+The corrected CI run's second Reactor repetition at 4,096 idle connections
+stalled in the plain-request latency phase and hit the per-scenario timeout.
+This was not limited to the co-located stress harness: a separate-process
+transportprofile client at GOMAXPROCS=2 completed Standard at 120,361 RPS
+with zero errors, while the default Reactor at parallelism 64 completed only
+5,513 requests with 256 errors in 20 seconds. Additional Reactor-only runs
+showed a sharp failure boundary on this runner: parallelism 8 and 16 completed
+without errors, while 32 and 64 developed request timeouts.
+
+A same-process 4,096-connection reproduction at concurrency 64 also failed
+intermittently: one Reactor repetition completed 1,033 attempted requests,
+reported 64 client timeouts, and stopped before the remaining requests. The
+stress harness now records attempted versus successful requests, stops the
+latency phase on the first request error, uses a five-second request timeout,
+and emits phase-level progress. This prevents a real stall from being hidden
+inside a long sequence of repeated client timeouts.
+
+The no-trace stats run at parallelism 32 recorded 28,861 scheduled tasks but
+only 28,797 tasks entering the worker queue; the 64-task difference matched
+the 64 client timeouts. A local diagnostic-only change that rechecks the
+bounded worker queue under pendingMu before appending to the pending list
+eliminated the reproduction in ten consecutive 4,096-connection repetitions
+and separate-process parallelism-32/64 runs. That runtime change is
+intentionally not part of this measurement-baseline PR; it requires its own
+correctness test and follow-up PR. Until then, the current Reactor must be
+considered unstable at this concurrency/connection combination.

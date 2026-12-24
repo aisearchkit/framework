@@ -67,81 +67,89 @@ type ReadyHandler func(*Conn) bool
 // connection to one of several independent epoll loops that execute its I/O
 // and handler inline without a per-request dispatcher handoff.
 type Loop struct {
-	epfd               int
-	wakefd             int
-	lifecycleMu        sync.RWMutex
-	listener           net.Listener
-	handler            Handler
-	ready              ReadyHandler
-	onAccept           func(*Conn) error
-	workers            int
-	workerOwnedIO      bool
-	workerPollerMode   bool
-	workerPollers      []*workerPoller
-	nextWorkerPoller   atomic.Uint64
-	nextWorkerShard    atomic.Uint64
-	nextEventKey       atomic.Uint32
-	connsFast          []atomic.Pointer[Conn]
-	workerQueue        chan *Conn
-	workerQueues       []chan *Conn
-	workerPending      [][]*Conn
-	workerPendingHead  []int
-	workerPendingCount []atomic.Int64
-	queueDepth         int
-	pendingMu          sync.Mutex
-	pending            []*Conn
-	pendingHead        int
-	pendingCount       atomic.Int64
-	accepted           chan net.Conn
-	connsMu            sync.RWMutex
-	conns              map[int]*Conn
-	closed             atomic.Bool
-	stopCh             chan struct{}
-	serveDone          chan struct{}
-	workersWG          sync.WaitGroup
-	acceptWG           sync.WaitGroup
-	closeOnce          sync.Once
-	writeMu            sync.Mutex
-	readyPending       []*Conn
-	readyBatch         []*Conn
-	writePending       []*Conn
-	writeBatch         []*Conn
-	wakePending        bool
-	serveError         error
-	waitCalls          atomic.Uint64
-	waitEvents         atomic.Uint64
-	emptyWaits         atomic.Uint64
-	maxBatch           atomic.Uint64
-	tasksScheduled     atomic.Uint64
-	coalescedEdges     atomic.Uint64
-	statsEnabled       bool
-	readCalls          atomic.Uint64
-	readBytes          atomic.Uint64
-	writeCalls         atomic.Uint64
-	writeBytes         atomic.Uint64
-	writeShort         atomic.Uint64
-	writeEAGAIN        atomic.Uint64
-	directWriteCalls   atomic.Uint64
-	directWriteShort   atomic.Uint64
-	directWriteEAGAIN  atomic.Uint64
-	epollCtlCalls      atomic.Uint64
-	epollWaitNs        atomic.Uint64
-	eventBatchNs       atomic.Uint64
-	scheduleNs         atomic.Uint64
-	workerQueueWaitNs  atomic.Uint64
-	workerRunNs        atomic.Uint64
-	workerTurns        atomic.Uint64
-	queueDirect        atomic.Uint64
-	queueOverflow      atomic.Uint64
-	wakeWrites         atomic.Uint64
-	shardWaitNs        [64]atomic.Uint64
-	shardWaitMaxNs     [64]atomic.Uint64
-	shardRunNs         [64]atomic.Uint64
-	shardRunMaxNs      [64]atomic.Uint64
-	shardTurns         [64]atomic.Uint64
-	shardQueueSum      [64]atomic.Uint64
-	shardQueueMax      [64]atomic.Uint64
-	shardQueueSamples  [64]atomic.Uint64
+	epfd                 int
+	wakefd               int
+	lifecycleMu          sync.RWMutex
+	listener             net.Listener
+	handler              Handler
+	ready                ReadyHandler
+	onAccept             func(*Conn) error
+	workers              int
+	workerOwnedIO        bool
+	workerPollerMode     bool
+	workerPollers        []*workerPoller
+	nextWorkerPoller     atomic.Uint64
+	nextWorkerShard      atomic.Uint64
+	nextEventKey         atomic.Uint32
+	connsFast            []atomic.Pointer[Conn]
+	workerQueue          chan *Conn
+	workerQueues         []chan *Conn
+	workerPending        [][]*Conn
+	workerPendingHead    []int
+	workerPendingCount   []atomic.Int64
+	queueDepth           int
+	pendingMu            sync.Mutex
+	pending              []*Conn
+	pendingHead          int
+	pendingCount         atomic.Int64
+	accepted             chan net.Conn
+	connsMu              sync.RWMutex
+	conns                map[int]*Conn
+	closed               atomic.Bool
+	stopCh               chan struct{}
+	serveDone            chan struct{}
+	workersWG            sync.WaitGroup
+	acceptWG             sync.WaitGroup
+	closeOnce            sync.Once
+	writeMu              sync.Mutex
+	readyPending         []*Conn
+	readyBatch           []*Conn
+	writePending         []*Conn
+	writeBatch           []*Conn
+	wakePending          bool
+	serveError           error
+	waitCalls            atomic.Uint64
+	waitEvents           atomic.Uint64
+	emptyWaits           atomic.Uint64
+	maxBatch             atomic.Uint64
+	tasksScheduled       atomic.Uint64
+	coalescedEdges       atomic.Uint64
+	statsEnabled         bool
+	readCalls            atomic.Uint64
+	readBytes            atomic.Uint64
+	writeCalls           atomic.Uint64
+	writeBytes           atomic.Uint64
+	writeShort           atomic.Uint64
+	writeEAGAIN          atomic.Uint64
+	directWriteCalls     atomic.Uint64
+	directWriteShort     atomic.Uint64
+	directWriteEAGAIN    atomic.Uint64
+	epollCtlCalls        atomic.Uint64
+	epollWaitNs          atomic.Uint64
+	eventBatchNs         atomic.Uint64
+	scheduleNs           atomic.Uint64
+	workerQueueWaitNs    atomic.Uint64
+	workerRunNs          atomic.Uint64
+	workerTurns          atomic.Uint64
+	queueDirect          atomic.Uint64
+	queueOverflow        atomic.Uint64
+	wakeWrites           atomic.Uint64
+	writeQueueEnqueues   atomic.Uint64
+	writeQueueCoalesced  atomic.Uint64
+	writeQueueBatches    atomic.Uint64
+	writeQueueBatchConns atomic.Uint64
+	writeCopyBytes       atomic.Uint64
+	writeQueueWaitNs     atomic.Uint64
+	eventfdWriteCalls    atomic.Uint64
+	eventfdReadCalls     atomic.Uint64
+	shardWaitNs          [64]atomic.Uint64
+	shardWaitMaxNs       [64]atomic.Uint64
+	shardRunNs           [64]atomic.Uint64
+	shardRunMaxNs        [64]atomic.Uint64
+	shardTurns           [64]atomic.Uint64
+	shardQueueSum        [64]atomic.Uint64
+	shardQueueMax        [64]atomic.Uint64
+	shardQueueSamples    [64]atomic.Uint64
 }
 
 // Conn is a socket registered in its Loop. Depending on the selected mode,
@@ -179,6 +187,7 @@ type Conn struct {
 	clearWriteDeadlineAfterDrain bool
 	writeArmed                   bool
 	writeQueued                  atomic.Bool
+	writeQueuedAt                atomic.Int64
 	registered                   bool
 	closeAfterWrite              bool
 	closeAfterWritePending       atomic.Bool
@@ -381,6 +390,9 @@ func (l *Loop) dispatch() error {
 				for {
 					if _, err := unix.Read(l.wakefd, counter[:]); err != nil {
 						break
+					}
+					if l.statsEnabled {
+						l.eventfdReadCalls.Add(1)
 					}
 				}
 				l.registerAccepted()
@@ -637,10 +649,10 @@ func (l *Loop) reportStats() {
 	if waits > 0 {
 		average = float64(events) / float64(waits)
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d\n",
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
 		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
-		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load())
+		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
 	if l.workerOwnedIO && len(l.workerQueues) > 0 {
 		fmt.Fprint(os.Stderr, "epoll-worker-shards")
 		for shard := range l.workerQueues {
@@ -1198,6 +1210,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 			}
 			appendRegion := startTraceRegion("epoll.output.append-copy")
 			c.writeBuf = append(c.writeBuf, remaining...)
+			if c.loop.statsEnabled {
+				c.loop.writeCopyBytes.Add(uint64(len(remaining)))
+			}
 			endTraceRegion(appendRegion)
 			c.writeBytes += len(remaining)
 			c.writePending.Store(true)
@@ -1210,6 +1225,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	appendRegion := startTraceRegion("epoll.output.append-copy")
 	c.writeBuf = append(c.writeBuf, p...)
+	if c.loop.statsEnabled {
+		c.loop.writeCopyBytes.Add(uint64(total))
+	}
 	endTraceRegion(appendRegion)
 	if traceCtx != nil {
 		trace.Logf(traceCtx, "epoll.output", "queued-bytes=%d", total)
@@ -1494,8 +1512,18 @@ func (l *Loop) queueWrite(c *Conn) {
 		c.poller.queueWrite(c)
 		return
 	}
-	if c == nil || c.closed.Load() || !c.writeQueued.CompareAndSwap(false, true) {
+	if c == nil || c.closed.Load() {
 		return
+	}
+	if !c.writeQueued.CompareAndSwap(false, true) {
+		if l.statsEnabled {
+			l.writeQueueCoalesced.Add(1)
+		}
+		return
+	}
+	if l.statsEnabled {
+		l.writeQueueEnqueues.Add(1)
+		c.writeQueuedAt.Store(time.Now().UnixNano())
 	}
 	l.writeMu.Lock()
 	l.writePending = append(l.writePending, c)
@@ -1513,6 +1541,9 @@ func (l *Loop) wakeDispatcher() {
 	}
 	var one [8]byte
 	one[0] = 1
+	if l.statsEnabled {
+		l.eventfdWriteCalls.Add(1)
+	}
 	_, _ = unix.Write(l.wakefd, one[:])
 }
 
@@ -1547,7 +1578,18 @@ func (l *Loop) drainPendingTasks() {
 	l.wakePending = false
 	l.writeMu.Unlock()
 
+	if l.statsEnabled && len(writeBatch) > 0 {
+		l.writeQueueBatches.Add(1)
+		l.writeQueueBatchConns.Add(uint64(len(writeBatch)))
+	}
 	for _, c := range writeBatch {
+		if l.statsEnabled {
+			if queuedAt := c.writeQueuedAt.Swap(0); queuedAt != 0 {
+				if waited := time.Now().UnixNano() - queuedAt; waited > 0 {
+					l.writeQueueWaitNs.Add(uint64(waited))
+				}
+			}
+		}
 		c.writeQueued.Store(false)
 		if c.closed.Load() {
 			continue

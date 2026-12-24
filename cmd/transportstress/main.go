@@ -64,14 +64,16 @@ type snapshot struct {
 }
 
 type latencyResult struct {
-	Requests    int     `json:"requests"`
-	Duration    float64 `json:"duration_seconds"`
-	RPS         float64 `json:"requests_per_second"`
-	P50US       int64   `json:"p50_us"`
-	P95US       int64   `json:"p95_us"`
-	P99US       int64   `json:"p99_us"`
-	Errors      int64   `json:"errors"`
-	ErrorSample string  `json:"error_sample,omitempty"`
+	Requests       int     `json:"requests"`
+	Attempted      int     `json:"attempted"`
+	WarmupRequests int     `json:"warmup_requests"`
+	Duration       float64 `json:"duration_seconds"`
+	RPS            float64 `json:"requests_per_second"`
+	P50US          int64   `json:"p50_us"`
+	P95US          int64   `json:"p95_us"`
+	P99US          int64   `json:"p99_us"`
+	Errors         int64   `json:"errors"`
+	ErrorSample    string  `json:"error_sample,omitempty"`
 }
 
 type report struct {
@@ -162,6 +164,13 @@ func main() {
 
 func run(cfg config) (report, error) {
 	var out report
+	phase := func(name string, args ...any) {
+		fmt.Fprintf(os.Stderr, "transportstress backend=%s phase=%s", cfg.backend, name)
+		if len(args) > 0 {
+			fmt.Fprintf(os.Stderr, " details=%v", args)
+		}
+		fmt.Fprintln(os.Stderr)
+	}
 	out.Backend, out.TLS = cfg.backend, cfg.tls
 	out.GoVersion, out.GOOS, out.GOARCH = runtime.Version(), runtime.GOOS, runtime.GOARCH
 	out.NumCPU, out.GOMAXPROCS, out.CPUModel = runtime.NumCPU(), runtime.GOMAXPROCS(0), readCPUModel()
@@ -184,12 +193,15 @@ func run(cfg config) (report, error) {
 		}
 	}
 	out.Notes = []string{
+		"The stress harness runs its client and server in the same OS process; throughput and latency are end-to-end co-located measurements, not server-only capacity. Backend runs use separate fresh processes and the same client code.",
 		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
+		"Latency and upload phases warm one reusable HTTP/1.1 connection per client worker before the timed sample; connection setup/churn is measured separately.",
 		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
 		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
 		"epoll_worker_io records whether worker-owned socket I/O is enabled; epoll_worker_poller records whether each worker owns an independent epoll instance.",
 		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
 	}
+	phase("idle-connections-start", cfg.connections)
 	addr, shutdown, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
@@ -205,7 +217,7 @@ func run(cfg config) (report, error) {
 				shutdown()
 				return out, fmt.Errorf("dial idle connection %d/%d: %w", i+1, n, err)
 			}
-			_ = c.SetDeadline(time.Now().Add(10 * time.Minute))
+			_ = c.SetDeadline(time.Now().Add(60 * time.Second))
 			rd := bufio.NewReader(c)
 			if err := request204(c, rd); err != nil {
 				_ = c.Close()
@@ -215,6 +227,7 @@ func run(cfg config) (report, error) {
 			}
 			conns, readers = append(conns, c), append(readers, rd)
 		}
+		phase("idle-connections-established", n)
 		// Allow connection workers and allocator activity to settle before sampling.
 		time.Sleep(250 * time.Millisecond)
 		if cfg.heapProfile != "" && n == cfg.connections[len(cfg.connections)-1] {
@@ -248,8 +261,10 @@ func run(cfg config) (report, error) {
 		closeAll(conns)
 	}
 	shutdown()
+	phase("idle-connections-complete")
 	out.HoldSeconds = cfg.hold.Seconds()
 
+	phase("connection-churn-start", cfg.churn)
 	churnAddr, churnStop, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
@@ -271,19 +286,27 @@ func run(cfg config) (report, error) {
 		}
 	}
 	out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
+	phase("connection-churn-complete", out.ChurnDuration)
 
+	phase("latency-start", cfg.requests, cfg.concurrency)
 	plainAddr, plainStop, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
 	}
 	out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
 	plainStop()
+	phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
+	phase("streaming-upload-start", cfg.uploadSize, cfg.concurrency)
 	out.Streaming = runStreaming(cfg, false)
+	phase("streaming-upload-complete", out.Streaming.RPS, out.Streaming.Errors)
+	phase("buffered-upload-start", cfg.uploadSize, cfg.concurrency)
 	out.BufferedUpload = runBufferedUpload(cfg)
+	phase("buffered-upload-complete", out.BufferedUpload.RPS, out.BufferedUpload.Errors)
 	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 || out.BufferedUpload.Errors != 0 {
 		return out, fmt.Errorf("plain workload errors: requests=%d (%s) streaming_uploads=%d (%s) buffered_uploads=%d (%s)", out.Latency.Errors, out.Latency.ErrorSample, out.Streaming.Errors, out.Streaming.ErrorSample, out.BufferedUpload.Errors, out.BufferedUpload.ErrorSample)
 	}
 	if cfg.tls {
+		phase("tls-start")
 		tlsAddr, tlsStop, err := startServer(cfg.backend, true, false)
 		if err != nil {
 			return out, err
@@ -297,6 +320,7 @@ func run(cfg config) (report, error) {
 			return out, fmt.Errorf("TLS workload errors: requests=%d uploads=%d", out.TLSLatency.Errors, out.TLSStreaming.Errors)
 		}
 	}
+	phase("complete")
 	return out, nil
 }
 
@@ -422,17 +446,60 @@ func closeAll(conns []net.Conn) {
 	}
 }
 
+// warmHTTPConnections establishes and primes one reusable HTTP/1.1 connection
+// per worker before timed measurements. Connection setup and first-request
+// effects are therefore excluded consistently from steady-state latency and
+// upload measurements; connection churn is measured separately above.
+func warmHTTPConnections(client *http.Client, url string, concurrency int) error {
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get(url)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, readErr := io.Copy(io.Discard, resp.Body)
+			closeErr := resp.Body.Close()
+			if readErr != nil {
+				errs <- readErr
+			} else if closeErr != nil {
+				errs <- closeErr
+			} else if resp.StatusCode != http.StatusNoContent {
+				errs <- fmt.Errorf("warmup status %d", resp.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResult {
 	tr := &http.Transport{MaxIdleConns: concurrency * 2, MaxIdleConnsPerHost: concurrency * 2, MaxConnsPerHost: concurrency * 2, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: false}
-	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 	defer tr.CloseIdleConnections()
 	scheme := "http"
 	if useTLS {
 		scheme = "https"
 	}
 	url := scheme + "://" + addr + "/"
+	if err := warmHTTPConnections(client, url, concurrency); err != nil {
+		return latencyResult{Errors: 1, ErrorSample: "warmup: " + err.Error()}
+	}
+	fmt.Fprintln(os.Stderr, "transportstress phase=latency-warmup-complete workers=", concurrency)
+
 	latencies := make([]int64, requests)
-	var next atomic.Int64
+	var next, attempted, succeeded atomic.Int64
+	var stop atomic.Bool
 	var errs atomic.Int64
 	var firstErrMu sync.Mutex
 	var firstErr string
@@ -443,10 +510,14 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 		go func() {
 			defer wg.Done()
 			for {
+				if stop.Load() {
+					return
+				}
 				idx := int(next.Add(1)) - 1
 				if idx >= requests {
 					return
 				}
+				attempted.Add(1)
 				beg := time.Now()
 				resp, err := client.Get(url)
 				if err == nil {
@@ -459,19 +530,24 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 				latencies[idx] = time.Since(beg).Microseconds()
 				if err != nil {
 					errs.Add(1)
+					stop.Store(true)
 					firstErrMu.Lock()
 					if firstErr == "" {
 						firstErr = err.Error()
 					}
 					firstErrMu.Unlock()
+				} else {
+					succeeded.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: requests, Duration: elapsed.Seconds(), RPS: float64(requests) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	sampleCount := int(attempted.Load())
+	sort.Slice(latencies[:sampleCount], func(i, j int) bool { return latencies[i] < latencies[j] })
+	successCount := int(succeeded.Load())
+	return latencyResult{Requests: successCount, Attempted: sampleCount, WarmupRequests: concurrency, Duration: elapsed.Seconds(), RPS: float64(successCount) / elapsed.Seconds(), P50US: percentile(latencies[:sampleCount], .50), P95US: percentile(latencies[:sampleCount], .95), P99US: percentile(latencies[:sampleCount], .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func runBufferedUpload(cfg config) latencyResult {
@@ -483,6 +559,9 @@ func runBufferedUpload(cfg config) latencyResult {
 	tr := &http.Transport{MaxIdleConns: cfg.concurrency * 2, MaxIdleConnsPerHost: cfg.concurrency * 2, MaxConnsPerHost: cfg.concurrency * 2}
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 	defer tr.CloseIdleConnections()
+	if err := warmHTTPConnections(client, "http://"+addr+"/", cfg.concurrency); err != nil {
+		return latencyResult{Errors: 1, ErrorSample: "warmup: " + err.Error()}
+	}
 	body := bytes.Repeat([]byte("b"), cfg.uploadSize)
 	latencies := make([]int64, cfg.concurrency)
 	var count, errs atomic.Int64
@@ -520,7 +599,7 @@ func runBufferedUpload(cfg config) latencyResult {
 	wg.Wait()
 	elapsed := time.Since(start)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: int(count.Load()), Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	return latencyResult{Requests: int(count.Load()), Attempted: cfg.concurrency, WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func runStreaming(cfg config, useTLS bool) latencyResult {
@@ -532,6 +611,9 @@ func runStreaming(cfg config, useTLS bool) latencyResult {
 	tr := &http.Transport{MaxIdleConns: cfg.concurrency * 2, MaxIdleConnsPerHost: cfg.concurrency * 2, MaxConnsPerHost: cfg.concurrency * 2, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 	defer tr.CloseIdleConnections()
+	if err := warmHTTPConnections(client, scheme(useTLS)+"://"+addr+"/", cfg.concurrency); err != nil {
+		return latencyResult{Errors: 1, ErrorSample: "warmup: " + err.Error()}
+	}
 	body := bytes.Repeat([]byte("s"), cfg.uploadSize)
 	start := time.Now()
 	var count atomic.Int64
@@ -581,7 +663,7 @@ func runStreaming(cfg config, useTLS bool) latencyResult {
 	wg.Wait()
 	elapsed := time.Since(start)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: int(count.Load()), Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	return latencyResult{Requests: int(count.Load()), Attempted: cfg.concurrency, WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func scheme(tlsOn bool) string {

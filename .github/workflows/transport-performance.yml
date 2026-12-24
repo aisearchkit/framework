@@ -3,8 +3,7 @@ name: transport-performance
 on:
   push:
     branches:
-      - perf/reactor-scheduler-throughput
-      - perf/native-epoll-reactor
+      - 'perf/**'
   schedule:
     - cron: '20 3 * * *'
   workflow_dispatch:
@@ -14,7 +13,8 @@ permissions:
 
 concurrency:
   group: transport-performance-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve raw paired samples; a manual dispatch must not cancel a push run.
+  cancel-in-progress: false
 
 jobs:
   benchmark:
@@ -28,8 +28,6 @@ jobs:
         connections: [512, 1024, 4096]
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKERS: '4'
-      FRAMEWORK_EPOLL_WORKER_IO: '1'
       CONNECTIONS: ${{ matrix.connections }}
       RUNS: '3'
       HOLD: '3s'
@@ -81,9 +79,7 @@ jobs:
     timeout-minutes: 30
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKERS: '4'
-      FRAMEWORK_EPOLL_WORKER_IO: '1'
-      PARALLELISM: '32'
+      PARALLELISM: '8'
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
@@ -109,9 +105,8 @@ jobs:
     timeout-minutes: 35
     env:
       GOMAXPROCS: '2'
-      FRAMEWORK_EPOLL_WORKERS: '4'
       DURATION: '15s'
-      PARALLELISM: '64'
+      PARALLELISM: '8'
       OUT_DIR: artifacts/transport-diagnostics
     steps:
       - name: Checkout source
