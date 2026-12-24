@@ -12,7 +12,7 @@ func main() {
 	cfg, err := (runtimecfg.Config{
 		Runtime: runtimecfg.RuntimeConfig{Name: "example-http"},
 		Logging: runtimecfg.LoggingConfig{JSON: true, LevelSet: true},
-		HTTP:    runtimecfg.HTTPConfig{Transport: "standard"},
+		HTTP:    runtimecfg.HTTPConfig{Transport: "auto"},
 	}).Normalize()
 	if err != nil {
 		log.Fatal(err)

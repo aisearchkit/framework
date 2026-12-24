@@ -146,7 +146,7 @@ func BenchmarkHTTPTransportParallel(b *testing.B) {
 		{name: "standard", new: func() transport.Transport { return transport.Standard{} }},
 		{name: "reactor", new: func() transport.Transport { return transport.NewReactor() }},
 	} {
-		for _, parallelism := range []int{1, 4, 16} {
+		for _, parallelism := range []int{1, 4, 16, 32} {
 			parallelism := parallelism
 			b.Run(fmt.Sprintf("%s/parallelism_%d", backend.name, parallelism), func(b *testing.B) {
 				app := httpx.New()

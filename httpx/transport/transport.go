@@ -2,7 +2,7 @@
 //
 // A transport owns connection acceptance and connection lifecycle. Standard
 // delegates the complete HTTP connection loop to fasthttp. Reactor drives an
-// HTTP/1.x request lifecycle from Netpoll events while using fasthttp's public
+// HTTP/1.x request lifecycle from native Linux epoll events while using fasthttp's public
 // Request, Response, and RequestHandler APIs for protocol and application work.
 package transport
 

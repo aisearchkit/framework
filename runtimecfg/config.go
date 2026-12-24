@@ -28,6 +28,7 @@ const (
 type HTTPTransport string
 
 const (
+	HTTPAuto     HTTPTransport = "auto"
 	HTTPStandard HTTPTransport = "standard"
 	HTTPReactor  HTTPTransport = "reactor"
 )
@@ -114,9 +115,9 @@ func (c Config) Normalize() (Config, error) {
 		return Config{}, errors.New("runtimecfg: shutdown timeout cannot be negative")
 	}
 	if c.HTTP.Transport == "" {
-		c.HTTP.Transport = HTTPStandard
+		c.HTTP.Transport = HTTPAuto
 	}
-	if c.HTTP.Transport != HTTPStandard && c.HTTP.Transport != HTTPReactor {
+	if c.HTTP.Transport != HTTPAuto && c.HTTP.Transport != HTTPStandard && c.HTTP.Transport != HTTPReactor {
 		return Config{}, fmt.Errorf("runtimecfg: unsupported HTTP transport %q", c.HTTP.Transport)
 	}
 	if c.HTTP.ReadTimeout < 0 || c.HTTP.WriteTimeout < 0 || c.HTTP.IdleTimeout < 0 || c.HTTP.MaxRequestBodySize < 0 {
@@ -155,6 +156,8 @@ func (c Config) NewHTTPComponents() (*fasthttp.Server, transport.Transport, erro
 	}
 	var backend transport.Transport
 	switch normalized.HTTP.Transport {
+	case HTTPAuto:
+		backend = transport.NewAuto()
 	case HTTPStandard:
 		backend = transport.Standard{}
 	case HTTPReactor:

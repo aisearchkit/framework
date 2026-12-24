@@ -2,7 +2,7 @@
 
 - Status: Accepted; native Reactor remains experimental
 - Original date: 2026-12-07
-- Revised: 2026-12-07
+- Revised: 2026-12-09
 
 ## Context
 
@@ -23,38 +23,33 @@ That adapter has been replaced.
 Keep the transport boundary accepting `*fasthttp.Server` and `net.Listener`:
 
 - `transport.Standard` delegates to `fasthttp.Server.Serve` and remains the
-  default, portable compatibility implementation.
-- `transport.Reactor` uses CloudWeGo Netpoll `EventLoop` callbacks and a native
-  incremental HTTP/1.x connection state machine. It consumes only bytes
-  currently available from `netpoll.Reader`, preserves incomplete request
-  bytes per connection, parses complete requests with fasthttp's public
-  `RequestHeader.Read` plus `Request.ContinueReadBody` (reading bodies directly
-  from Netpoll when possible), invokes the existing `fasthttp.RequestHandler`,
-  and
-  serializes responses through Netpoll's writer.
-- Idle Keep-Alive connections return from `OnRequest`; they do not keep a
-  blocked `ServeConn` goroutine alive.
-- The same `httpx.App` handler, routes, and middleware work on the native path.
-  Standard remains the default; applications opt in with
-  `httpx.New(httpx.Config{Transport: transport.NewReactor()})`.
-
-## Native Reactor behavior
-
-Implemented and tested:
-
-- HTTP/1.0 and HTTP/1.1 request/response handling;
-- fragmented request headers and bodies;
-- Content-Length and chunked request bodies (buffered mode);
-- `Expect: 100-continue`;
-- Keep-Alive, pipelined requests, `Connection: close`, and max requests per
-  connection;
-- incremental request parsing, bounded header/body buffering, and 400/413/431
-  error responses;
-- read and idle timeouts, write timeouts, global concurrency and per-IP
-  connection limits;
-- streamed response bodies;
-- context and bufio buffer reuse with explicit connection detachment and
-  Netpoll buffer ownership rules.
+  portable compatibility implementation. The default `auto` policy currently
+  selects Standard because Reactor has not met the performance acceptance gate.
+- On Linux, `transport.Reactor` owns a native `epoll` loop, connection input
+  buffers, and a bounded worker scheduler. It does not depend on
+  `github.com/cloudwego/netpoll`.
+- The epoll dispatcher owns incremental HTTP/1.x frame readiness. Its socket
+  input uses a circular buffer to avoid repeated unread-byte compaction; when
+  the ring wraps, it linearizes only at the existing contiguous parser boundary.
+  This removes one class of buffer movement but is not end-to-end zero-copy. It buffers
+  headers and Content-Length/chunked bodies per connection and only submits a
+  complete frame to the bounded worker pool; an incomplete upload does not
+  schedule a worker on every read event.
+- fasthttp's public `RequestHeader.Read`, `Request.ContinueReadBody`,
+  `RequestCtx`, and `RequestHandler` remain the protocol/application
+  compatibility layer. Linux epoll owns both socket directions: reads use
+  nonblocking `unix.Read`; responses enter a bounded output queue and are
+  drained with `unix.Write`/`EPOLLOUT`. No HTTP socket I/O uses the Go runtime
+  network poller.
+- macOS and other non-Linux platforms explicitly fall back to Standard. A
+  native kqueue backend has not been implemented. io_uring is also not yet
+  implemented; kernel capability detection alone is insufficient to select it.
+- Idle keep-alive connections do not retain one blocked worker goroutine.
+- The current Linux implementation intentionally uses one dispatcher. A
+  multi-epoll shard prototype was measured with fixed total worker budgets and
+  removed because it did not improve throughput or tail latency on the current
+  two-P environment. Re-evaluate sharding on a saturated multi-core host before
+  adding that complexity back.
 
 ## Compatibility boundaries
 
@@ -80,26 +75,43 @@ where the native engine cannot provide it.
 
 ## Performance evidence and default
 
-A Linux/amd64 two-P container test at 512, 1024, and 4096 idle Keep-Alive
-connections showed approximately four process goroutines for Reactor versus
-516, 1028, and 4100 for Standard. RSS was lower for Reactor in this test, while
-process-wide HeapAlloc was higher; the measurements include the same client
-workload in each process.
+The native epoll path has substantially lower idle resource usage, but current
+end-to-end A/B results still fail the performance gate. Three independent
+process runs per backend, 512/1,024/4,096 idle connections, GOMAXPROCS=2,
+64 concurrent clients, 5,000 requests, 500 churn cycles, and no TLS produced:
 
-Parallel localhost benchmarks showed a repeatable Reactor advantage around
-four parallel callers per P, but no universal throughput win: sequential and
-high-parallelism results are close or can favor Standard. A 64-concurrent-client
-stress workload and buffered upload benchmarks still favor Standard. TLS and
-streaming-request tests exercise Standard fallback and are not Reactor A/B
-results.
+| Metric | 512 | 1,024 | 4,096 |
+|---|---:|---:|---:|
+| Reactor throughput delta | -27.9% | -2.3% | -37.7% |
+| Reactor p95 delta | +0.5% | -31.4% | +42.5% |
+| Reactor p99 delta | -11.4% | -44.1% | +41.1% |
+| Reactor HeapAlloc delta vs Standard | -39.7% | -39.9% | -40.0% |
+| Reactor RSS delta vs Standard | -41.3% | -44.1% | -48.0% |
+| Reactor idle goroutines | 1 | 1 | 1 |
+| Errors | 0 | 0 | 0 |
+
+The 64 KiB buffered-upload path also remains slower: throughput regressed by
+46.6% to 56.9% at 512 and 4,096 connections (the 1,024 run was 6.3% higher); upload p95/p99 also regressed sharply at those two scales.
+The current profile shows additional CPU in the epoll dispatcher, read-ready
+path, HTTP frame processing, and response path. A direct nonblocking write
+experiment reduced some overhead but did not close the gap. These results are evidence that
+the architecture is connected end-to-end, not evidence that it is performance
+complete.
 
 Therefore:
 
-- Standard remains the default and general-purpose recommendation.
-- Reactor remains opt-in/experimental for HTTP/1.x services where large idle
-  connection populations are a primary resource concern and its compatibility
-  limitations are acceptable.
-- Do not describe Reactor as universally faster or zero-copy end-to-end.
-- Continue to use isolated-process lifecycle measurements, repeated socket
-  benchmarks, race tests, and slow-client/body-size tests before widening its
-  support or changing defaults.
+- Auto currently resolves to Standard, which remains the general-purpose
+  recommendation.
+- Reactor remains opt-in/experimental; do not promote it from Auto until
+  throughput and p95/p99 meet the Standard baseline. The 64 KiB upload path is
+  a separate follow-up gate and must be addressed before claiming full feature
+  and performance parity.
+- CI enforces throughput within 3% of Standard, p95/p99 within 5%, buffered
+  upload throughput within 5%, upload p95/p99 within 5%, no errors, and no
+  higher HeapAlloc/RSS. A failing gate keeps the PR from being mergeable.
+- The current HTML metrics report links to `transport-profiles/flamegraphs.html`,
+  a standalone HTML document embedding all CPU, heap, block, mutex, and
+  alloc-space flame graph SVGs. Raw pprof files and individual SVGs are also
+  retained in the CI artifact.
+- Linux epoll correctness, slow-client fairness, independent-process A/B,
+  race tests, and flamegraph review remain required acceptance checks.

@@ -1,0 +1,980 @@
+//go:build linux
+
+package epoll
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			buf := make([]byte, 64)
+			n, err := c.Read(buf)
+			if err != nil {
+				return err
+			}
+			_, err = c.Write([]byte(strings.ToUpper(string(buf[:n]))))
+			return err
+		})
+	}()
+
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "HELLO" {
+		t.Fatalf("response = %q", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestReadDeadlineIsOwnedByNativeLoop(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readResult := make(chan error, 1)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			var first [1]byte
+			if _, err := c.Read(first[:]); err != nil {
+				return err
+			}
+			if err := c.SetReadDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
+				return err
+			}
+			_, err := c.Read(first[:])
+			readResult <- err
+			return err
+		})
+	}()
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readResult:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked read error = %v, want deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read deadline did not wake the blocked reader")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestSlowIncompleteConnectionDoesNotOccupyWorker(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partials := make(map[*Conn][]byte)
+	var partialsMu sync.Mutex
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			buf := make([]byte, 128)
+			n := c.ReadAvailable(buf)
+			partialsMu.Lock()
+			partials[c] = append(partials[c], buf[:n]...)
+			line := partials[c]
+			if i := bytes.IndexByte(line, '\n'); i >= 0 {
+				delete(partials, c)
+				partialsMu.Unlock()
+				_, err := c.Write(bytes.ToUpper(line[:i]))
+				return err
+			}
+			partialsMu.Unlock()
+			return ErrWouldBlock
+		})
+	}()
+
+	slow, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	if _, err := io.WriteString(slow, "slow-client-without-newline"); err != nil {
+		t.Fatal(err)
+	}
+
+	fast, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fast.Close()
+	if _, err := io.WriteString(fast, "ok\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = fast.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 2)
+	if _, err := io.ReadFull(fast, got); err != nil {
+		t.Fatalf("fast client blocked behind incomplete request: %v", err)
+	}
+	if string(got) != "OK" {
+		t.Fatalf("response = %q, want OK", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClosingListenerStopsServe(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(*Conn) error { return ErrWouldBlock })
+	}()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("Serve after listener close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not stop after listener close")
+	}
+}
+
+func TestSlowResponseReaderDoesNotOccupyWorker(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := 0
+	large := bytes.Repeat([]byte("x"), 8<<20)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithOnAccept(listener, func(c *Conn) error {
+			accepted++
+			// Force the first peer's kernel send buffer to fill quickly.
+			if accepted == 1 {
+				_ = unix.SetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+			}
+			return nil
+		}, func(c *Conn) error {
+			buf := make([]byte, 16)
+			n := c.ReadAvailable(buf)
+			if n == 0 {
+				return ErrWouldBlock
+			}
+			switch string(buf[:n]) {
+			case "slow":
+				_, err := c.Write(large)
+				return err
+			case "fast":
+				_, err := c.Write([]byte("OK"))
+				return err
+			default:
+				return ErrWouldBlock
+			}
+		})
+	}()
+
+	slow, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	if _, err := io.WriteString(slow, "slow"); err != nil {
+		t.Fatal(err)
+	}
+	// Give the single worker time to enqueue the large response and return.
+	time.Sleep(30 * time.Millisecond)
+
+	fast, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fast.Close()
+	if _, err := io.WriteString(fast, "fast"); err != nil {
+		t.Fatal(err)
+	}
+	_ = fast.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 2)
+	if _, err := io.ReadFull(fast, got); err != nil {
+		t.Fatalf("fast response blocked behind slow reader: %v", err)
+	}
+	if string(got) != "OK" {
+		t.Fatalf("response = %q, want OK", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadyHandlerDefersWorkerUntilFrameComplete(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partials := make(map[*Conn][]byte)
+	var mu sync.Mutex
+	var workerCalls atomic.Int32
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partials[c] = append(partials[c], fresh...)
+			complete := bytes.Contains(partials[c], []byte("\n"))
+			mu.Unlock()
+			return complete
+		}, func(c *Conn) error {
+			workerCalls.Add(1)
+			mu.Lock()
+			line := partials[c]
+			delete(partials, c)
+			mu.Unlock()
+			if i := bytes.IndexByte(line, '\n'); i >= 0 {
+				line = line[:i]
+			}
+			_, err := c.Write(bytes.ToUpper(line))
+			return err
+		})
+	}()
+
+	slow, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	if _, err := io.WriteString(slow, "slow-client"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := workerCalls.Load(); got != 0 {
+		t.Fatalf("incomplete request reached worker %d times", got)
+	}
+
+	fast, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fast.Close()
+	if _, err := io.WriteString(fast, "fast\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = fast.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(fast, got); err != nil {
+		t.Fatalf("fast request blocked by incomplete client: %v", err)
+	}
+	if string(got) != "FAST" {
+		t.Fatalf("fast response = %q", got)
+	}
+	if got := workerCalls.Load(); got != 1 {
+		t.Fatalf("worker calls after fast request = %d, want 1", got)
+	}
+
+	if _, err := io.WriteString(slow, "\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = slow.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got = make([]byte, len("SLOW-CLIENT"))
+	if _, err := io.ReadFull(slow, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "SLOW-CLIENT" {
+		t.Fatalf("slow response = %q", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOutputQueueCanAppendWhileDispatcherWrites(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := bytes.Repeat([]byte("x"), 8<<20)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithOnAccept(listener, func(c *Conn) error {
+			return unix.SetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+		}, func(c *Conn) error {
+			buf := make([]byte, 16)
+			n := c.ReadAvailable(buf)
+			if n == 0 {
+				return ErrWouldBlock
+			}
+			switch string(buf[:n]) {
+			case "large":
+				_, err := c.Write(large)
+				return err
+			case "tail":
+				_, err := c.Write([]byte("OK"))
+				return err
+			default:
+				return fmt.Errorf("unexpected request %q", buf[:n])
+			}
+		})
+	}()
+
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "large"); err != nil {
+		t.Fatal(err)
+	}
+	// Let the dispatcher hit socket backpressure on the first response.
+	time.Sleep(30 * time.Millisecond)
+	if _, err := io.WriteString(client, "tail"); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := make([]byte, len(large)+2)
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatalf("read queued responses: %v", err)
+	}
+	if !bytes.Equal(got[:len(large)], large) || string(got[len(large):]) != "OK" {
+		t.Fatal("responses were corrupted or reordered while output buffers overlapped")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerQueueDispatchAndPromoteOverflowFIFO(t *testing.T) {
+	loop, err := New(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = unix.Close(loop.epfd)
+		_ = unix.Close(loop.wakefd)
+	}()
+
+	capacity := cap(loop.workerQueue)
+	for i := 0; i < capacity; i++ {
+		loop.schedule(&Conn{loop: loop})
+	}
+	if got := len(loop.workerQueue); got != capacity {
+		t.Fatalf("shared worker queue has %d tasks, want %d", got, capacity)
+	}
+	if got := loop.pendingCount.Load(); got != 0 {
+		t.Fatalf("pending tasks after filling worker queue = %d, want 0", got)
+	}
+
+	first := &Conn{loop: loop}
+	second := &Conn{loop: loop}
+	loop.schedule(first)
+	loop.schedule(second)
+	if got := loop.pendingCount.Load(); got != 2 {
+		t.Fatalf("pending tasks after queue saturation = %d, want 2", got)
+	}
+
+	<-loop.workerQueue
+	loop.promotePending()
+	if got := loop.pendingCount.Load(); got != 1 {
+		t.Fatalf("pending tasks after freeing one slot = %d, want 1", got)
+	}
+	for i := 1; i < capacity; i++ {
+		if got := <-loop.workerQueue; got == first || got == second {
+			t.Fatal("promoted task appeared before older queued work")
+		}
+	}
+	if got := <-loop.workerQueue; got != first {
+		t.Fatalf("first promoted task = %p, want %p", got, first)
+	}
+	loop.promotePending()
+	if got := loop.pendingCount.Load(); got != 0 {
+		t.Fatalf("pending tasks after second promotion = %d, want 0", got)
+	}
+	if got := <-loop.workerQueue; got != second {
+		t.Fatalf("second promoted task = %p, want %p", got, second)
+	}
+}
+
+func TestSharedWorkerQueueDispatchesConcurrentConnections(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_QUEUE_DEPTH", "8")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loop.queueDepth != 8 {
+		t.Fatalf("worker queue depth = %d, want 8", loop.queueDepth)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			var input [8]byte
+			if n := c.ReadAvailable(input[:]); n == 0 {
+				return ErrWouldBlock
+			}
+			_, err := c.Write([]byte("ok"))
+			return err
+		})
+	}()
+
+	const clients = 32
+	conns := make([]net.Conn, 0, clients)
+	for i := 0; i < clients; i++ {
+		conn, dialErr := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+		if dialErr != nil {
+			t.Fatalf("dial client %d: %v", i, dialErr)
+		}
+		conns = append(conns, conn)
+	}
+	for i, conn := range conns {
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatalf("write client %d: %v", i, err)
+		}
+	}
+	for i, conn := range conns {
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		response := make([]byte, 2)
+		if _, err := io.ReadFull(conn, response); err != nil {
+			t.Fatalf("read client %d: %v", i, err)
+		}
+		if string(response) != "ok" {
+			t.Fatalf("client %d response = %q, want ok", i, response)
+		}
+		_ = conn.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_IO", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{10})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			delete(partial, c)
+			mu.Unlock()
+			if i := bytes.IndexByte(line, 10); i >= 0 {
+				line = line[:i]
+			}
+			_, err := c.Write(bytes.ToUpper(line))
+			return err
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	first := "hel" + strings.Repeat("x", 8<<10)
+	if _, err := io.WriteString(conn, first); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := io.WriteString(conn, "lo\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	want := strings.ToUpper(first + "lo")
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("response length = %d, want %d", len(got), len(want))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerPollerHandlesFragmentedRequestAndResponse(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{10})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			delete(partial, c)
+			mu.Unlock()
+			if i := bytes.IndexByte(line, 10); i >= 0 {
+				line = line[:i]
+			}
+			_, err := c.Write(bytes.ToUpper(line))
+			return err
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	first := "hel" + strings.Repeat("x", 8<<10)
+	if _, err := io.WriteString(conn, first); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := io.WriteString(conn, "lo\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	want := strings.ToUpper(first + "lo")
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("response length = %d, want %d", len(got), len(want))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerPollerKeepsPollingWhileHandlerRuns(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{'\n'})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			index := bytes.IndexByte(line, '\n')
+			if index < 0 {
+				mu.Unlock()
+				return errors.New("incomplete line dispatched")
+			}
+			request := append([]byte(nil), line[:index]...)
+			partial[c] = append(partial[c][:0], line[index+1:]...)
+			mu.Unlock()
+			if bytes.Equal(request, []byte("first")) {
+				close(started)
+				<-release
+			}
+			response := append(bytes.ToUpper(request), '\n')
+			_, err := c.Write(response)
+			return err
+		})
+	}()
+	first, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if _, err := io.WriteString(first, "first\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	second, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := io.WriteString(second, "second\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response := make([]byte, len("SECOND\n"))
+	if _, err := io.ReadFull(second, response); err != nil {
+		t.Fatalf("second connection stalled behind first handler: %v", err)
+	}
+	if string(response) != "SECOND\n" {
+		t.Fatalf("response = %q", response)
+	}
+	close(release)
+	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	firstResponse := make([]byte, len("FIRST\n"))
+	if _, err := io.ReadFull(first, firstResponse); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerPollerConsumesEdgeWhileConnectionOwned(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	accepted := make(chan *Conn, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, func(c *Conn) error {
+			accepted <- c
+			return nil
+		}, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{'\n'})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			index := bytes.IndexByte(line, '\n')
+			if index < 0 {
+				mu.Unlock()
+				return errors.New("incomplete request dispatched")
+			}
+			request := append([]byte(nil), line[:index]...)
+			partial[c] = append(partial[c][:0], line[index+1:]...)
+			mu.Unlock()
+			if bytes.Equal(request, []byte("one")) {
+				close(started)
+				<-release
+			}
+			response := append(bytes.ToUpper(request), '\n')
+			_, err := c.Write(response)
+			return err
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var serverConn *Conn
+	select {
+	case serverConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection was not accepted")
+	}
+	if serverConn.netConn != nil {
+		t.Fatal("worker-poller connection still owns a runtime net.Conn")
+	}
+	if serverConn.LocalAddr() == nil || serverConn.RemoteAddr() == nil {
+		t.Fatal("detached connection lost its socket addresses")
+	}
+	if _, err := io.WriteString(conn, "one\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	if _, err := io.WriteString(conn, "two\n"); err != nil {
+		t.Fatal(err)
+	}
+	// The poller itself owns this connection turn, so it cannot observe the
+	// next edge until the handler returns. The kernel retains ET readiness.
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response := make([]byte, len("ONE\nTWO\n"))
+	if _, err := io.ReadFull(conn, response); err != nil {
+		t.Fatalf("read pipelined responses: %v", err)
+	}
+	if string(response) != "ONE\nTWO\n" {
+		t.Fatalf("responses = %q", response)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerOwnedIOConsumesEdgeWhileConnectionOwned(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_IO", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	partial := make(map[*Conn][]byte)
+	accepted := make(chan *Conn, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, func(c *Conn) error {
+			accepted <- c
+			return nil
+		}, func(c *Conn) bool {
+			fresh := c.TakeBuffered()
+			mu.Lock()
+			partial[c] = append(partial[c], fresh...)
+			ready := bytes.Contains(partial[c], []byte{'\n'})
+			mu.Unlock()
+			return ready
+		}, func(c *Conn) error {
+			mu.Lock()
+			line := partial[c]
+			index := bytes.IndexByte(line, '\n')
+			if index < 0 {
+				mu.Unlock()
+				return errors.New("incomplete request dispatched")
+			}
+			request := append([]byte(nil), line[:index]...)
+			partial[c] = append(partial[c][:0], line[index+1:]...)
+			mu.Unlock()
+			if bytes.Equal(request, []byte("one")) {
+				close(started)
+				<-release
+			}
+			response := append(bytes.ToUpper(request), '\n')
+			_, err := c.Write(response)
+			return err
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var serverConn *Conn
+	select {
+	case serverConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection was not accepted")
+	}
+	if _, err := io.WriteString(conn, "one\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	if _, err := io.WriteString(conn, "two\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !serverConn.pendingReady.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !serverConn.pendingReady.Load() {
+		t.Fatal("edge arriving during handler was not recorded")
+	}
+	close(release)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	response := make([]byte, len("ONE\nTWO\n"))
+	if _, err := io.ReadFull(conn, response); err != nil {
+		t.Fatalf("read pipelined responses: %v", err)
+	}
+	if string(response) != "ONE\nTWO\n" {
+		t.Fatalf("responses = %q", response)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
