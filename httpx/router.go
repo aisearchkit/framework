@@ -20,6 +20,59 @@ type routeNode struct {
 }
 type router struct{ methods map[string]*routeNode }
 
+type routeParam struct {
+	name  string
+	value []byte
+}
+
+// routeParams keeps the common small parameter set inline. Values borrow the
+// request path for the lifetime of the handler; Context.Param materializes a
+// string only when the application actually reads a parameter.
+type routeParams struct {
+	inline [4]routeParam
+	extra  []routeParam
+	count  int
+}
+
+func (p *routeParams) add(name string, value []byte) {
+	param := routeParam{name: name, value: value}
+	if p.count < len(p.inline) {
+		p.inline[p.count] = param
+	} else {
+		p.extra = append(p.extra, param)
+	}
+	p.count++
+}
+
+func (p *routeParams) truncate(count int) {
+	if count < len(p.inline) {
+		for i := count; i < p.count && i < len(p.inline); i++ {
+			p.inline[i] = routeParam{}
+		}
+	}
+	if count < len(p.inline) {
+		p.extra = p.extra[:0]
+	} else if count-len(p.inline) < len(p.extra) {
+		p.extra = p.extra[:count-len(p.inline)]
+	}
+	p.count = count
+}
+
+func (p *routeParams) get(name string) string {
+	for i := 0; i < p.count; i++ {
+		var param routeParam
+		if i < len(p.inline) {
+			param = p.inline[i]
+		} else {
+			param = p.extra[i-len(p.inline)]
+		}
+		if param.name == name {
+			return string(param.value)
+		}
+	}
+	return ""
+}
+
 func newRouter() *router { return &router{methods: make(map[string]*routeNode)} }
 
 func (r *router) add(method, pattern string, h Handler) error {
@@ -77,10 +130,10 @@ func (r *router) add(method, pattern string, h Handler) error {
 }
 
 // match accepts the fasthttp-owned path bytes and avoids allocating a split path for static routes.
-func (r *router) match(method string, path []byte) (Handler, map[string]string) {
+func (r *router) match(method string, path []byte) (Handler, routeParams) {
 	root := r.methods[method]
 	if root == nil {
-		return nil, nil
+		return nil, routeParams{}
 	}
 	start := 0
 	for start < len(path) && path[start] == '/' {
@@ -90,12 +143,15 @@ func (r *router) match(method string, path []byte) (Handler, map[string]string) 
 	for end > start && path[end-1] == '/' {
 		end--
 	}
-	var params map[string]string
+	var params routeParams
 	handler := matchNode(root, path, start, end, &params)
+	if handler == nil {
+		params.truncate(0)
+	}
 	return handler, params
 }
 
-func matchNode(n *routeNode, path []byte, start, end int, params *map[string]string) Handler {
+func matchNode(n *routeNode, path []byte, start, end int, params *routeParams) Handler {
 	if start >= end {
 		return n.handler
 	}
@@ -113,22 +169,20 @@ func matchNode(n *routeNode, path []byte, start, end int, params *map[string]str
 	if n.param == nil {
 		return nil
 	}
-	if *params == nil {
-		*params = make(map[string]string, 2)
-	}
+	previous := params.count
 	if n.param.wildcard {
-		(*params)[n.paramName] = string(path[start:end])
+		params.add(n.paramName, path[start:end])
 		if handler := n.param.handler; handler != nil {
 			return handler
 		}
-		delete(*params, n.paramName)
+		params.truncate(previous)
 		return nil
 	}
-	(*params)[n.paramName] = string(segment)
+	params.add(n.paramName, segment)
 	if handler := matchNode(n.param, path, segmentEnd+1, end, params); handler != nil {
 		return handler
 	}
-	delete(*params, n.paramName)
+	params.truncate(previous)
 	return nil
 }
 

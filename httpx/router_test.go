@@ -29,7 +29,7 @@ func TestRouterWildcardAndTrailingSlash(t *testing.T) {
 		t.Fatal(err)
 	}
 	h, params := r.match("GET", []byte("///assets/css/site.css///"))
-	if h == nil || params["path"] != "css/site.css" {
+	if h == nil || params.get("path") != "css/site.css" {
 		t.Fatalf("handler=%v params=%v", h != nil, params)
 	}
 }
@@ -46,7 +46,7 @@ func TestRouterParameterBacktracksToStatic(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, params := r.match("GET", []byte("/items/fixed/detail"))
-	if got == nil || params["id"] != "fixed" {
+	if got == nil || params.get("id") != "fixed" {
 		t.Fatalf("got wrong parameter fallback: handler=%v params=%v", got != nil, params)
 	}
 	if err := got(&Context{}); err != nil {
@@ -58,5 +58,48 @@ func TestRouterParameterBacktracksToStatic(t *testing.T) {
 	got, _ = r.match("POST", []byte("/items/fixed/detail"))
 	if got != nil {
 		t.Fatal("matched an unregistered method")
+	}
+}
+
+func TestRouterInlineParametersAndWildcard(t *testing.T) {
+	r := newRouter()
+	handler := func(*Context) error { return nil }
+	if err := r.add("GET", "/orgs/:org/users/:user/files/:file/revisions/:revision", handler); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.add("GET", "/assets/*path", handler); err != nil {
+		t.Fatal(err)
+	}
+
+	got, params := r.match("GET", []byte("/orgs/acme/users/alice/files/report/revisions/v2"))
+	if got == nil {
+		t.Fatal("expected multi-parameter route to match")
+	}
+	for name, want := range map[string]string{"org": "acme", "user": "alice", "file": "report", "revision": "v2"} {
+		if value := params.get(name); value != want {
+			t.Errorf("Param(%q)=%q, want %q", name, value, want)
+		}
+	}
+
+	got, params = r.match("GET", []byte("/assets/css/site.css"))
+	if got == nil || params.get("path") != "css/site.css" {
+		t.Fatalf("wildcard route handler=%v path=%q", got != nil, params.get("path"))
+	}
+}
+
+func TestRouterDoesNotAllocateForUnreadParameters(t *testing.T) {
+	r := newRouter()
+	if err := r.add("GET", "/users/:id", func(*Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	path := []byte("/users/42")
+	allocs := testing.AllocsPerRun(1000, func() {
+		_, params := r.match("GET", path)
+		if params.count != 1 {
+			panic("route parameter was not captured")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("matching an unread parameter allocated %.2f objects per operation", allocs)
 	}
 }

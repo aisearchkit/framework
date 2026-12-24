@@ -82,9 +82,12 @@ go test -race ./...
 go vet ./...
 go build ./...
 go mod verify
+
+# Or run the complete local verification sequence.
+make check
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements, [architecture and runtime configuration](docs/architecture/README.md), and [performance methodology](docs/performance.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements, [engineering verification contracts](docs/engineering/verification-contracts.md), [architecture and runtime configuration](docs/architecture/README.md), and [performance methodology](docs/performance.md).
 
 ## Performance
 

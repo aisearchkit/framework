@@ -1,7 +1,11 @@
-.PHONY: fmt test race vet bench bench-http bench-http-parallel bench-http-upload bench-http-profile bench-http-lifecycle tidy build
+.PHONY: fmt fmt-check test race vet bench bench-http bench-http-parallel bench-http-upload bench-http-profile bench-http-lifecycle bench-router tidy build check
 
 fmt:
 	gofmt -w $$(find . -name '*.go' -not -path './.git/*')
+
+fmt-check:
+	@files="$$(gofmt -l $$(find . -name '*.go' -not -path './.git/*'))"; \
+	if [ -n "$$files" ]; then echo "Go files need gofmt:"; echo "$$files"; exit 1; fi
 
 test:
 	go test ./...
@@ -14,6 +18,9 @@ vet:
 
 bench:
 	go test -run '^$$' -bench=. -benchmem ./...
+
+bench-router:
+	go test ./httpx -run '^$$' -bench '^BenchmarkHandler' -cpu=2 -benchtime=2s -benchmem -count=5
 
 bench-http:
 	go test ./httpx/transport -run '^$$' -bench '^BenchmarkHTTPTransport$$' -benchtime=2s -benchmem -count=5
@@ -36,3 +43,10 @@ tidy:
 
 build:
 	go build ./...
+
+check: fmt-check
+	go test ./...
+	go test -race ./...
+	go vet ./...
+	go build ./...
+	go mod verify
