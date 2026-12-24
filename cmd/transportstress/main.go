@@ -65,6 +65,7 @@ type snapshot struct {
 
 type latencyResult struct {
 	Requests       int     `json:"requests"`
+	Attempted      int     `json:"attempted"`
 	WarmupRequests int     `json:"warmup_requests"`
 	Duration       float64 `json:"duration_seconds"`
 	RPS            float64 `json:"requests_per_second"`
@@ -484,7 +485,7 @@ func warmHTTPConnections(client *http.Client, url string, concurrency int) error
 
 func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResult {
 	tr := &http.Transport{MaxIdleConns: concurrency * 2, MaxIdleConnsPerHost: concurrency * 2, MaxConnsPerHost: concurrency * 2, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: false}
-	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 	defer tr.CloseIdleConnections()
 	scheme := "http"
 	if useTLS {
@@ -494,8 +495,11 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 	if err := warmHTTPConnections(client, url, concurrency); err != nil {
 		return latencyResult{Errors: 1, ErrorSample: "warmup: " + err.Error()}
 	}
+	fmt.Fprintln(os.Stderr, "transportstress phase=latency-warmup-complete workers=", concurrency)
+
 	latencies := make([]int64, requests)
-	var next atomic.Int64
+	var next, attempted, succeeded atomic.Int64
+	var stop atomic.Bool
 	var errs atomic.Int64
 	var firstErrMu sync.Mutex
 	var firstErr string
@@ -506,10 +510,14 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 		go func() {
 			defer wg.Done()
 			for {
+				if stop.Load() {
+					return
+				}
 				idx := int(next.Add(1)) - 1
 				if idx >= requests {
 					return
 				}
+				attempted.Add(1)
 				beg := time.Now()
 				resp, err := client.Get(url)
 				if err == nil {
@@ -522,19 +530,24 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 				latencies[idx] = time.Since(beg).Microseconds()
 				if err != nil {
 					errs.Add(1)
+					stop.Store(true)
 					firstErrMu.Lock()
 					if firstErr == "" {
 						firstErr = err.Error()
 					}
 					firstErrMu.Unlock()
+				} else {
+					succeeded.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: requests, WarmupRequests: concurrency, Duration: elapsed.Seconds(), RPS: float64(requests) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	sampleCount := int(attempted.Load())
+	sort.Slice(latencies[:sampleCount], func(i, j int) bool { return latencies[i] < latencies[j] })
+	successCount := int(succeeded.Load())
+	return latencyResult{Requests: successCount, Attempted: sampleCount, WarmupRequests: concurrency, Duration: elapsed.Seconds(), RPS: float64(successCount) / elapsed.Seconds(), P50US: percentile(latencies[:sampleCount], .50), P95US: percentile(latencies[:sampleCount], .95), P99US: percentile(latencies[:sampleCount], .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func runBufferedUpload(cfg config) latencyResult {
@@ -586,7 +599,7 @@ func runBufferedUpload(cfg config) latencyResult {
 	wg.Wait()
 	elapsed := time.Since(start)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: int(count.Load()), WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	return latencyResult{Requests: int(count.Load()), Attempted: cfg.concurrency, WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func runStreaming(cfg config, useTLS bool) latencyResult {
@@ -650,7 +663,7 @@ func runStreaming(cfg config, useTLS bool) latencyResult {
 	wg.Wait()
 	elapsed := time.Since(start)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: int(count.Load()), WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	return latencyResult{Requests: int(count.Load()), Attempted: cfg.concurrency, WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func scheme(tlsOn bool) string {

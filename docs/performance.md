@@ -1893,3 +1893,32 @@ that excluding initial Keep-Alive connection setup does not remove the
 steady-state Reactor request-throughput regression. The diagnostic matrix now
 alternates Standard/Reactor order across stats pairs to reduce sequential
 runner drift.
+
+### 4096-connection / 32-64 concurrency stability finding
+
+The corrected CI run's second Reactor repetition at 4,096 idle connections
+stalled in the plain-request latency phase and hit the per-scenario timeout.
+This was not limited to the co-located stress harness: a separate-process
+transportprofile client at GOMAXPROCS=2 completed Standard at 120,361 RPS
+with zero errors, while the default Reactor at parallelism 64 completed only
+5,513 requests with 256 errors in 20 seconds. Additional Reactor-only runs
+showed a sharp failure boundary on this runner: parallelism 8 and 16 completed
+without errors, while 32 and 64 developed request timeouts.
+
+A same-process 4,096-connection reproduction at concurrency 64 also failed
+intermittently: one Reactor repetition completed 1,033 attempted requests,
+reported 64 client timeouts, and stopped before the remaining requests. The
+stress harness now records attempted versus successful requests, stops the
+latency phase on the first request error, uses a five-second request timeout,
+and emits phase-level progress. This prevents a real stall from being hidden
+inside a long sequence of repeated client timeouts.
+
+The no-trace stats run at parallelism 32 recorded 28,861 scheduled tasks but
+only 28,797 tasks entering the worker queue; the 64-task difference matched
+the 64 client timeouts. A local diagnostic-only change that rechecks the
+bounded worker queue under pendingMu before appending to the pending list
+eliminated the reproduction in ten consecutive 4,096-connection repetitions
+and separate-process parallelism-32/64 runs. That runtime change is
+intentionally not part of this measurement-baseline PR; it requires its own
+correctness test and follow-up PR. Until then, the current Reactor must be
+considered unstable at this concurrency/connection combination.
