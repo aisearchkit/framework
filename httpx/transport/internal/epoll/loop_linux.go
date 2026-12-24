@@ -676,6 +676,28 @@ func (l *Loop) reportStats() {
 	}
 }
 
+// enqueuePendingLocked rechecks the bounded queue while holding pendingMu.
+// The first nonblocking send in schedule may fail just before a worker drains
+// the queue. Without this second check, the connection is appended to pending
+// after the worker's promotion pass has already observed an empty pending list,
+// leaving work stranded until another connection happens to complete.
+//
+// The caller must hold pendingMu. pendingCount must describe the supplied
+// pending slice (the per-shard count for worker-owned I/O, or the shared count
+// for dispatcher-owned I/O).
+func enqueuePendingLocked(queue chan *Conn, pending *[]*Conn, pendingCount *atomic.Int64, c *Conn) bool {
+	if pendingCount.Load() == 0 {
+		select {
+		case queue <- c:
+			return true
+		default:
+		}
+	}
+	*pending = append(*pending, c)
+	pendingCount.Add(1)
+	return false
+}
+
 func (l *Loop) schedule(c *Conn) {
 	var scheduleStarted time.Time
 	if l.statsEnabled {
@@ -723,15 +745,24 @@ func (l *Loop) schedule(c *Conn) {
 			}
 		}
 		l.pendingMu.Lock()
-		if l.statsEnabled {
+		queued := enqueuePendingLocked(l.workerQueues[shard], &l.workerPending[shard], &l.workerPendingCount[shard], c)
+		if queued {
+			if l.statsEnabled {
+				l.queueDirect.Add(1)
+			}
+		} else if l.statsEnabled {
 			l.queueOverflow.Add(1)
 		}
-		l.workerPending[shard] = append(l.workerPending[shard], c)
-		l.workerPendingCount[shard].Add(1)
-		l.pendingCount.Add(1)
+		if !queued {
+			l.pendingCount.Add(1)
+		}
 		l.pendingMu.Unlock()
 		if traceCtx != nil {
-			trace.Log(traceCtx, "epoll.queue", "owner-shard-overflow")
+			if queued {
+				trace.Log(traceCtx, "epoll.queue", "owner-shard-enqueued")
+			} else {
+				trace.Log(traceCtx, "epoll.queue", "owner-shard-overflow")
+			}
 		}
 		return
 	}
@@ -748,15 +779,22 @@ func (l *Loop) schedule(c *Conn) {
 		default:
 		}
 	}
-	if l.statsEnabled {
+	l.pendingMu.Lock()
+	queued := enqueuePendingLocked(l.workerQueue, &l.pending, &l.pendingCount, c)
+	if queued {
+		if l.statsEnabled {
+			l.queueDirect.Add(1)
+		}
+	} else if l.statsEnabled {
 		l.queueOverflow.Add(1)
 	}
-	l.pendingMu.Lock()
-	l.pending = append(l.pending, c)
-	l.pendingCount.Add(1)
 	l.pendingMu.Unlock()
 	if traceCtx != nil {
-		trace.Log(traceCtx, "epoll.queue", "overflow-enqueued")
+		if queued {
+			trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
+		} else {
+			trace.Log(traceCtx, "epoll.queue", "overflow-enqueued")
+		}
 	}
 }
 
@@ -936,12 +974,12 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 }
 
 func (l *Loop) promotePending() {
-	if l.closed.Load() || l.pendingCount.Load() == 0 {
+	if l.closed.Load() {
 		return
 	}
 	l.pendingMu.Lock()
 	defer l.pendingMu.Unlock()
-	if l.closed.Load() {
+	if l.closed.Load() || l.pendingCount.Load() == 0 {
 		return
 	}
 	if l.workerOwnedIO && len(l.workerQueues) > 0 {

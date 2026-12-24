@@ -452,6 +452,74 @@ func TestOutputQueueCanAppendWhileDispatcherWrites(t *testing.T) {
 	}
 }
 
+func TestEnqueuePendingRechecksQueueAfterWorkerDrain(t *testing.T) {
+	queue := make(chan *Conn, 1)
+	older := &Conn{}
+	newer := &Conn{}
+	queue <- older
+
+	// schedule's optimistic send observes a full queue.
+	select {
+	case queue <- newer:
+		t.Fatal("optimistic enqueue unexpectedly succeeded")
+	default:
+	}
+
+	// A worker consumes the older item and its promotion pass observes no
+	// pending work. The producer then acquires pendingMu. It must notice the
+	// newly available queue slot instead of appending an un-wakeable pending
+	// item after that promotion pass.
+	if got := <-queue; got != older {
+		t.Fatalf("dequeued connection = %p, want %p", got, older)
+	}
+	var pendingMu sync.Mutex
+	var pending []*Conn
+	var pendingCount atomic.Int64
+	pendingMu.Lock()
+	queued := enqueuePendingLocked(queue, &pending, &pendingCount, newer)
+	pendingMu.Unlock()
+
+	if !queued {
+		t.Fatal("connection was appended to pending after a worker freed a queue slot")
+	}
+	if got := pendingCount.Load(); got != 0 {
+		t.Fatalf("pending count = %d, want 0", got)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("pending slice has %d entries, want 0", len(pending))
+	}
+	if got := <-queue; got != newer {
+		t.Fatalf("queued connection = %p, want %p", got, newer)
+	}
+}
+
+func TestEnqueuePendingPreservesOverflowWhenQueueRemainsFull(t *testing.T) {
+	queue := make(chan *Conn, 1)
+	older := &Conn{}
+	newer := &Conn{}
+	queue <- older
+	var pendingMu sync.Mutex
+	var pending []*Conn
+	var pendingCount atomic.Int64
+
+	pendingMu.Lock()
+	queued := enqueuePendingLocked(queue, &pending, &pendingCount, newer)
+	pendingMu.Unlock()
+
+	if queued {
+		t.Fatal("connection bypassed pending while the bounded queue remained full")
+	}
+	if got := pendingCount.Load(); got != 1 {
+		t.Fatalf("pending count = %d, want 1", got)
+	}
+	if len(pending) != 1 || pending[0] != newer {
+		t.Fatalf("pending queue = %v, want only %p", pending, newer)
+	}
+	if got := <-queue; got != older {
+		t.Fatalf("bounded queue item = %p, want %p", got, older)
+	}
+}
+
 func TestWorkerQueueDispatchAndPromoteOverflowFIFO(t *testing.T) {
 	loop, err := New(4)
 	if err != nil {
