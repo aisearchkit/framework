@@ -1922,3 +1922,28 @@ and separate-process parallelism-32/64 runs. That runtime change is
 intentionally not part of this measurement-baseline PR; it requires its own
 correctness test and follow-up PR. Until then, the current Reactor must be
 considered unstable at this concurrency/connection combination.
+
+### Worker pending-queue handoff race (PR #12)
+
+A producer can observe the bounded worker queue as full, then race with a
+worker that dequeues an item and runs promotePending while the pending list
+is still empty. If the producer subsequently appends to the pending list
+without rechecking the now-available bounded queue slot, no worker is left to
+trigger another promotion and the scheduled connection can remain stranded.
+
+The enqueue path now performs a second nonblocking send while holding
+pendingMu, before appending to the pending list. The promotion path also
+checks pendingCount only after acquiring the same mutex, so the empty-list
+observation and pending-list insertion are serialized. The same handoff rule
+is applied to both the shared Dispatcher-owned worker queue and the optional
+per-shard Worker-owned-I/O queues.
+
+Deterministic unit tests cover both interleavings: a slot becoming available
+between the optimistic send and the locked enqueue must result in a direct
+queue send, while a still-full queue must preserve FIFO overflow accounting.
+The 4,096-idle-connection stress test was repeated ten times each at
+32 and 64 client concurrency on the same runner (GOMAXPROCS=2, default
+two Workers, 500 connection-churn cycles, 5,000 requests, 64 KiB uploads).
+All 40 Standard/Reactor runs completed with zero request or upload errors.
+This validates the observed stall regression scenario; it does not claim that
+Reactor has met the Standard-relative performance gate.
