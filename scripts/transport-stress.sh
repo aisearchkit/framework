@@ -11,6 +11,7 @@ CONCURRENCY="${CONCURRENCY:-64}"
 UPLOAD_SIZE="${UPLOAD_SIZE:-1048576}"
 TLS="${TLS:-true}"
 RUNS="${RUNS:-1}"
+SCENARIO_TIMEOUT="${SCENARIO_TIMEOUT:-180s}"
 
 mkdir -p "$OUT_DIR"
 go build -o "$OUT_DIR/transportstress" "$ROOT/cmd/transportstress"
@@ -28,7 +29,8 @@ for count in ${CONNECTIONS//,/ }; do
     for backend in "${backends[@]}"; do
       output="$OUT_DIR/${backend}-${count}-run${run}.json"
       echo "Running $backend with $count idle connections (run $run/$RUNS)..." >&2
-      "$OUT_DIR/transportstress" -backend "$backend" -connections "$count" -hold "$HOLD" \
+      timeout --signal=TERM --kill-after=10s "$SCENARIO_TIMEOUT" \
+        "$OUT_DIR/transportstress" -backend "$backend" -connections "$count" -hold "$HOLD" \
         -churn "$CHURN" -requests "$REQUESTS" -concurrency "$CONCURRENCY" \
         -upload-size "$UPLOAD_SIZE" -tls="$TLS" > "$output"
     done

@@ -163,6 +163,13 @@ func main() {
 
 func run(cfg config) (report, error) {
 	var out report
+	phase := func(name string, args ...any) {
+		fmt.Fprintf(os.Stderr, "transportstress backend=%s phase=%s", cfg.backend, name)
+		if len(args) > 0 {
+			fmt.Fprintf(os.Stderr, " details=%v", args)
+		}
+		fmt.Fprintln(os.Stderr)
+	}
 	out.Backend, out.TLS = cfg.backend, cfg.tls
 	out.GoVersion, out.GOOS, out.GOARCH = runtime.Version(), runtime.GOOS, runtime.GOARCH
 	out.NumCPU, out.GOMAXPROCS, out.CPUModel = runtime.NumCPU(), runtime.GOMAXPROCS(0), readCPUModel()
@@ -193,6 +200,7 @@ func run(cfg config) (report, error) {
 		"epoll_worker_io records whether worker-owned socket I/O is enabled; epoll_worker_poller records whether each worker owns an independent epoll instance.",
 		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
 	}
+	phase("idle-connections-start", cfg.connections)
 	addr, shutdown, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
@@ -208,7 +216,7 @@ func run(cfg config) (report, error) {
 				shutdown()
 				return out, fmt.Errorf("dial idle connection %d/%d: %w", i+1, n, err)
 			}
-			_ = c.SetDeadline(time.Now().Add(10 * time.Minute))
+			_ = c.SetDeadline(time.Now().Add(60 * time.Second))
 			rd := bufio.NewReader(c)
 			if err := request204(c, rd); err != nil {
 				_ = c.Close()
@@ -218,6 +226,7 @@ func run(cfg config) (report, error) {
 			}
 			conns, readers = append(conns, c), append(readers, rd)
 		}
+		phase("idle-connections-established", n)
 		// Allow connection workers and allocator activity to settle before sampling.
 		time.Sleep(250 * time.Millisecond)
 		if cfg.heapProfile != "" && n == cfg.connections[len(cfg.connections)-1] {
@@ -251,8 +260,10 @@ func run(cfg config) (report, error) {
 		closeAll(conns)
 	}
 	shutdown()
+	phase("idle-connections-complete")
 	out.HoldSeconds = cfg.hold.Seconds()
 
+	phase("connection-churn-start", cfg.churn)
 	churnAddr, churnStop, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
@@ -274,19 +285,27 @@ func run(cfg config) (report, error) {
 		}
 	}
 	out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
+	phase("connection-churn-complete", out.ChurnDuration)
 
+	phase("latency-start", cfg.requests, cfg.concurrency)
 	plainAddr, plainStop, err := startServer(cfg.backend, false, false)
 	if err != nil {
 		return out, err
 	}
 	out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
 	plainStop()
+	phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
+	phase("streaming-upload-start", cfg.uploadSize, cfg.concurrency)
 	out.Streaming = runStreaming(cfg, false)
+	phase("streaming-upload-complete", out.Streaming.RPS, out.Streaming.Errors)
+	phase("buffered-upload-start", cfg.uploadSize, cfg.concurrency)
 	out.BufferedUpload = runBufferedUpload(cfg)
+	phase("buffered-upload-complete", out.BufferedUpload.RPS, out.BufferedUpload.Errors)
 	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 || out.BufferedUpload.Errors != 0 {
 		return out, fmt.Errorf("plain workload errors: requests=%d (%s) streaming_uploads=%d (%s) buffered_uploads=%d (%s)", out.Latency.Errors, out.Latency.ErrorSample, out.Streaming.Errors, out.Streaming.ErrorSample, out.BufferedUpload.Errors, out.BufferedUpload.ErrorSample)
 	}
 	if cfg.tls {
+		phase("tls-start")
 		tlsAddr, tlsStop, err := startServer(cfg.backend, true, false)
 		if err != nil {
 			return out, err
@@ -300,6 +319,7 @@ func run(cfg config) (report, error) {
 			return out, fmt.Errorf("TLS workload errors: requests=%d uploads=%d", out.TLSLatency.Errors, out.TLSStreaming.Errors)
 		}
 	}
+	phase("complete")
 	return out, nil
 }
 
