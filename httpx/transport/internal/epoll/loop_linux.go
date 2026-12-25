@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	rmetrics "runtime/metrics"
 	"runtime/trace"
 	"strconv"
 	"sync"
@@ -61,6 +62,23 @@ type Handler func(*Conn) error
 // ReadyHandler runs after input is drained. It may retain buffered bytes and
 // returns true only when a request is ready for the handler.
 type ReadyHandler func(*Conn) bool
+
+type workerTimingStats struct {
+	scheduleToEnqueueNs      atomic.Uint64
+	channelWaitNs            atomic.Uint64
+	handoffNs                atomic.Uint64
+	scheduleToEnqueueSamples atomic.Uint64
+	channelWaitSamples       atomic.Uint64
+	handoffSamples           atomic.Uint64
+	queueDepthSum            atomic.Uint64
+	queueDepthSamples        atomic.Uint64
+	queueDepthMax            atomic.Uint64
+	tasksByID                [64]atomic.Uint64
+	waitByID                 [64]atomic.Uint64
+	runNsByID                [64]atomic.Uint64
+	schedLatencyBuckets      []float64
+	schedLatencyBase         []uint64
+}
 
 // Loop owns the listener and connection lifecycle. Its default mode uses one
 // epoll dispatcher plus a bounded worker pool; worker-poller mode assigns each
@@ -131,6 +149,7 @@ type Loop struct {
 	workerQueueWaitNs    atomic.Uint64
 	workerRunNs          atomic.Uint64
 	workerTurns          atomic.Uint64
+	workerTiming         workerTimingStats
 	queueDirect          atomic.Uint64
 	queueOverflow        atomic.Uint64
 	wakeWrites           atomic.Uint64
@@ -198,10 +217,21 @@ type Conn struct {
 	workerActive                 atomic.Bool
 	workerShard                  int
 	scheduledAt                  atomic.Int64
+	queueEnqueuedAt              atomic.Int64
 	wake                         chan struct{}
 	userData                     any
 	traceContext                 atomic.Pointer[connTraceContext]
 	onClose                      func()
+}
+
+func readSchedulerLatencyHistogram() ([]float64, []uint64) {
+	samples := []rmetrics.Sample{{Name: "/sched/latencies:seconds"}}
+	rmetrics.Read(samples)
+	if samples[0].Value.Kind() != rmetrics.KindFloat64Histogram {
+		return nil, nil
+	}
+	histogram := samples[0].Value.Float64Histogram()
+	return append([]float64(nil), histogram.Buckets...), append([]uint64(nil), histogram.Counts...)
 }
 
 // New creates a native event loop. A worker count of zero selects a modest
@@ -235,7 +265,7 @@ func New(workers int) (*Loop, error) {
 	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
 	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
-	return &Loop{
+	loop := &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
 		workerPollerMode: workerPollerMode,
@@ -244,7 +274,11 @@ func New(workers int) (*Loop, error) {
 		connsFast:    make([]atomic.Pointer[Conn], 1<<16),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
 		stopCh: make(chan struct{}), serveDone: make(chan struct{}),
-	}, nil
+	}
+	if loop.statsEnabled {
+		loop.workerTiming.schedLatencyBuckets, loop.workerTiming.schedLatencyBase = readSchedulerLatencyHistogram()
+	}
+	return loop, nil
 }
 
 // Serve blocks until the listener is closed or a permanent poller error occurs.
@@ -653,6 +687,44 @@ func (l *Loop) reportStats() {
 		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
 		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
+	scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
+	channelSamples := l.workerTiming.channelWaitSamples.Load()
+	handoffSamples := l.workerTiming.handoffSamples.Load()
+	depthSamples := l.workerTiming.queueDepthSamples.Load()
+	depthAverage := float64(0)
+	if depthSamples > 0 {
+		depthAverage = float64(l.workerTiming.queueDepthSum.Load()) / float64(depthSamples)
+	}
+	fmt.Fprintf(os.Stderr, "epoll-worker-timing schedule_to_enqueue_ns=%d schedule_to_enqueue_samples=%d schedule_to_enqueue_avg_us=%.3f channel_wait_ns=%d channel_wait_samples=%d channel_wait_avg_us=%.2f worker_handoff_ns=%d worker_handoff_samples=%d worker_handoff_avg_us=%.3f queue_depth_sum=%d queue_depth_samples=%d queue_depth_avg=%.2f queue_depth_max=%d\n",
+		l.workerTiming.scheduleToEnqueueNs.Load(), scheduleSamples, averageNanoseconds(l.workerTiming.scheduleToEnqueueNs.Load(), scheduleSamples)/1000,
+		l.workerTiming.channelWaitNs.Load(), channelSamples, averageNanoseconds(l.workerTiming.channelWaitNs.Load(), channelSamples)/1000,
+		l.workerTiming.handoffNs.Load(), handoffSamples, averageNanoseconds(l.workerTiming.handoffNs.Load(), handoffSamples)/1000,
+		l.workerTiming.queueDepthSum.Load(), depthSamples, depthAverage, l.workerTiming.queueDepthMax.Load())
+	for id := 0; id < l.workers && id < len(l.workerTiming.tasksByID); id++ {
+		tasks := l.workerTiming.tasksByID[id].Load()
+		wait := l.workerTiming.waitByID[id].Load()
+		run := l.workerTiming.runNsByID[id].Load()
+		fmt.Fprintf(os.Stderr, "epoll-worker-id id=%d tasks=%d channel_wait_ns=%d channel_wait_avg_us=%.2f run_ns=%d run_avg_us=%.2f\n",
+			id, tasks, wait, averageNanoseconds(wait, tasks)/1000, run, averageNanoseconds(run, tasks)/1000)
+	}
+	if len(l.workerTiming.schedLatencyBase) > 0 {
+		buckets, counts := readSchedulerLatencyHistogram()
+		if len(counts) == len(l.workerTiming.schedLatencyBase) && len(buckets) == len(l.workerTiming.schedLatencyBuckets) {
+			var total uint64
+			for i, count := range counts {
+				if count < l.workerTiming.schedLatencyBase[i] {
+					continue
+				}
+				delta := count - l.workerTiming.schedLatencyBase[i]
+				if delta == 0 {
+					continue
+				}
+				total += delta
+				fmt.Fprintf(os.Stderr, "epoll-scheduler-latency lower_seconds=%g upper_seconds=%g count=%d\n", buckets[i], buckets[i+1], delta)
+			}
+			fmt.Fprintf(os.Stderr, "epoll-scheduler-latency-total samples=%d\n", total)
+		}
+	}
 	if l.workerOwnedIO && len(l.workerQueues) > 0 {
 		fmt.Fprint(os.Stderr, "epoll-worker-shards")
 		for shard := range l.workerQueues {
@@ -698,6 +770,27 @@ func enqueuePendingLocked(queue chan *Conn, pending *[]*Conn, pendingCount *atom
 	return false
 }
 
+func averageNanoseconds(total, samples uint64) float64 {
+	if samples == 0 {
+		return 0
+	}
+	return float64(total) / float64(samples)
+}
+
+func (l *Loop) workerQueueDepth() uint64 {
+	depth := uint64(len(l.workerQueue))
+	if pending := l.pendingCount.Load(); pending > 0 {
+		depth += uint64(pending)
+	}
+	return depth
+}
+
+func (l *Loop) markWorkerEnqueue(c *Conn) {
+	if l.statsEnabled {
+		c.queueEnqueuedAt.Store(time.Now().UnixNano())
+	}
+}
+
 func (l *Loop) schedule(c *Conn) {
 	var scheduleStarted time.Time
 	if l.statsEnabled {
@@ -719,6 +812,12 @@ func (l *Loop) schedule(c *Conn) {
 		c.scheduledAt.Store(time.Now().UnixNano())
 	}
 	traceCtx := c.currentTraceContext()
+	if l.statsEnabled && !l.workerOwnedIO {
+		depth := l.workerQueueDepth()
+		l.workerTiming.queueDepthSum.Add(depth)
+		l.workerTiming.queueDepthSamples.Add(1)
+		recordAtomicMax(&l.workerTiming.queueDepthMax, depth)
+	}
 	if l.workerOwnedIO && len(l.workerQueues) > 0 {
 		shard := c.workerShard
 		if l.workerPendingCount[shard].Load() == 0 {
@@ -767,19 +866,21 @@ func (l *Loop) schedule(c *Conn) {
 		return
 	}
 	if l.pendingCount.Load() == 0 {
+		l.markWorkerEnqueue(c)
 		select {
 		case l.workerQueue <- c:
 			if l.statsEnabled {
 				l.queueDirect.Add(1)
 			}
 			if traceCtx != nil {
-				trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
+				trace.Logf(traceCtx, "epoll.queue", "jobs-enqueued conn_event=%d", c.eventKey)
 			}
 			return
 		default:
 		}
 	}
 	l.pendingMu.Lock()
+	l.markWorkerEnqueue(c)
 	queued := enqueuePendingLocked(l.workerQueue, &l.pending, &l.pendingCount, c)
 	if queued {
 		if l.statsEnabled {
@@ -791,9 +892,9 @@ func (l *Loop) schedule(c *Conn) {
 	l.pendingMu.Unlock()
 	if traceCtx != nil {
 		if queued {
-			trace.Log(traceCtx, "epoll.queue", "jobs-enqueued")
+			trace.Logf(traceCtx, "epoll.queue", "jobs-enqueued conn_event=%d", c.eventKey)
 		} else {
-			trace.Log(traceCtx, "epoll.queue", "overflow-enqueued")
+			trace.Logf(traceCtx, "epoll.queue", "overflow-enqueued conn_event=%d", c.eventKey)
 		}
 	}
 }
@@ -817,10 +918,31 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 		if !ok || first == nil || l.closed.Load() {
 			return
 		}
+		var dequeuedAt time.Time
+		if l.statsEnabled {
+			dequeuedAt = time.Now()
+			if enqueuedAt := first.queueEnqueuedAt.Swap(0); enqueuedAt > 0 {
+				if scheduledAt := first.scheduledAt.Load(); scheduledAt > 0 && enqueuedAt > scheduledAt {
+					l.workerTiming.scheduleToEnqueueNs.Add(uint64(enqueuedAt - scheduledAt))
+					l.workerTiming.scheduleToEnqueueSamples.Add(1)
+				}
+				wait := dequeuedAt.UnixNano() - enqueuedAt
+				if wait > 0 {
+					l.workerTiming.channelWaitNs.Add(uint64(wait))
+					l.workerTiming.channelWaitSamples.Add(1)
+					if workerID >= 0 && workerID < len(l.workerTiming.waitByID) {
+						l.workerTiming.waitByID[workerID].Add(uint64(wait))
+					}
+				}
+			}
+			if workerID >= 0 && workerID < len(l.workerTiming.tasksByID) {
+				l.workerTiming.tasksByID[workerID].Add(1)
+			}
+		}
 		if workerTraceCtx != nil {
 			trace.Logf(workerTraceCtx, "epoll.worker", "dequeue conn_event=%d shard=%d", first.eventKey, first.workerShard)
 		}
-		l.processWorkerConn(first, workerTraceCtx)
+		l.processWorkerConn(first, workerTraceCtx, workerID, dequeuedAt)
 		if workerTraceCtx != nil {
 			trace.Logf(workerTraceCtx, "epoll.worker", "turn-complete conn_event=%d shard=%d", first.eventKey, first.workerShard)
 		}
@@ -830,12 +952,21 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 	}
 }
 
-func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
+func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context, workerID int, dequeuedAt time.Time) {
 	var workerStarted time.Time
 	traceCtx := c.currentTraceContext()
 	shard := c.workerShard
+	if traceCtx != nil {
+		trace.Logf(traceCtx, "epoll.worker", "worker-dequeue worker_id=%d conn_event=%d", workerID, c.eventKey)
+	}
 	if l.statsEnabled {
 		workerStarted = time.Now()
+		if !dequeuedAt.IsZero() {
+			if handoff := workerStarted.Sub(dequeuedAt); handoff > 0 {
+				l.workerTiming.handoffNs.Add(uint64(handoff))
+				l.workerTiming.handoffSamples.Add(1)
+			}
+		}
 		if queuedAt := c.scheduledAt.Swap(0); queuedAt > 0 {
 			queueWait := uint64(workerStarted.UnixNano() - queuedAt)
 			l.workerQueueWaitNs.Add(queueWait)
@@ -857,6 +988,9 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 		defer func() {
 			duration := uint64(time.Since(workerStarted))
 			l.workerRunNs.Add(duration)
+			if workerID >= 0 && workerID < len(l.workerTiming.runNsByID) {
+				l.workerTiming.runNsByID[workerID].Add(duration)
+			}
 			if shard >= 0 && shard < len(l.shardRunNs) {
 				l.shardRunNs[shard].Add(duration)
 				recordAtomicMax(&l.shardRunMaxNs[shard], duration)
@@ -874,14 +1008,14 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 		return
 	}
 	if traceCtx != nil {
-		trace.Log(traceCtx, "epoll.queue", "worker-started")
+		trace.Logf(traceCtx, "epoll.queue", "worker-started worker_id=%d conn_event=%d", workerID, c.eventKey)
 	}
 	if !c.closed.Load() {
 		handlerRegion := startTraceRegion("epoll.worker-handler")
 		err := l.handler(c)
 		endTraceRegion(handlerRegion)
 		if traceCtx != nil {
-			trace.Log(traceCtx, "epoll.queue", "worker-finished")
+			trace.Logf(traceCtx, "epoll.queue", "worker-finished worker_id=%d conn_event=%d", workerID, c.eventKey)
 		}
 		if err != nil && !errors.Is(err, ErrWouldBlock) {
 			_ = c.Close()
@@ -1030,6 +1164,7 @@ func (l *Loop) promotePending() {
 			l.pendingCount.Add(-1)
 			continue
 		}
+		l.markWorkerEnqueue(c)
 		select {
 		case l.workerQueue <- c:
 			if l.statsEnabled {
@@ -1039,7 +1174,7 @@ func (l *Loop) promotePending() {
 			return
 		}
 		if traceCtx := c.currentTraceContext(); traceCtx != nil {
-			trace.Log(traceCtx, "epoll.queue", "overflow-promoted")
+			trace.Logf(traceCtx, "epoll.queue", "overflow-promoted conn_event=%d", c.eventKey)
 		}
 		l.pending[l.pendingHead] = nil
 		l.pendingHead++

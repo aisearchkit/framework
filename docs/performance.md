@@ -1947,3 +1947,87 @@ two Workers, 500 connection-churn cycles, 5,000 requests, 64 KiB uploads).
 All 40 Standard/Reactor runs completed with zero request or upload errors.
 This validates the observed stall regression scenario; it does not claim that
 Reactor has met the Standard-relative performance gate.
+
+### Dispatcher-to-Worker queue diagnostics (2026-12-25)
+
+A new isolated profile matrix was captured on the same Linux/amd64 runner
+(Go 1.27.4, AMD EPYC 9254, GOMAXPROCS=2, default two Reactor Workers,
+parallelism=8, five seconds per case). The raw profiles, traces, server logs,
+benchmark JSON and environment are retained in
+`artifacts/transport-diagnostics-B/`. The non-traced samples reported:
+
+| Backend / stats | Requests/s | Requests | Errors |
+|---|---:|---:|---:|
+| Standard, stats off | 99,984 | 499,925 | 0 |
+| Standard, stats on | 94,590 | 472,956 | 0 |
+| Reactor, stats off | 66,178 | 330,896 | 0 |
+| Reactor, stats on | 62,086 | 310,437 | 0 |
+
+The stats-on/off differences are confounded by sequential runner drift; the
+Standard control changed by a similar proportion. Do not treat this single
+matrix as a precise measurement of instrumentation overhead. Trace-on runs
+are attribution-only and are not used for throughput comparisons.
+
+The Reactor stats-on run with two Workers recorded 310,438 worker turns:
+
+- Worker channel residence averaged 27.75 µs per dequeue.
+- Worker execution averaged 2.57 µs per turn.
+- The sampled channel depth averaged 1.07 entries and peaked at 6.
+- No pending-queue overflow occurred at parallelism 8.
+- The process-wide Go scheduler-latency histogram contained 16,906 samples;
+  its approximate p50 bucket was 10.2–12.3 µs, p90/p95 65.5–81.9 µs, and p99
+  98.3–114.7 µs. This histogram is runtime-wide, not Worker-specific.
+
+The queue-depth metric now includes both the bounded channel and its pending
+FIFO, rather than reporting only channel occupancy. Per-Worker totals and
+averages are emitted when `FRAMEWORK_EPOLL_STATS=1`; these counters are
+observability-only and do not alter scheduling policy.
+
+The non-traced CPU profile still shows a scheduler-cost difference: Reactor
+samples attributed 5.84% flat CPU to `runtime.futex` and 17.96% cumulative CPU
+to `runtime.findRunnable`, compared with 0.8% flat and 8.77% cumulative for
+Standard. `Loop.schedule` was about 0.15% flat / 3.36% cumulative, while
+`Loop.dispatch` and `Conn.writeReady` include the underlying read/write syscall
+work. These cumulative profile shares are attribution, not additive per-request
+costs, but together with the short queue depth and longer dequeue residence
+they make scheduler wake-up/dispatch overhead a stronger hypothesis than a
+slow HTTP handler. More Workers did not produce a repeatable enough gain to
+change the default; the next experiment should isolate handoff/wakeup behavior
+without weakening the dispatcher ownership or shutdown guarantees.
+
+#### Worker-count sweep
+
+A separate five-second localhost sweep varied `FRAMEWORK_EPOLL_WORKERS` while
+keeping GOMAXPROCS=2. The first pass used parallelism 8; the second used
+parallelism 32. The parallelism-32 no-stats measurements were repeated three
+times per Worker count, alternating order:
+
+| Backend / Workers | Parallelism 8 (single sample) | Parallelism 32 (median of 3) |
+|---|---:|---:|
+| Standard | 94,299 req/s | 106,507 req/s |
+| Reactor, 2 Workers | 62,647 req/s | 77,087 req/s |
+| Reactor, 4 Workers | 63,508 req/s | — |
+| Reactor, 8 Workers | 66,311 req/s | 72,800 req/s |
+| Reactor, 16 Workers | 66,115 req/s | 78,438 req/s |
+
+All samples completed with zero errors. At parallelism 32, the Reactor medians
+were 72.4%, 68.4%, and 73.7% of the Standard median for 2, 8, and 16 Workers,
+respectively. The 16-Worker result was only about 1.8% above the two-Worker
+median, while the eight-Worker median was lower. This spread is within the
+range where host noise and short-run variance can affect conclusions; it does
+not justify changing the default worker count. The detailed outputs are in
+`artifacts/worker-sweep-20261225/`.
+
+A stats-on parallelism-32 diagnostic pass with two Workers recorded a 42.11 µs
+average channel residence, 2.12 µs average Worker execution, and combined
+channel-plus-pending depth averaging 3.95 (maximum 30). It observed about 24.8k
+insertions into the pending FIFO; the four-, eight-, and sixteen-Worker samples
+had no pending insertions. That is a queue-pressure observation, not a
+lost-task or correctness failure: all client runs completed without errors.
+Stats-on throughput is not
+used for the worker-count comparison because instrumentation changes the hot
+path. The next optimization should investigate why the Dispatcher/Worker path
+remains slower than Standard under high concurrency, rather than simply
+increasing the Worker count or enlarging the queue. Keep Standard as the
+production default and Reactor experimental until repeated, process-isolated
+stress, tail-latency, upload and lifecycle gates demonstrate otherwise.

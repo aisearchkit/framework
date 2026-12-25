@@ -19,6 +19,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestWorkerQueueDepthIncludesPendingTasks(t *testing.T) {
+	loop := &Loop{workerQueue: make(chan *Conn, 4)}
+	loop.workerQueue <- &Conn{}
+	loop.workerQueue <- &Conn{}
+	loop.pendingCount.Store(3)
+
+	if got, want := loop.workerQueueDepth(), uint64(5); got != want {
+		t.Fatalf("worker queue depth = %d, want %d", got, want)
+	}
+}
+
+func TestAverageNanoseconds(t *testing.T) {
+	if got := averageNanoseconds(0, 0); got != 0 {
+		t.Fatalf("average with no samples = %v, want 0", got)
+	}
+	if got, want := averageNanoseconds(2500, 2), 1250.0; got != want {
+		t.Fatalf("average = %v, want %v", got, want)
+	}
+}
+
 func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
