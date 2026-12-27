@@ -63,7 +63,12 @@ type Handler func(*Conn) error
 // returns true only when a request is ready for the handler.
 type ReadyHandler func(*Conn) bool
 
+const workerLatencyBuckets = 32
+
 type workerTimingStats struct {
+	queueWaitHistogram       [workerLatencyBuckets]atomic.Uint64
+	workerRunHistogram       [workerLatencyBuckets]atomic.Uint64
+	scheduleHistogram        [workerLatencyBuckets]atomic.Uint64
 	scheduleToEnqueueNs      atomic.Uint64
 	channelWaitNs            atomic.Uint64
 	handoffNs                atomic.Uint64
@@ -738,6 +743,9 @@ func (l *Loop) reportStats() {
 		l.workerTiming.channelWaitNs.Load(), channelSamples, averageNanoseconds(l.workerTiming.channelWaitNs.Load(), channelSamples)/1000,
 		l.workerTiming.handoffNs.Load(), handoffSamples, averageNanoseconds(l.workerTiming.handoffNs.Load(), handoffSamples)/1000,
 		l.workerTiming.queueDepthSum.Load(), depthSamples, depthAverage, l.workerTiming.queueDepthMax.Load())
+	reportLatencyHistogram("schedule_to_enqueue", &l.workerTiming.scheduleHistogram)
+	reportLatencyHistogram("queue_wait", &l.workerTiming.queueWaitHistogram)
+	reportLatencyHistogram("worker_run", &l.workerTiming.workerRunHistogram)
 	for id := 0; id < l.workers && id < len(l.workerTiming.tasksByID); id++ {
 		tasks := l.workerTiming.tasksByID[id].Load()
 		wait := l.workerTiming.waitByID[id].Load()
@@ -806,6 +814,59 @@ func enqueuePendingLocked(queue chan *Conn, pending *[]*Conn, pendingCount *atom
 	*pending = append(*pending, c)
 	pendingCount.Add(1)
 	return false
+}
+
+// recordLatencyBucket records a duration in a fixed, allocation-free log2 histogram.
+func latencyBucket(duration uint64) int {
+	bucket := 0
+	for duration > 1 && bucket < workerLatencyBuckets-1 {
+		duration >>= 1
+		bucket++
+	}
+	return bucket
+}
+
+func recordLatencyBucket(hist *[workerLatencyBuckets]atomic.Uint64, duration uint64) {
+	hist[latencyBucket(duration)].Add(1)
+}
+
+func latencyHistogramPercentile(hist *[workerLatencyBuckets]atomic.Uint64, percentile float64) uint64 {
+	var total uint64
+	for i := range hist {
+		total += hist[i].Load()
+	}
+	if total == 0 {
+		return 0
+	}
+	target := uint64(float64(total) * percentile)
+	if float64(target) < float64(total)*percentile {
+		target++
+	}
+	if target == 0 {
+		target = 1
+	}
+	var cumulative uint64
+	for i := range hist {
+		cumulative += hist[i].Load()
+		if cumulative >= target {
+			return uint64(1) << i
+		}
+	}
+	return uint64(1) << (workerLatencyBuckets - 1)
+}
+
+func reportLatencyHistogram(name string, hist *[workerLatencyBuckets]atomic.Uint64) {
+	fmt.Fprintf(os.Stderr, "epoll-worker-latency stage=%s samples=%d p50_upper_ns=%d p95_upper_ns=%d p99_upper_ns=%d\n",
+		name, histogramCount(hist), latencyHistogramPercentile(hist, 0.50),
+		latencyHistogramPercentile(hist, 0.95), latencyHistogramPercentile(hist, 0.99))
+}
+
+func histogramCount(hist *[workerLatencyBuckets]atomic.Uint64) uint64 {
+	var total uint64
+	for i := range hist {
+		total += hist[i].Load()
+	}
+	return total
 }
 
 func averageNanoseconds(total, samples uint64) float64 {
@@ -967,7 +1028,9 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 			dequeuedAt = time.Now()
 			if enqueuedAt := first.queueEnqueuedAt.Swap(0); enqueuedAt > 0 {
 				if scheduledAt := first.scheduledAt.Load(); scheduledAt > 0 && enqueuedAt > scheduledAt {
-					l.workerTiming.scheduleToEnqueueNs.Add(uint64(enqueuedAt - scheduledAt))
+					delta := uint64(enqueuedAt - scheduledAt)
+					l.workerTiming.scheduleToEnqueueNs.Add(delta)
+					l.workerTiming.scheduleHistogram[latencyBucket(delta)].Add(1)
 					l.workerTiming.scheduleToEnqueueSamples.Add(1)
 				}
 				wait := dequeuedAt.UnixNano() - enqueuedAt
@@ -1014,6 +1077,7 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context, worker
 		if queuedAt := c.scheduledAt.Swap(0); queuedAt > 0 {
 			queueWait := uint64(workerStarted.UnixNano() - queuedAt)
 			l.workerQueueWaitNs.Add(queueWait)
+			recordLatencyBucket(&l.workerTiming.queueWaitHistogram, queueWait)
 			if shard >= 0 && shard < len(l.shardWaitNs) {
 				l.shardWaitNs[shard].Add(queueWait)
 				recordAtomicMax(&l.shardWaitMaxNs[shard], queueWait)
@@ -1032,6 +1096,7 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context, worker
 		defer func() {
 			duration := uint64(time.Since(workerStarted))
 			l.workerRunNs.Add(duration)
+			recordLatencyBucket(&l.workerTiming.workerRunHistogram, duration)
 			if workerID >= 0 && workerID < len(l.workerTiming.runNsByID) {
 				l.workerTiming.runNsByID[workerID].Add(duration)
 			}

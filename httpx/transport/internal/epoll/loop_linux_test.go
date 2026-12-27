@@ -1114,3 +1114,22 @@ func TestWorkerPollerLimitUsesConnectionHysteresis(t *testing.T) {
 		t.Fatalf("worker poller limit below shrink threshold = %d, want 2", got)
 	}
 }
+
+func TestWorkerLatencyHistogramPercentiles(t *testing.T) {
+	var histogram [workerLatencyBuckets]atomic.Uint64
+	for _, duration := range []uint64{1, 2, 4, 8, 16, 32, 64, 128, 256, 512} {
+		recordLatencyBucket(&histogram, duration)
+	}
+	if got := histogramCount(&histogram); got != 10 {
+		t.Fatalf("histogram samples = %d, want 10", got)
+	}
+	if got := latencyHistogramPercentile(&histogram, 0.50); got != 16 {
+		t.Fatalf("p50 upper bound = %d, want 16", got)
+	}
+	if got := latencyHistogramPercentile(&histogram, 0.95); got != 512 {
+		t.Fatalf("p95 upper bound = %d, want 512", got)
+	}
+	if got := latencyHistogramPercentile(&histogram, 0.99); got != 512 {
+		t.Fatalf("p99 upper bound = %d, want 512", got)
+	}
+}
