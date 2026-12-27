@@ -1941,11 +1941,23 @@ func (l *Loop) drainPendingTasks() {
 	l.wakePending = false
 	l.writeMu.Unlock()
 
-	if l.statsEnabled && len(writeBatch) > 0 {
-		l.writeQueueBatches.Add(1)
-		l.writeQueueBatchConns.Add(uint64(len(writeBatch)))
+	// Protocol work gets first access to each dispatcher turn. A large burst
+	// of completed responses must not keep newly readable requests waiting
+	// behind an unbounded socket-write batch.
+	for _, c := range readyBatch {
+		l.dispatchReady(c)
 	}
-	for _, c := range writeBatch {
+
+	const maxWriteBatch = 64
+	writeCount := len(writeBatch)
+	if writeCount > maxWriteBatch {
+		writeCount = maxWriteBatch
+	}
+	if l.statsEnabled && writeCount > 0 {
+		l.writeQueueBatches.Add(1)
+		l.writeQueueBatchConns.Add(uint64(writeCount))
+	}
+	for _, c := range writeBatch[:writeCount] {
 		if l.statsEnabled {
 			if queuedAt := c.writeQueuedAt.Swap(0); queuedAt != 0 {
 				if waited := time.Now().UnixNano() - queuedAt; waited > 0 {
@@ -1969,8 +1981,21 @@ func (l *Loop) drainPendingTasks() {
 			_ = c.Close()
 		}
 	}
-	for _, c := range readyBatch {
-		l.dispatchReady(c)
+	// Carry an oversized write burst into a later dispatcher turn. Keep its
+	// older entries ahead of writes concurrently queued by workers. The extra
+	// allocation is limited to overload turns; the common path stays zero-copy.
+	if writeCount < len(writeBatch) {
+		l.writeMu.Lock()
+		pending := make([]*Conn, 0, len(writeBatch)-writeCount+len(l.writePending))
+		pending = append(pending, writeBatch[writeCount:]...)
+		pending = append(pending, l.writePending...)
+		l.writePending = pending
+		signal := !l.wakePending
+		l.wakePending = true
+		l.writeMu.Unlock()
+		if signal {
+			l.wakeDispatcher()
+		}
 	}
 
 	// Clear pointer slots only after processing, then make these buffers

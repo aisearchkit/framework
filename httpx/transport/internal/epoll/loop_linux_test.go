@@ -242,6 +242,10 @@ func TestClosingListenerStopsServe(t *testing.T) {
 }
 
 func TestSlowResponseReaderDoesNotOccupyWorker(t *testing.T) {
+	// Exercise the worker-owned direct-write path. The deliberately small send
+	// buffer below forces EAGAIN so the unsent suffix must return to the
+	// dispatcher without monopolizing the only worker.
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY", "1")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -254,13 +258,16 @@ func TestSlowResponseReaderDoesNotOccupyWorker(t *testing.T) {
 	large := bytes.Repeat([]byte("x"), 8<<20)
 	served := make(chan error, 1)
 	go func() {
-		served <- loop.ServeWithOnAccept(listener, func(c *Conn) error {
+		served <- loop.ServeWithHandlers(listener, func(c *Conn) error {
 			accepted++
 			// Force the first peer's kernel send buffer to fill quickly.
 			if accepted == 1 {
 				_ = unix.SetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
 			}
 			return nil
+		}, func(c *Conn) bool {
+			c.SetWorkerDirectWrite(true)
+			return true
 		}, func(c *Conn) error {
 			buf := make([]byte, 16)
 			n := c.ReadAvailable(buf)
