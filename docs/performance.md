@@ -2168,3 +2168,35 @@ The worker-poller experiment is retained for further profiling, not promoted
 as a general performance claim. Future changes must pass the same paired
 matrix at 512, 1,024, and 4,096 connections, including throughput and both
 p95/p99 distributions for small requests and buffered uploads.
+
+### Shared-dispatcher tuning follow-up (2026-12-27)
+
+The shared-dispatcher path was retested separately from worker-poller mode on
+four isolated CPUs (server pinned to CPUs 0-1, client pinned to CPUs 2-3), with
+GOMAXPROCS=2 for both processes, 4,096 idle connections, 400,000 small
+requests, and 500 buffered 64 KiB uploads per client. Five paired runs were
+collected for the 4-worker / queue-depth-16 candidate.
+
+| Metric | Standard median | Reactor median | Relative result |
+|---|---:|---:|---:|
+| Small-request throughput | 75,146 req/s | 76,529 req/s | +1.8% |
+| Small-request p95 | 2,133 us | 1,951 us | 8.5% lower |
+| Small-request p99 | 3,742 us | 3,984 us | 6.5% higher |
+| Buffered-upload throughput | 23,710 req/s | 26,560 req/s | +12.0% |
+| Buffered-upload p95 | 6,118 us | 5,439 us | 11.1% lower |
+| Buffered-upload p99 | 8,469 us | 7,579 us | 10.5% lower |
+
+The candidate improves five of six median metrics, but small-request p99 is
+still worse. A separate three-run sample looked better on all six metrics,
+but that result was not repeatable in the five-run sample. Queue depth 32
+improved buffered uploads further but reduced small-request throughput; six
+workers with queue depth 32 had a similar trade-off. Increasing workers to
+eight or using worker-owned I/O did not provide a reliable overall win.
+
+Do not change the default worker count or queue depth on this evidence. The
+four-worker / queue-depth-16 configuration is a candidate for another round
+of profiling and longer paired testing, not an accepted performance default.
+The current default remains the shared dispatcher with its existing settings;
+worker-poller remains opt-in. No Reactor performance acceptance claim is made
+until all throughput and p95/p99 gates pass consistently across the complete
+512 / 1,024 / 4,096 connection matrix.
