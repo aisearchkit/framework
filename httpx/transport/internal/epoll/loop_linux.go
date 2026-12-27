@@ -93,6 +93,8 @@ type workerTimingStats struct {
 // connection to one of several independent epoll loops that execute its I/O
 // and handler inline without a per-request dispatcher handoff.
 type Loop struct {
+	writeBatchLimit         int
+	workerSubmitBatchSize   int
 	epfd                    int
 	wakefd                  int
 	lifecycleMu             sync.RWMutex
@@ -176,6 +178,8 @@ type Loop struct {
 	writeQueueCoalesced     atomic.Uint64
 	writeQueueBatches       atomic.Uint64
 	writeQueueBatchConns    atomic.Uint64
+	workerSubmitBatches     atomic.Uint64
+	workerSubmitBatchConns  atomic.Uint64
 	writeCopyBytes          atomic.Uint64
 	writeQueueWaitNs        atomic.Uint64
 	eventfdWriteCalls       atomic.Uint64
@@ -188,6 +192,34 @@ type Loop struct {
 	shardQueueSum           [64]atomic.Uint64
 	shardQueueMax           [64]atomic.Uint64
 	shardQueueSamples       [64]atomic.Uint64
+}
+
+// workerWriteBatch collects output notifications produced while a worker
+// drains a small group of connection tasks. Sealing makes late producers fall
+// back to the normal dispatcher queue instead of racing the flush.
+type workerWriteBatch struct {
+	mu        sync.Mutex
+	accepting bool
+	conns     []*Conn
+}
+
+func (b *workerWriteBatch) tryAppend(c *Conn) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.accepting {
+		return false
+	}
+	b.conns = append(b.conns, c)
+	return true
+}
+
+func (b *workerWriteBatch) seal() []*Conn {
+	b.mu.Lock()
+	b.accepting = false
+	conns := b.conns
+	b.conns = nil
+	b.mu.Unlock()
+	return conns
 }
 
 // Conn is a socket registered in its Loop. Depending on the selected mode,
@@ -236,6 +268,7 @@ type Conn struct {
 	scheduled                    atomic.Bool
 	workerActive                 atomic.Bool
 	workerDirectWrite            atomic.Bool
+	workerSubmitter              atomic.Pointer[workerWriteBatch]
 	workerShard                  int
 	scheduledAt                  atomic.Int64
 	queueEnqueuedAt              atomic.Int64
@@ -253,6 +286,38 @@ func readSchedulerLatencyHistogram() ([]float64, []uint64) {
 	}
 	histogram := samples[0].Value.Float64Histogram()
 	return append([]float64(nil), histogram.Buckets...), append([]uint64(nil), histogram.Counts...)
+}
+
+// configuredWriteBatchLimit returns the dispatcher write budget. The default
+// remains 64; the environment override exists for controlled performance
+// experiments and is deliberately bounded to avoid starving other work.
+func configuredWriteBatchLimit() int {
+	const defaultLimit = 64
+	configured := os.Getenv("FRAMEWORK_EPOLL_WRITE_BATCH_LIMIT")
+	if configured == "" {
+		return defaultLimit
+	}
+	parsed, err := strconv.Atoi(configured)
+	if err != nil || parsed < 1 || parsed > 4096 {
+		return defaultLimit
+	}
+	return parsed
+}
+
+// configuredWorkerSubmitBatchSize controls how many ready connection tasks a
+// worker may drain before submitting its accumulated response notifications.
+// One preserves the original per-task submission behavior.
+func configuredWorkerSubmitBatchSize() int {
+	const defaultSize = 1
+	configured := os.Getenv("FRAMEWORK_EPOLL_WORKER_SUBMIT_BATCH")
+	if configured == "" {
+		return defaultSize
+	}
+	parsed, err := strconv.Atoi(configured)
+	if err != nil || parsed < 1 || parsed > 64 {
+		return defaultSize
+	}
+	return parsed
 }
 
 // New creates a native event loop. A worker count of zero selects a modest
@@ -293,6 +358,8 @@ func newLoop(workers int, workerPollerMode bool) (*Loop, error) {
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
 		workerDirectWriteBodies: os.Getenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY") == "1",
+		writeBatchLimit:         configuredWriteBatchLimit(),
+		workerSubmitBatchSize:   configuredWorkerSubmitBatchSize(),
 		workerPollerMode:        workerPollerMode,
 		statsEnabled:            os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		accepted:                make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
@@ -738,10 +805,10 @@ func (l *Loop) reportStats() {
 	for i, poller := range l.workerPollers {
 		pollerAssigned[i] = poller.assigned.Load()
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
-		l.workers, l.workers, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d write_batch_limit=%d worker_submit_batch_size=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d worker_submit_batches=%d worker_submit_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
+		l.workers, l.workers, l.writeBatchLimit, l.workerSubmitBatchSize, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
-		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load(), l.eventfdWriteEAGAIN.Load(), l.eventfdWriteErrors.Load(), l.readyQueueEnqueues.Load(), l.readyQueueDepthMax.Load(), l.readyQueueWaitNs.Load(), l.writeQueueDepthMax.Load(), l.writeBatchDurationNs.Load(), l.writeBatchDurationMaxNs.Load())
+		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.workerSubmitBatches.Load(), l.workerSubmitBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load(), l.eventfdWriteEAGAIN.Load(), l.eventfdWriteErrors.Load(), l.readyQueueEnqueues.Load(), l.readyQueueDepthMax.Load(), l.readyQueueWaitNs.Load(), l.writeQueueDepthMax.Load(), l.writeBatchDurationNs.Load(), l.writeBatchDurationMaxNs.Load())
 	scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
 	channelSamples := l.workerTiming.channelWaitSamples.Load()
 	handoffSamples := l.workerTiming.handoffSamples.Load()
@@ -756,7 +823,7 @@ func (l *Loop) reportStats() {
 		l.workerTiming.handoffNs.Load(), handoffSamples, averageNanoseconds(l.workerTiming.handoffNs.Load(), handoffSamples)/1000,
 		l.workerTiming.queueDepthSum.Load(), depthSamples, depthAverage, l.workerTiming.queueDepthMax.Load())
 	reportLatencyHistogram("schedule_to_enqueue", &l.workerTiming.scheduleHistogram)
-	reportLatencyHistogram("queue_wait", &l.workerTiming.queueWaitHistogram)
+	reportLatencyHistogram("read_ready_wait", &l.workerTiming.queueWaitHistogram)
 	reportLatencyHistogram("worker_run", &l.workerTiming.workerRunHistogram)
 	reportLatencyHistogram("write_queue_wait", &l.workerTiming.writeQueueHistogram)
 	reportLatencyHistogram("ready_queue_wait", &l.workerTiming.readyQueueHistogram)
@@ -1024,6 +1091,10 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 		workerTraceCtx, workerTraceTask = trace.NewTask(context.Background(), fmt.Sprintf("epoll.worker.%d", workerID))
 		defer workerTraceTask.End()
 	}
+	type workerTask struct {
+		conn       *Conn
+		dequeuedAt time.Time
+	}
 	for {
 		if l.closed.Load() {
 			return
@@ -1038,38 +1109,106 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 		if !ok || first == nil || l.closed.Load() {
 			return
 		}
-		var dequeuedAt time.Time
-		if l.statsEnabled {
-			dequeuedAt = time.Now()
-			if enqueuedAt := first.queueEnqueuedAt.Swap(0); enqueuedAt > 0 {
-				if scheduledAt := first.scheduledAt.Load(); scheduledAt > 0 && enqueuedAt > scheduledAt {
-					delta := uint64(enqueuedAt - scheduledAt)
-					l.workerTiming.scheduleToEnqueueNs.Add(delta)
-					l.workerTiming.scheduleHistogram[latencyBucket(delta)].Add(1)
-					l.workerTiming.scheduleToEnqueueSamples.Add(1)
-				}
-				wait := dequeuedAt.UnixNano() - enqueuedAt
-				if wait > 0 {
-					l.workerTiming.channelWaitNs.Add(uint64(wait))
-					l.workerTiming.channelWaitSamples.Add(1)
-					if workerID >= 0 && workerID < len(l.workerTiming.waitByID) {
-						l.workerTiming.waitByID[workerID].Add(uint64(wait))
+		if l.workerSubmitBatchSize <= 1 {
+			var dequeuedAt time.Time
+			if l.statsEnabled {
+				dequeuedAt = time.Now()
+				if enqueuedAt := first.queueEnqueuedAt.Swap(0); enqueuedAt > 0 {
+					if scheduledAt := first.scheduledAt.Load(); scheduledAt > 0 && enqueuedAt > scheduledAt {
+						delta := uint64(enqueuedAt - scheduledAt)
+						l.workerTiming.scheduleToEnqueueNs.Add(delta)
+						l.workerTiming.scheduleHistogram[latencyBucket(delta)].Add(1)
+						l.workerTiming.scheduleToEnqueueSamples.Add(1)
+					}
+					wait := dequeuedAt.UnixNano() - enqueuedAt
+					if wait > 0 {
+						l.workerTiming.channelWaitNs.Add(uint64(wait))
+						l.workerTiming.channelWaitSamples.Add(1)
+						if workerID >= 0 && workerID < len(l.workerTiming.waitByID) {
+							l.workerTiming.waitByID[workerID].Add(uint64(wait))
+						}
 					}
 				}
+				if workerID >= 0 && workerID < len(l.workerTiming.tasksByID) {
+					l.workerTiming.tasksByID[workerID].Add(1)
+				}
 			}
-			if workerID >= 0 && workerID < len(l.workerTiming.tasksByID) {
-				l.workerTiming.tasksByID[workerID].Add(1)
+			if workerTraceCtx != nil {
+				trace.Logf(workerTraceCtx, "epoll.worker", "dequeue conn_event=%d shard=%d", first.eventKey, first.workerShard)
+			}
+			l.processWorkerConn(first, workerTraceCtx, workerID, dequeuedAt)
+			if workerTraceCtx != nil {
+				trace.Logf(workerTraceCtx, "epoll.worker", "turn-complete conn_event=%d shard=%d", first.eventKey, first.workerShard)
+			}
+			if l.workerOwnedIO && l.pendingCount.Load() > 0 {
+				l.promotePending()
+			}
+			continue
+		}
+		tasks := make([]workerTask, 1, l.workerSubmitBatchSize)
+		tasks[0] = workerTask{conn: first, dequeuedAt: time.Now()}
+		for len(tasks) < l.workerSubmitBatchSize {
+			select {
+			case next, open := <-queue:
+				if !open {
+					goto batchReady
+				}
+				if next != nil {
+					tasks = append(tasks, workerTask{conn: next, dequeuedAt: time.Now()})
+				}
+			default:
+				goto batchReady
 			}
 		}
-		if workerTraceCtx != nil {
-			trace.Logf(workerTraceCtx, "epoll.worker", "dequeue conn_event=%d shard=%d", first.eventKey, first.workerShard)
+	batchReady:
+		var submitter *workerWriteBatch
+		if l.workerSubmitBatchSize > 1 {
+			submitter = &workerWriteBatch{accepting: true}
 		}
-		l.processWorkerConn(first, workerTraceCtx, workerID, dequeuedAt)
-		if workerTraceCtx != nil {
-			trace.Logf(workerTraceCtx, "epoll.worker", "turn-complete conn_event=%d shard=%d", first.eventKey, first.workerShard)
+		for _, task := range tasks {
+			c := task.conn
+			if submitter != nil {
+				c.workerSubmitter.Store(submitter)
+			}
+			dequeuedAt := task.dequeuedAt
+			if l.statsEnabled {
+				if enqueuedAt := c.queueEnqueuedAt.Swap(0); enqueuedAt > 0 {
+					if scheduledAt := c.scheduledAt.Load(); scheduledAt > 0 && enqueuedAt > scheduledAt {
+						delta := uint64(enqueuedAt - scheduledAt)
+						l.workerTiming.scheduleToEnqueueNs.Add(delta)
+						l.workerTiming.scheduleHistogram[latencyBucket(delta)].Add(1)
+						l.workerTiming.scheduleToEnqueueSamples.Add(1)
+					}
+					wait := dequeuedAt.UnixNano() - enqueuedAt
+					if wait > 0 {
+						l.workerTiming.channelWaitNs.Add(uint64(wait))
+						l.workerTiming.channelWaitSamples.Add(1)
+						if workerID >= 0 && workerID < len(l.workerTiming.waitByID) {
+							l.workerTiming.waitByID[workerID].Add(uint64(wait))
+						}
+					}
+				}
+				if workerID >= 0 && workerID < len(l.workerTiming.tasksByID) {
+					l.workerTiming.tasksByID[workerID].Add(1)
+				}
+			}
+			if workerTraceCtx != nil {
+				trace.Logf(workerTraceCtx, "epoll.worker", "dequeue conn_event=%d shard=%d", c.eventKey, c.workerShard)
+			}
+			l.processWorkerConn(c, workerTraceCtx, workerID, dequeuedAt)
+			if workerTraceCtx != nil {
+				trace.Logf(workerTraceCtx, "epoll.worker", "turn-complete conn_event=%d shard=%d", c.eventKey, c.workerShard)
+			}
+			if l.workerOwnedIO && l.pendingCount.Load() > 0 {
+				l.promotePending()
+			}
 		}
-		if l.workerOwnedIO && l.pendingCount.Load() > 0 {
-			l.promotePending()
+		if submitter != nil {
+			conns := submitter.seal()
+			for _, task := range tasks {
+				task.conn.workerSubmitter.Store(nil)
+			}
+			l.queueWriteBatch(conns)
 		}
 	}
 }
@@ -1908,6 +2047,13 @@ func (l *Loop) queueWrite(c *Conn) {
 		l.writeQueueEnqueues.Add(1)
 		c.writeQueuedAt.Store(time.Now().UnixNano())
 	}
+	if submitter := c.workerSubmitter.Load(); submitter != nil && submitter.tryAppend(c) {
+		return
+	}
+	l.enqueueWrite(c)
+}
+
+func (l *Loop) enqueueWrite(c *Conn) {
 	l.writeMu.Lock()
 	l.writePending = append(l.writePending, c)
 	if l.statsEnabled {
@@ -1918,6 +2064,33 @@ func (l *Loop) queueWrite(c *Conn) {
 	l.writeMu.Unlock()
 	if signal {
 		l.wakeDispatcher()
+	}
+}
+
+// queueWriteBatch publishes a group of already-deduplicated connections with
+// one lock acquisition and at most one eventfd wakeup.
+func (l *Loop) queueWriteBatch(conns []*Conn) {
+	if len(conns) == 0 {
+		return
+	}
+	if len(conns) == 1 {
+		l.enqueueWrite(conns[0])
+		return
+	}
+	l.writeMu.Lock()
+	l.writePending = append(l.writePending, conns...)
+	if l.statsEnabled {
+		recordAtomicMax(&l.writeQueueDepthMax, uint64(len(l.writePending)))
+	}
+	signal := !l.wakePending
+	l.wakePending = true
+	l.writeMu.Unlock()
+	if signal {
+		l.wakeDispatcher()
+	}
+	if l.statsEnabled && len(conns) > 1 {
+		l.workerSubmitBatches.Add(1)
+		l.workerSubmitBatchConns.Add(uint64(len(conns)))
 	}
 }
 
@@ -1999,10 +2172,9 @@ func (l *Loop) drainPendingTasks() {
 	if l.statsEnabled && len(writeBatch) > 0 {
 		writeBatchStarted = time.Now()
 	}
-	const maxWriteBatch = 64
 	writeCount := len(writeBatch)
-	if writeCount > maxWriteBatch {
-		writeCount = maxWriteBatch
+	if writeCount > l.writeBatchLimit {
+		writeCount = l.writeBatchLimit
 	}
 	if l.statsEnabled && writeCount > 0 {
 		l.writeQueueBatches.Add(1)

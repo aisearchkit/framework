@@ -320,6 +320,10 @@ func TestSlowResponseReaderDoesNotOccupyWorker(t *testing.T) {
 	if loop.directWriteEAGAIN.Load()+loop.directWriteShort.Load() == 0 {
 		t.Fatal("large response did not exercise direct-write partial/EAGAIN fallback")
 	}
+	writeDeadline := time.Now().Add(time.Second)
+	for loop.writeEAGAIN.Load() == 0 && time.Now().Before(writeDeadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if loop.writeEAGAIN.Load() == 0 {
 		t.Fatal("large response did not exercise dispatcher EPOLLOUT retry")
 	}
@@ -1150,5 +1154,138 @@ func TestWorkerLatencyHistogramPercentiles(t *testing.T) {
 	}
 	if got := latencyHistogramPercentile(&histogram, 0.99); got != 512 {
 		t.Fatalf("p99 upper bound = %d, want 512", got)
+	}
+}
+
+func TestConfiguredWriteBatchLimit(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "default", want: 64},
+		{name: "sixteen", value: "16", want: 16},
+		{name: "thirty-two", value: "32", want: 32},
+		{name: "sixty-four", value: "64", want: 64},
+		{name: "one-twenty-eight", value: "128", want: 128},
+		{name: "invalid", value: "invalid", want: 64},
+		{name: "out-of-range", value: "4097", want: 64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("FRAMEWORK_EPOLL_WRITE_BATCH_LIMIT", tt.value)
+			if got := configuredWriteBatchLimit(); got != tt.want {
+				t.Fatalf("configuredWriteBatchLimit() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfiguredWorkerSubmitBatchSize(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "default", want: 1},
+		{name: "single", value: "1", want: 1},
+		{name: "batch-eight", value: "8", want: 8},
+		{name: "invalid", value: "nope", want: 1},
+		{name: "out-of-range", value: "65", want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("FRAMEWORK_EPOLL_WORKER_SUBMIT_BATCH", tt.value)
+			if got := configuredWorkerSubmitBatchSize(); got != tt.want {
+				t.Fatalf("configuredWorkerSubmitBatchSize() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWorkerWriteBatchSeal(t *testing.T) {
+	batch := &workerWriteBatch{accepting: true}
+	first, second := &Conn{}, &Conn{}
+	if !batch.tryAppend(first) || !batch.tryAppend(second) {
+		t.Fatal("batch rejected a connection before seal")
+	}
+	got := batch.seal()
+	if len(got) != 2 || got[0] != first || got[1] != second {
+		t.Fatalf("sealed connections = %v, want first and second", got)
+	}
+	if batch.tryAppend(&Conn{}) {
+		t.Fatal("batch accepted a connection after seal")
+	}
+}
+
+func TestWorkerSubmissionBatchPreservesResponses(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_SUBMIT_BATCH", "8")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.Serve(listener, func(c *Conn) error {
+			var request [1]byte
+			if _, err := io.ReadFull(c, request[:]); err != nil {
+				return err
+			}
+			request[0] = bytes.ToUpper(request[:])[0]
+			_, err := c.Write(request[:])
+			return err
+		})
+	}()
+
+	const clients = 32
+	var wg sync.WaitGroup
+	errCh := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(value byte) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := conn.Write([]byte{value}); err != nil {
+				errCh <- err
+				return
+			}
+			var response [1]byte
+			if _, err := io.ReadFull(conn, response[:]); err != nil {
+				errCh <- err
+				return
+			}
+			if want := bytes.ToUpper([]byte{value})[0]; response[0] != want {
+				errCh <- fmt.Errorf("response = %q, want %q", response[0], want)
+			}
+		}(byte('a' + i%26))
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
