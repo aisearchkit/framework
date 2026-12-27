@@ -69,6 +69,7 @@ type workerTimingStats struct {
 	queueWaitHistogram       [workerLatencyBuckets]atomic.Uint64
 	workerRunHistogram       [workerLatencyBuckets]atomic.Uint64
 	scheduleHistogram        [workerLatencyBuckets]atomic.Uint64
+	writeQueueHistogram      [workerLatencyBuckets]atomic.Uint64
 	scheduleToEnqueueNs      atomic.Uint64
 	channelWaitNs            atomic.Uint64
 	handoffNs                atomic.Uint64
@@ -746,6 +747,7 @@ func (l *Loop) reportStats() {
 	reportLatencyHistogram("schedule_to_enqueue", &l.workerTiming.scheduleHistogram)
 	reportLatencyHistogram("queue_wait", &l.workerTiming.queueWaitHistogram)
 	reportLatencyHistogram("worker_run", &l.workerTiming.workerRunHistogram)
+	reportLatencyHistogram("write_queue_wait", &l.workerTiming.writeQueueHistogram)
 	for id := 0; id < l.workers && id < len(l.workerTiming.tasksByID); id++ {
 		tasks := l.workerTiming.tasksByID[id].Load()
 		wait := l.workerTiming.waitByID[id].Load()
@@ -1948,6 +1950,7 @@ func (l *Loop) drainPendingTasks() {
 			if queuedAt := c.writeQueuedAt.Swap(0); queuedAt != 0 {
 				if waited := time.Now().UnixNano() - queuedAt; waited > 0 {
 					l.writeQueueWaitNs.Add(uint64(waited))
+					recordLatencyBucket(&l.workerTiming.writeQueueHistogram, uint64(waited))
 				}
 			}
 		}
