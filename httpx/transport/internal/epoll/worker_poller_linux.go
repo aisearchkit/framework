@@ -19,11 +19,14 @@ import (
 type workerPoller struct {
 	loop       *Loop
 	epfd       int
+	started    atomic.Bool
+	assigned   atomic.Uint64
 	wakefd     int
 	accepted   chan net.Conn
 	nextKey    atomic.Uint32
 	connsMu    sync.RWMutex
 	conns      map[int32]*Conn
+	connsFast  []atomic.Pointer[Conn]
 	writeMu    sync.Mutex
 	writeQueue []*Conn
 	writeBatch []*Conn
@@ -47,11 +50,66 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 	}
 	return &workerPoller{
 		loop: loop, epfd: epfd, wakefd: wakefd,
-		accepted:   make(chan net.Conn, queueSize),
-		conns:      make(map[int32]*Conn),
+		accepted: make(chan net.Conn, queueSize),
+		conns:    make(map[int32]*Conn), connsFast: make([]atomic.Pointer[Conn], 1<<16),
 		writeQueue: make([]*Conn, 0, queueSize),
 		writeBatch: make([]*Conn, 0, queueSize),
 	}, nil
+}
+
+const (
+	workerPollerExpandAt = 1536
+	workerPollerShrinkAt = 1024
+)
+
+func (l *Loop) updateWorkerPollerLimit() int {
+	total := len(l.workerPollers)
+	if total <= 2 {
+		return total
+	}
+	l.connsMu.RLock()
+	active := len(l.conns)
+	l.connsMu.RUnlock()
+	current := int(l.workerPollerLimit.Load())
+	switch {
+	case current < total && active >= workerPollerExpandAt:
+		if l.workerPollerStart != nil {
+			for i := current; i < total; i++ {
+				l.workerPollerStart(l.workerPollers[i])
+			}
+		}
+		l.workerPollerLimit.Store(int32(total))
+		return total
+	case current > 2 && active < workerPollerShrinkAt:
+		l.workerPollerLimit.Store(2)
+		return 2
+	default:
+		return current
+	}
+}
+
+// leastLoadedWorkerPoller keeps the accepted socket population balanced when
+// the active poller set expands. Ties rotate so the initial population is even.
+func leastLoadedWorkerPoller(pollers []*workerPoller, limit int, sequence uint64) *workerPoller {
+	if limit < 1 {
+		return nil
+	}
+	if limit > len(pollers) {
+		limit = len(pollers)
+	}
+	start := int(sequence % uint64(limit))
+	selected, minimum := -1, int(^uint(0)>>1)
+	for offset := 0; offset < limit; offset++ {
+		index := (start + offset) % limit
+		p := pollers[index]
+		p.connsMu.RLock()
+		count := len(p.conns)
+		p.connsMu.RUnlock()
+		if count < minimum {
+			selected, minimum = index, count
+		}
+	}
+	return pollers[selected]
 }
 
 func (l *Loop) serveWorkerPollers() error {
@@ -74,6 +132,8 @@ func (l *Loop) serveWorkerPollers() error {
 		pollers = append(pollers, poller)
 	}
 	l.workerPollers = pollers
+	initialLimit := min(2, len(pollers))
+	l.workerPollerLimit.Store(int32(initialLimit))
 	if l.closed.Load() {
 		l.shutdown()
 		for _, poller := range pollers {
@@ -86,9 +146,12 @@ func (l *Loop) serveWorkerPollers() error {
 
 	pollerErrors := make(chan error, len(pollers))
 	var pollersWG sync.WaitGroup
-	for _, poller := range pollers {
+	l.workerPollerStart = func(p *workerPoller) {
+		if !p.started.CompareAndSwap(false, true) {
+			return
+		}
 		pollersWG.Add(1)
-		go func(p *workerPoller) {
+		go func() {
 			defer pollersWG.Done()
 			if err := p.run(); err != nil && !l.closed.Load() {
 				select {
@@ -96,7 +159,10 @@ func (l *Loop) serveWorkerPollers() error {
 				default:
 				}
 			}
-		}(poller)
+		}()
+	}
+	for i := 0; i < initialLimit; i++ {
+		l.workerPollerStart(pollers[i])
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
@@ -109,9 +175,14 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 	l.shutdown()
 	l.acceptWG.Wait()
-	// Each poller owns the complete connection I/O turn; no cross-goroutine
-	// task queue needs draining after the poller loop stops.
 	pollersWG.Wait()
+	for _, poller := range pollers {
+		if !poller.started.Load() {
+			_ = unix.Close(poller.wakefd)
+			_ = unix.Close(poller.epfd)
+		}
+	}
+	l.workerPollerStart = nil
 	close(l.serveDone)
 	l.reportStats()
 	if errors.Is(serveErr, net.ErrClosed) || errors.Is(serveErr, syscall.EBADF) {
@@ -145,20 +216,25 @@ func (p *workerPoller) run() error {
 				p.drainPendingWrites()
 				continue
 			}
-			p.connsMu.RLock()
-			conn := p.conns[key]
-			p.connsMu.RUnlock()
+			var conn *Conn
+			fd := int(key)
+			if fd >= 0 && fd < len(p.connsFast) {
+				conn = p.connsFast[fd].Load()
+				if conn == nil || conn.pollKey != events[i].Pad {
+					continue
+				}
+			} else {
+				p.connsMu.RLock()
+				conn = p.conns[key]
+				p.connsMu.RUnlock()
+			}
 			if conn == nil || conn.closed.Load() {
 				continue
 			}
 			if events[i].Events&unix.EPOLLRDHUP != 0 {
 				conn.readHangupPending.Store(true)
 			}
-			if !conn.scheduled.CompareAndSwap(false, true) {
-				conn.pendingReady.Store(true)
-				continue
-			}
-			p.loop.processWorkerOwnedConn(conn)
+			p.loop.processWorkerPollerConn(conn)
 		}
 	}
 	return nil
@@ -210,7 +286,11 @@ func (p *workerPoller) registerAccepted() {
 			key := int32(p.nextKey.Add(1) | (1 << 31))
 			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
 			conn.cond = sync.NewCond(&conn.mu)
-			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: key}
+			eventFD, eventPad := key, int32(0)
+			if fd >= 0 && fd < len(p.connsFast) {
+				eventFD, eventPad = int32(fd), key
+			}
+			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: eventFD, Pad: eventPad}
 			if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, event); err != nil {
 				_ = unix.Close(fd)
 				_ = nc.Close()
@@ -221,6 +301,9 @@ func (p *workerPoller) registerAccepted() {
 			p.connsMu.Lock()
 			p.loop.conns[fd] = conn
 			p.conns[key] = conn
+			if fd >= 0 && fd < len(p.connsFast) {
+				p.connsFast[fd].Store(conn)
+			}
 			p.connsMu.Unlock()
 			p.loop.connsMu.Unlock()
 			_ = nc.Close()
@@ -272,10 +355,10 @@ func (p *workerPoller) drainPendingWrites() {
 	p.writeMu.Unlock()
 	for _, conn := range batch {
 		conn.writeQueued.Store(false)
-		if conn.closed.Load() || !conn.scheduled.CompareAndSwap(false, true) {
+		if conn.closed.Load() || (!conn.writePending.Load() && !conn.closeAfterWritePending.Load()) {
 			continue
 		}
-		p.loop.processWorkerOwnedConn(conn)
+		p.loop.schedule(conn)
 	}
 	for i := range batch {
 		batch[i] = nil
@@ -299,6 +382,9 @@ func (p *workerPoller) wake() {
 }
 
 func (p *workerPoller) remove(conn *Conn) {
+	if conn.fd >= 0 && conn.fd < len(p.connsFast) {
+		p.connsFast[conn.fd].CompareAndSwap(conn, nil)
+	}
 	p.connsMu.Lock()
 	if p.conns[conn.pollKey] == conn {
 		delete(p.conns, conn.pollKey)

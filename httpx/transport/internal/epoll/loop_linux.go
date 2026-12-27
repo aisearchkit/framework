@@ -97,6 +97,8 @@ type Loop struct {
 	workerDirectWriteBodies bool
 	workerPollerMode        bool
 	workerPollers           []*workerPoller
+	workerPollerLimit       atomic.Int32
+	workerPollerStart       func(*workerPoller)
 	nextWorkerPoller        atomic.Uint64
 	nextWorkerShard         atomic.Uint64
 	nextEventKey            atomic.Uint32
@@ -239,6 +241,10 @@ func readSchedulerLatencyHistogram() ([]float64, []uint64) {
 // New creates a native event loop. A worker count of zero selects a modest
 // CPU-scaled default; callers may set a limit to control active handler work.
 func New(workers int) (*Loop, error) {
+	return newLoop(workers, os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1")
+}
+
+func newLoop(workers int, workerPollerMode bool) (*Loop, error) {
 	fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("epoll create: %w", err)
@@ -266,7 +272,6 @@ func New(workers int) (*Loop, error) {
 		}
 	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
-	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
 	loop := &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
@@ -374,8 +379,9 @@ func (l *Loop) acceptLoop() {
 				_ = conn.Close()
 				return
 			}
-			index := (l.nextWorkerPoller.Add(1) - 1) % uint64(len(l.workerPollers))
-			poller := l.workerPollers[index]
+			limit := l.updateWorkerPollerLimit()
+			sequence := l.nextWorkerPoller.Add(1) - 1
+			poller := leastLoadedWorkerPoller(l.workerPollers, limit, sequence)
 			select {
 			case poller.accepted <- conn:
 				poller.wake()
@@ -710,8 +716,12 @@ func (l *Loop) reportStats() {
 	if waits > 0 {
 		average = float64(events) / float64(waits)
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
-		l.workers, l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
+	pollerAssigned := make([]uint64, len(l.workerPollers))
+	for i, poller := range l.workerPollers {
+		pollerAssigned[i] = poller.assigned.Load()
+	}
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
+		l.workers, l.workers, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
 		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
 	scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
@@ -1090,6 +1100,18 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context, worker
 // the worker drains to EAGAIN and consumes any edge observed during the turn
 // before releasing ownership, avoiding per-request EPOLL_CTL_MOD rearming.
 func (l *Loop) processWorkerOwnedConn(c *Conn) {
+	l.processWorkerOwnedConnMode(c, false)
+}
+
+// processWorkerPollerConn is called only by the single goroutine owning a
+// workerPoller's epoll instance. No other goroutine can consume an event for
+// the same connection while this call is running, so it does not need the
+// scheduled/pendingReady handoff used by shared-dispatcher worker queues.
+func (l *Loop) processWorkerPollerConn(c *Conn) {
+	l.processWorkerOwnedConnMode(c, true)
+}
+
+func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 	if c.closed.Load() || l.closed.Load() {
 		return
 	}
@@ -1139,6 +1161,9 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 		if c.closed.Load() || l.closed.Load() {
 			return
 		}
+		if singlePoller {
+			return
+		}
 
 		// EPOLLET can deliver another edge while the worker is in the handler.
 		// Consume it before releasing ownership. Clear scheduled before the
@@ -1155,7 +1180,7 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 }
 
 func (l *Loop) promotePending() {
-	if l.closed.Load() {
+	if l.closed.Load() || l.pendingCount.Load() == 0 {
 		return
 	}
 	l.pendingMu.Lock()
@@ -1540,8 +1565,13 @@ func (c *Conn) modifyEventsLocked(writable bool) error {
 	eventFD := int32(c.fd)
 	eventPad := int32(c.eventKey)
 	if c.poller != nil {
-		eventFD = c.pollKey
-		eventPad = 0
+		if c.fd >= 0 && c.fd < len(c.poller.connsFast) {
+			eventFD = int32(c.fd)
+			eventPad = c.pollKey
+		} else {
+			eventFD = c.pollKey
+			eventPad = 0
+		}
 	}
 	if c.loop.statsEnabled {
 		c.loop.epollCtlCalls.Add(1)

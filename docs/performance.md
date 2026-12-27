@@ -2129,3 +2129,42 @@ Dispatcher syscall work is still the dominant concern. The next experiment
 should evaluate sharded/multiple dispatchers while preserving per-connection
 serialization, close/cancellation behavior, and bounded queues. Increasing the
 Worker count alone has not produced a stable pass across all three scenarios.
+
+
+### Opt-in worker-poller ownership experiment (2026-12-27)
+
+The Linux native Reactor now has an opt-in worker-poller path
+(FRAMEWORK_EPOLL_WORKER_POLLER=1). It gives each accepted socket to one
+epoll instance, uses a fast descriptor-to-connection lookup for the common
+fd range, and starts with two pollers. At 1,536 active sockets it can start the
+remaining configured pollers; below 1,024 it routes new accepts back to the
+first two. New sockets are assigned to the least-loaded active poller to keep
+the connection population balanced after expansion. The normal Reactor path
+continues to use the shared dispatcher unless this environment flag is set.
+
+A paired, process-isolated test used the four-CPU container with server CPU
+affinity 0-1 and client affinity 2-3, GOMAXPROCS=2 on both processes,
+64 concurrent clients, 400,000 small requests, 500 connection-churn cycles,
+and 500 buffered 64 KiB uploads per client. EPOLL_WORKERS=2 was used for the
+worker-poller variant. Results below are medians; the 512- and 1,024-connection
+cases used three runs, while 4,096 used five runs.
+
+| Idle connections | Request throughput ratio | Request p95 ratio | Request p99 ratio | Upload throughput ratio | Upload p95 ratio | Upload p99 ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 1.061 | 0.967 | 0.941 | 1.050 | 1.000 | 1.004 |
+| 1,024 | 1.138 | 0.856 | 0.894 | 1.042 | 0.944 | 0.973 |
+| 4,096 | 0.946 | 1.022 | 0.885 | 0.963 | 1.066 | 1.082 |
+
+All runs completed without request errors. The 4,096-connection case did not
+meet the throughput gate: small-request throughput was 5.4% below Standard and
+64 KiB upload throughput was 3.7% below Standard. Upload p95/p99 were also
+6.6%/8.2% higher. Although the lower connection-count cases improved and
+memory use was substantially lower, the full matrix is not a pass. Keep this
+path opt-in and keep Standard as the production default. Increasing the poller
+count to three or four on the two-P server did not produce a stable all-metric
+win; higher counts could improve one workload while worsening another tail.
+
+The worker-poller experiment is retained for further profiling, not promoted
+as a general performance claim. Future changes must pass the same paired
+matrix at 512, 1,024, and 4,096 connections, including throughput and both
+p95/p99 distributions for small requests and buffered uploads.

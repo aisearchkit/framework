@@ -1066,3 +1066,51 @@ func TestWorkerOwnedIOConsumesEdgeWhileConnectionOwned(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLeastLoadedWorkerPollerBalancesExpandedSet(t *testing.T) {
+	pollers := []*workerPoller{
+		{conns: map[int32]*Conn{1: {}, 2: {}, 3: {}}},
+		{conns: map[int32]*Conn{4: {}, 5: {}, 6: {}}},
+		{conns: map[int32]*Conn{}},
+		{conns: map[int32]*Conn{}},
+	}
+	for i := 0; i < 6; i++ {
+		p := leastLoadedWorkerPoller(pollers, 4, uint64(i))
+		p.connsMu.Lock()
+		p.conns[int32(100+i)] = &Conn{}
+		p.connsMu.Unlock()
+	}
+	for i, p := range pollers {
+		if got := len(p.conns); got != 3 {
+			t.Fatalf("poller %d owns %d connections, want 3", i, got)
+		}
+	}
+}
+
+func TestWorkerPollerLimitUsesConnectionHysteresis(t *testing.T) {
+	loop := &Loop{workerPollers: make([]*workerPoller, 4), conns: make(map[int]*Conn)}
+	loop.workerPollerLimit.Store(2)
+	started := 0
+	loop.workerPollerStart = func(*workerPoller) { started++ }
+	for i := 0; i < workerPollerExpandAt; i++ {
+		loop.conns[i] = &Conn{}
+	}
+	if got := loop.updateWorkerPollerLimit(); got != 4 {
+		t.Fatalf("worker poller limit at expansion threshold = %d, want 4", got)
+	}
+	if started != 2 {
+		t.Fatalf("newly started pollers = %d, want 2", started)
+	}
+	for i := workerPollerShrinkAt; i < workerPollerExpandAt; i++ {
+		delete(loop.conns, i)
+	}
+	if got := loop.updateWorkerPollerLimit(); got != 4 {
+		t.Fatalf("worker poller limit above shrink threshold = %d, want 4", got)
+	}
+	for i := 0; i < workerPollerShrinkAt; i++ {
+		delete(loop.conns, i)
+	}
+	if got := loop.updateWorkerPollerLimit(); got != 2 {
+		t.Fatalf("worker poller limit below shrink threshold = %d, want 2", got)
+	}
+}

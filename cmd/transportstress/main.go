@@ -258,9 +258,13 @@ func runExternal(cfg config, rawURL string) (report, error) {
 	out.BufferedUploadRounds = cfg.uploadRounds
 	out.HoldSeconds = cfg.hold.Seconds()
 	if cfg.backend == "reactor" {
-		out.EpollWorkers = 40
-		if runtime.GOMAXPROCS(0) >= 4 {
-			out.EpollWorkers = 38
+		out.EpollWorkers = runtime.GOMAXPROCS(0)
+		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
+			if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed > 0 {
+				out.EpollWorkers = parsed
+			}
+		} else if out.EpollWorkers > 4 {
+			out.EpollWorkers = 4
 		}
 		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
 		out.EpollWorkerPoller = os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
