@@ -384,6 +384,7 @@ func (l *Loop) acceptLoop() {
 			poller := leastLoadedWorkerPoller(l.workerPollers, limit, sequence)
 			select {
 			case poller.accepted <- conn:
+				poller.assigned.Add(1)
 				poller.wake()
 			case <-l.stopCh:
 				_ = conn.Close()
