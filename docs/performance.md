@@ -2038,8 +2038,10 @@ The current implementation coalesces accept-loop EventFD notifications, keeps
 request input in a contiguous ring-buffer view until ownership transfers to a
 Worker, caches the parsed request-frame length across readiness notifications,
 and uses a bounded shared Worker queue sized from the configured worker count
-and queue depth. Experiments with dynamic worker scaling and direct writes were
-not retained because they did not pass the complete sustained workload matrix.
+and queue depth. The default shared Worker pool is capped at four; worker-direct
+body writes remain opt-in. The per-turn worker-pool scaling mechanism was
+removed because its additional lock/channel checks did not provide a repeatable
+benefit in the active-connection matrix.
 
 The initial stress harness used 200,000 plain requests and ten 64 KiB uploads per
 upload client. This was later extended because the upload timing window was too short. Each upload client owns a separate HTTP transport and warms its
@@ -2076,45 +2078,46 @@ new process-isolated matrix passes every threshold.
 The stress harness now measures 400,000 plain requests and 100 x 64 KiB uploads
 per concurrent upload client (6,400 uploads per run). Each upload client owns a
 separate HTTP transport and warms its own persistent connection before the
-timed phase. This gives the upload phase a longer measurement window and
-reduces the noise seen in the earlier ten-upload sample. Standard and Reactor
-are run in separate server processes; three independent pairs are collected
-for each connection count.
+timed phase. It also keeps the requested idle connections open through churn,
+request, and upload phases. This corrects the earlier harness, which closed the
+idle sockets before measuring active throughput and therefore did not test the
+combined connection-count/workload condition. Standard and Reactor are run in
+separate server processes; three independent pairs are collected per count.
 
 Environment: Linux/amd64, Go 1.27.4, server GOMAXPROCS=4, client GOMAXPROCS=2,
 64 concurrent clients, 500 connection-churn cycles, no TLS. The default Reactor
-pool used 38 Workers at all three idle connection counts. No worker-owned-I/O
-experimental mode was enabled.
+pool used four Workers. Worker-owned-I/O, worker-poller, and worker-direct-write
+experimental modes were disabled.
 The ratios below are medians of the three independent runs; Reactor is divided
 by Standard. For throughput, a value below 1.0 is slower. For latency, a value
 above 1.0 is slower.
 
 | Idle connections | Request RPS | Request p95 | Request p99 | Upload RPS | Upload p95 | Upload p99 |
 |---:|---:|---:|---:|---:|---:|---:|
-| 512 | 0.999 | 1.021 | 1.042 | 1.004 | 1.056 | 1.093 |
-| 1,024 | 0.940 | 1.075 | 1.121 | 1.175 | 0.912 | 0.937 |
-| 4,096 | 0.976 | 1.026 | 1.086 | 0.846 | 1.217 | 1.199 |
+| 512 | 0.819 | 1.240 | 1.308 | 0.837 | 1.244 | 1.053 |
+| 1,024 | 0.895 | 1.071 | 1.055 | 0.678 | 1.442 | 1.292 |
+| 4,096 | 0.981 | 1.030 | 1.081 | 0.869 | 1.090 | 1.005 |
 
 The current acceptance limits remain 95% of Standard throughput and no more
 than 5% higher p95/p99 latency. **The matrix does not pass**:
 
-- 512 connections: upload p95 and p99 exceed the latency limit.
-- 1,024 connections: request throughput is 6% lower, with p95/p99 also above
-the limit.
-- 4,096 connections: request p99 is above the limit; upload throughput is
-15% lower and upload p95/p99 are 22%/20% higher.
+- 512 connections: request throughput is 18% lower; request p95/p99 and upload
+  throughput/p95 are also outside the limits.
+- 1,024 connections: request throughput is 10% lower and upload throughput is
+  32% lower; both workloads exceed at least one latency limit.
+- 4,096 connections: request throughput is close to Standard but p99 is 8%
+  higher; upload throughput is 13% lower and upload p95 is 9% higher.
 
-The memory and idle-goroutine advantages remain material. Median deltas were:
-
-| Idle connections | Standard heap Δ | Reactor heap Δ | Standard RSS Δ | Reactor RSS Δ | Standard goroutine Δ | Reactor goroutine Δ |
-|---:|---:|---:|---:|---:|---:|---:|
-| 512 | 5.65 MiB | 2.66 MiB | 10.98 MiB | 5.21 MiB | 513 | 1 |
-| 1,024 | 11.37 MiB | 5.36 MiB | 21.25 MiB | 8.11 MiB | 1,025 | 1 |
-| 4,096 | 45.72 MiB | 21.52 MiB | 82.53 MiB | 26.30 MiB | 4,097 | 2 |
+The memory and idle-goroutine advantages remain material. Median deltas from
+the earlier idle-only measurement are not directly comparable to this active
+connection test and are intentionally not used as acceptance evidence here.
 
 All measured request and upload runs completed with zero errors. Lower memory
 use and goroutine count do not waive the throughput or tail-latency gates.
-Keep Standard as the production default and Reactor experimental.
+Keep Standard as the production default and Reactor experimental. The latest
+ratios also varied materially between adjacent test batches, so the next pass
+must use a quieter or separately hosted load generator before a tuning decision
+is treated as stable.
 
 A CPU profile from an exploratory 4,096-connection sustained workload
 (GOMAXPROCS=11, 48 Workers) points to the next optimization area:

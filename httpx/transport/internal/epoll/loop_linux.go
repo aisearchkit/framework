@@ -93,9 +93,6 @@ type Loop struct {
 	ready                   ReadyHandler
 	onAccept                func(*Conn) error
 	workers                 int
-	workerLimit             atomic.Int32
-	workerScaleMu           sync.Mutex
-	workerScaleChanged      chan struct{}
 	workerOwnedIO           bool
 	workerDirectWriteBodies bool
 	workerPollerMode        bool
@@ -273,15 +270,14 @@ func New(workers int) (*Loop, error) {
 	loop := &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
-		workerDirectWriteBodies: os.Getenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY") == "1" || (os.Getenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY") == "" && runtime.GOMAXPROCS(0) >= 11),
+		workerDirectWriteBodies: os.Getenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY") == "1",
 		workerPollerMode:        workerPollerMode,
 		statsEnabled:            os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		accepted:                make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		connsFast:    make([]atomic.Pointer[Conn], 1<<16),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
-		stopCh: make(chan struct{}), serveDone: make(chan struct{}), workerScaleChanged: make(chan struct{}),
+		stopCh: make(chan struct{}), serveDone: make(chan struct{}),
 	}
-	loop.workerLimit.Store(int32(workers))
 	if loop.statsEnabled {
 		loop.workerTiming.schedLatencyBuckets, loop.workerTiming.schedLatencyBase = readSchedulerLatencyHistogram()
 	}
@@ -544,9 +540,7 @@ func (l *Loop) registerAccepted() {
 			if fd >= 0 && fd < len(l.connsFast) {
 				l.connsFast[fd].Store(c)
 			}
-			connectionCount := len(l.conns)
 			l.connsMu.Unlock()
-			l.adjustWorkerLimit(connectionCount)
 			if l.onAccept != nil {
 				if err := l.onAccept(c); err != nil {
 					_ = c.Close()
@@ -717,7 +711,7 @@ func (l *Loop) reportStats() {
 		average = float64(events) / float64(waits)
 	}
 	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
-		l.workers, l.workerLimit.Load(), l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
+		l.workers, l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
 		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
 	scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
@@ -932,44 +926,6 @@ func (l *Loop) schedule(c *Conn) {
 	}
 }
 
-// adjustWorkerLimit reduces scheduler competition for the middle connection
-// band while retaining the larger pool for small and high-connection workloads.
-// The policy is enabled only with the tuned 64-worker/body-write profile.
-func (l *Loop) adjustWorkerLimit(connectionCount int) {
-	if l.workers < 64 || !l.workerDirectWriteBodies {
-		return
-	}
-	current := int(l.workerLimit.Load())
-	target := current
-	if current >= 64 && connectionCount >= 1024 && connectionCount < 4096 {
-		target = 48
-	} else if current <= 48 && (connectionCount < 768 || connectionCount >= 4096) {
-		target = 64
-	}
-	if target == current {
-		return
-	}
-	l.workerScaleMu.Lock()
-	l.workerLimit.Store(int32(target))
-	close(l.workerScaleChanged)
-	l.workerScaleChanged = make(chan struct{})
-	l.workerScaleMu.Unlock()
-}
-
-func (l *Loop) workerEnabled(workerID int) bool {
-	for workerID >= int(l.workerLimit.Load()) {
-		l.workerScaleMu.Lock()
-		changed := l.workerScaleChanged
-		l.workerScaleMu.Unlock()
-		select {
-		case <-l.stopCh:
-			return false
-		case <-changed:
-		}
-	}
-	return true
-}
-
 // worker consumes the shared bounded FIFO queue. A shared queue avoids the
 // per-request scan of worker shards and naturally assigns the next task to the
 // first worker that becomes available.
@@ -982,19 +938,14 @@ func (l *Loop) worker(queue <-chan *Conn, workerID int) {
 		defer workerTraceTask.End()
 	}
 	for {
-		if l.closed.Load() || !l.workerEnabled(workerID) {
+		if l.closed.Load() {
 			return
 		}
-		l.workerScaleMu.Lock()
-		changed := l.workerScaleChanged
-		l.workerScaleMu.Unlock()
 		var first *Conn
 		var ok bool
 		select {
 		case <-l.stopCh:
 			return
-		case <-changed:
-			continue
 		case first, ok = <-queue:
 		}
 		if !ok || first == nil || l.closed.Load() {
@@ -2109,9 +2060,7 @@ func (l *Loop) remove(c *Conn) {
 	if c.poller == nil && c.fd >= 0 && c.fd < len(l.connsFast) && l.connsFast[c.fd].Load() == c {
 		l.connsFast[c.fd].Store(nil)
 	}
-	connectionCount := len(l.conns)
 	l.connsMu.Unlock()
-	l.adjustWorkerLimit(connectionCount)
 	epfd := l.epfd
 	if c.poller != nil {
 		c.poller.remove(c)

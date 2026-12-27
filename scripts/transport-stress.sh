@@ -28,18 +28,15 @@ run_pair() {
   local backend="$1" count="$2" run="$3" port="$4"
   local effective_workers="$EPOLL_WORKERS"
   local server_worker_env=()
-  local effective_worker_write_body="${EPOLL_WORKER_WRITE_BODY:-}"
-  if [[ -z "$effective_worker_write_body" ]]; then
-    if (( SERVER_GOMAXPROCS >= 11 )); then effective_worker_write_body=1; else effective_worker_write_body=0; fi
-  fi
+  local effective_worker_write_body="${EPOLL_WORKER_WRITE_BODY:-0}"
   if [[ -n "$EPOLL_WORKERS" ]]; then
     server_worker_env=("FRAMEWORK_EPOLL_WORKERS=$EPOLL_WORKERS")
-  elif (( SERVER_GOMAXPROCS >= 11 )); then
-    effective_workers=64
-  elif (( SERVER_GOMAXPROCS >= 4 )); then
-    effective_workers=38
+  elif (( SERVER_GOMAXPROCS > 4 )); then
+    effective_workers=4
+  elif (( SERVER_GOMAXPROCS > 0 )); then
+    effective_workers="$SERVER_GOMAXPROCS"
   else
-    effective_workers=40
+    effective_workers=1
   fi
   local label="${backend}-${count}-run${run}"
   local output="$OUT_DIR/${label}.json"

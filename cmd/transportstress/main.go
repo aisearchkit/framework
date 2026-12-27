@@ -283,7 +283,11 @@ func runExternal(cfg config, rawURL string) (report, error) {
 		fmt.Fprintln(os.Stderr)
 	}
 	phase("idle-connections-start", cfg.connections)
+	var heldConns []net.Conn
+	defer func() { closeAll(heldConns) }()
 	for _, n := range cfg.connections {
+		closeAll(heldConns)
+		heldConns = nil
 		base, err := fetchRemoteMetrics(addr)
 		if err != nil {
 			return out, fmt.Errorf("read server baseline metrics: %w", err)
@@ -330,7 +334,10 @@ func runExternal(cfg config, rawURL string) (report, error) {
 				return out, fmt.Errorf("reuse idle connection %d: %w", i, reqErr)
 			}
 		}
-		closeAll(conns)
+		// Keep the measured idle sockets open during churn, request and upload
+		// phases so the active workload is evaluated at the requested total
+		// connection count, not only in a separate idle-memory phase.
+		heldConns = conns
 	}
 	phase("idle-connections-complete")
 	phase("connection-churn-start", cfg.churn)
@@ -360,6 +367,8 @@ func runExternal(cfg config, rawURL string) (report, error) {
 	if out.Latency.Errors != 0 || out.BufferedUpload.Errors != 0 {
 		return out, fmt.Errorf("external workload errors: latency=%d (%s), buffered upload=%d (%s)", out.Latency.Errors, out.Latency.ErrorSample, out.BufferedUpload.Errors, out.BufferedUpload.ErrorSample)
 	}
+	closeAll(heldConns)
+	heldConns = nil
 	phase("complete")
 	return out, nil
 }
@@ -396,9 +405,9 @@ func run(cfg config) (report, error) {
 	out.HoldSeconds = cfg.hold.Seconds()
 	if cfg.backend == "reactor" {
 		// Keep report metadata aligned with Reactor's capped default worker pool.
-		out.EpollWorkers = 40
-		if runtime.GOMAXPROCS(0) >= 4 {
-			out.EpollWorkers = 38
+		out.EpollWorkers = runtime.GOMAXPROCS(0)
+		if out.EpollWorkers > 4 {
+			out.EpollWorkers = 4
 		}
 		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
 		out.EpollWorkerPoller = os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
