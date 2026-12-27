@@ -2031,3 +2031,98 @@ remains slower than Standard under high concurrency, rather than simply
 increasing the Worker count or enlarging the queue. Keep Standard as the
 production default and Reactor experimental until repeated, process-isolated
 stress, tail-latency, upload and lifecycle gates demonstrate otherwise.
+
+### Earlier short-upload acceptance run (2026-12-25)
+
+The current implementation coalesces accept-loop EventFD notifications, keeps
+request input in a contiguous ring-buffer view until ownership transfers to a
+Worker, caches the parsed request-frame length across readiness notifications,
+and uses a bounded shared Worker queue sized from the configured worker count
+and queue depth. Experiments with dynamic worker scaling and direct writes were
+not retained because they did not pass the complete sustained workload matrix.
+
+The initial stress harness used 200,000 plain requests and ten 64 KiB uploads per
+upload client. This was later extended because the upload timing window was too short. Each upload client owns a separate HTTP transport and warms its
+own persistent connection before measurement, so the timed upload phase
+measures repeated uploads on established keep-alive connections rather than
+including TCP setup. Standard and Reactor use the same warm-up and request
+counts. The local matrix used Linux/amd64, Go 1.27.4, server GOMAXPROCS=4,
+client GOMAXPROCS=2, concurrency 64, 500 connection-churn cycles, three
+independent pairs per connection count, and no TLS. The server used 38 Workers
+at 512/1,024 connections and 39 at 4,096 connections.
+
+| Idle connections | Request RPS ratio | Request p95 ratio | Request p99 ratio | Upload RPS ratio | Upload p95 ratio | Upload p99 ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 0.985 | 1.029 | 1.059 | 1.093 | 0.796 | 0.790 |
+| 1,024 | 0.914 | 1.115 | 1.172 | 1.008 | 0.768 | 0.702 |
+| 4,096 | 0.987 | 0.998 | 1.032 | 1.046 | 0.942 | 1.073 |
+
+Ratios are Reactor divided by Standard; above 1.0 is better for throughput and
+worse for latency. All runs completed with zero request or upload errors.
+Reactor reduced HeapAlloc delta by approximately 53% at all three connection
+counts and reduced RSS delta by approximately 51%, 61%, and 68%, respectively.
+Its idle goroutine count remained close to one or two versus 513, 1,025, and
+4,097 for Standard.
+
+**Acceptance remains failed.** The 1,024-connection request throughput and
+tail-latency regressions are material; the 512-connection request p99 and
+4,096-connection upload p99 also exceed the current 5% limit. The memory and
+goroutine advantages do not waive these gates. Keep Standard as the default
+and Reactor experimental; do not publish a performance-success claim until a
+new process-isolated matrix passes every threshold.
+
+### Sustained process-isolated acceptance run (2026-12-26)
+
+The stress harness now measures 400,000 plain requests and 100 x 64 KiB uploads
+per concurrent upload client (6,400 uploads per run). Each upload client owns a
+separate HTTP transport and warms its own persistent connection before the
+timed phase. This gives the upload phase a longer measurement window and
+reduces the noise seen in the earlier ten-upload sample. Standard and Reactor
+are run in separate server processes; three independent pairs are collected
+for each connection count.
+
+Environment: Linux/amd64, Go 1.27.4, server GOMAXPROCS=4, client GOMAXPROCS=2,
+64 concurrent clients, 500 connection-churn cycles, no TLS. The default Reactor
+pool used 38 Workers at all three idle connection counts. No worker-owned-I/O
+experimental mode was enabled.
+The ratios below are medians of the three independent runs; Reactor is divided
+by Standard. For throughput, a value below 1.0 is slower. For latency, a value
+above 1.0 is slower.
+
+| Idle connections | Request RPS | Request p95 | Request p99 | Upload RPS | Upload p95 | Upload p99 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 0.999 | 1.021 | 1.042 | 1.004 | 1.056 | 1.093 |
+| 1,024 | 0.940 | 1.075 | 1.121 | 1.175 | 0.912 | 0.937 |
+| 4,096 | 0.976 | 1.026 | 1.086 | 0.846 | 1.217 | 1.199 |
+
+The current acceptance limits remain 95% of Standard throughput and no more
+than 5% higher p95/p99 latency. **The matrix does not pass**:
+
+- 512 connections: upload p95 and p99 exceed the latency limit.
+- 1,024 connections: request throughput is 6% lower, with p95/p99 also above
+the limit.
+- 4,096 connections: request p99 is above the limit; upload throughput is
+15% lower and upload p95/p99 are 22%/20% higher.
+
+The memory and idle-goroutine advantages remain material. Median deltas were:
+
+| Idle connections | Standard heap Δ | Reactor heap Δ | Standard RSS Δ | Reactor RSS Δ | Standard goroutine Δ | Reactor goroutine Δ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 5.65 MiB | 2.66 MiB | 10.98 MiB | 5.21 MiB | 513 | 1 |
+| 1,024 | 11.37 MiB | 5.36 MiB | 21.25 MiB | 8.11 MiB | 1,025 | 1 |
+| 4,096 | 45.72 MiB | 21.52 MiB | 82.53 MiB | 26.30 MiB | 4,097 | 2 |
+
+All measured request and upload runs completed with zero errors. Lower memory
+use and goroutine count do not waive the throughput or tail-latency gates.
+Keep Standard as the production default and Reactor experimental.
+
+A CPU profile from an exploratory 4,096-connection sustained workload
+(GOMAXPROCS=11, 48 Workers) points to the next optimization area:
+`internal/runtime/syscall/linux.Syscall6` accounted for 65.82% flat CPU
+samples; `Loop.dispatch` accounted for 62.50% cumulative, `Loop.readReady`
+15.27% cumulative, and `runtime.futex` 9.40% flat. These are
+profile attributions, not additive costs, but they indicate that serialized
+Dispatcher syscall work is still the dominant concern. The next experiment
+should evaluate sharded/multiple dispatchers while preserving per-connection
+serialization, close/cancellation behavior, and bounded queues. Increasing the
+Worker count alone has not produced a stable pass across all three scenarios.

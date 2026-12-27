@@ -20,6 +20,7 @@ type reactorConn interface {
 type reactorEventConn interface {
 	reactorConn
 	TakeBuffered() []byte
+	PeekBuffered() []byte
 	RecycleBuffer([]byte)
 	ReadError() error
 	Context() any

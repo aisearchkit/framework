@@ -81,24 +81,26 @@ func (*Reactor) Name() string { return "reactor" }
 
 type reactorConnState struct {
 	context.Context
-	pending        []byte
-	headerEnd      int
-	headerScan     int
-	readyFrame     int
-	readyHeaderEnd int
-	mu             sync.Mutex
-	timer          *time.Timer
-	timerMode      int
-	counted        bool
-	ip             string
-	requests       uint64
-	traceCtx       context.Context
-	traceTask      *trace.Task
-	input          bytes.Reader
-	bodyReader     reactorRequestBodyReader
-	writer         reactorConnWriterAdapter
-	expectContinue bool
-	rejected       bool
+	pending           []byte
+	headerEnd         int
+	headerScan        int
+	readyFrame        int
+	readyHeaderEnd    int
+	expectedFrame     int
+	expectedHeaderEnd int
+	mu                sync.Mutex
+	timer             *time.Timer
+	timerMode         int
+	counted           bool
+	ip                string
+	requests          uint64
+	traceCtx          context.Context
+	traceTask         *trace.Task
+	input             bytes.Reader
+	bodyReader        reactorRequestBodyReader
+	writer            reactorConnWriterAdapter
+	expectContinue    bool
+	rejected          bool
 }
 
 func (s *reactorConnState) armTimeout(conn reactorConn, timeout time.Duration, mode int) {
@@ -331,14 +333,14 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 				bodyRegion := startTraceRegion("reactor.request.body-attach-raw")
 				ctx.Request.SetBodyRaw(bodyPrefix)
 				endTraceRegion(bodyRegion)
-				if cap(state.pending) <= 64<<10 {
+				if cap(state.pending) <= 128<<10 {
 					state.pending = state.pending[:0]
 				} else {
 					state.pending = nil
 				}
 			} else {
 				// Chunked and multipart bodies require fasthttp's body decoder.
-				if cap(state.pending) <= 64<<10 {
+				if cap(state.pending) <= 128<<10 {
 					state.pending = state.pending[:0]
 				} else {
 					state.pending = nil
@@ -401,6 +403,8 @@ func (r *Reactor) serveParsedRequest(server *fasthttp.Server, conn reactorConn, 
 	state.expectContinue = false
 	state.headerEnd = -1
 	state.headerScan = 0
+	state.expectedFrame = 0
+	state.expectedHeaderEnd = -1
 	if shouldClose {
 		return true, nil
 	}

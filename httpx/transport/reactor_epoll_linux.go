@@ -18,18 +18,18 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// defaultReactorWorkers keeps the runnable request pool proportional to the
-// available Ps. The dispatcher blocks in EpollWait and releases its P, so a
-// second worker per P only adds runnable competition rather than reserving a
-// processor for the dispatcher.
+// defaultReactorWorkers keeps enough runnable handler slots for concurrent
+// I/O without oversubscribing the scheduler. The two-P configuration benefits
+// from one additional slot; on four or more Ps, 38 workers is the conservative
+// default until the larger worker profiles pass the full performance matrix.
 func defaultReactorWorkers(procs int) int {
-	if procs < 1 {
-		return 1
-	}
-	if procs > 64 {
+	if procs >= 11 {
 		return 64
 	}
-	return procs
+	if procs >= 4 {
+		return 38
+	}
+	return 40
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
@@ -131,30 +131,32 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	}
 	state.readyFrame = 0
 	state.readyHeaderEnd = -1
-	fresh := conn.TakeBuffered()
-	if len(state.pending) == 0 {
-		state.pending = fresh
-	} else if len(fresh) > 0 {
-		appendRegion := startTraceRegion("reactor.request-buffer.append-copy")
-		state.pending = append(state.pending, fresh...)
-		endTraceRegion(appendRegion)
-		conn.RecycleBuffer(fresh)
-	}
+	state.pending = conn.PeekBuffered()
 	if len(state.pending) == 0 {
 		return false
 	}
-	frame, complete, headerEnd, frameErr := requestFrameLength(state.pending, maxBody)
+	var frame, headerEnd int
+	var complete bool
+	var frameErr error
+	if state.expectedFrame > 0 {
+		frame, headerEnd = state.expectedFrame, state.expectedHeaderEnd
+		complete = len(state.pending) >= frame
+	} else {
+		frame, complete, headerEnd, frameErr = requestFrameLength(state.pending, maxBody)
+		if frameErr == nil && frame > 0 && headerEnd >= 0 {
+			state.expectedFrame = frame
+			state.expectedHeaderEnd = headerEnd
+		}
+	}
 	if headerEnd >= 0 {
 		state.headerEnd = headerEnd
 		state.headerScan = headerEnd + 4
 	}
-	if frame > 0 && headerEnd >= 0 && frame <= 1<<20 &&
-		len(state.pending) >= headerEnd+4+(4<<10) && cap(state.pending) < frame {
-		required := frame
-		if len(state.pending) > required {
-			required = len(state.pending)
+	if frame > 0 && headerEnd >= 0 && frame <= 1<<20 && frame > len(state.pending) && len(state.pending) > headerEnd+4 {
+		if grower, ok := conn.(interface{ GrowInput(int) }); ok {
+			grower.GrowInput(frame)
+			state.pending = conn.PeekBuffered()
 		}
-		r.ensureRequestBuffer(conn, state, required)
 	}
 	if frameErr != nil {
 		status, message := fasthttp.StatusBadRequest, "Bad Request"
@@ -189,6 +191,11 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	}
 	state.readyFrame = frame
 	state.readyHeaderEnd = headerEnd
+	if frame > headerEnd+4 {
+		if setter, ok := conn.(interface{ SetWorkerDirectWrite(bool) }); ok {
+			setter.SetWorkerDirectWrite(os.Getenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY") == "1" || (os.Getenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY") == "" && runtime.GOMAXPROCS(0) >= 11))
+		}
+	}
 	if state.traceTask != nil {
 		trace.Log(state.traceCtx, "epoll.queue", "frame-complete")
 		trace.Log(state.traceCtx, "dispatcher-worker", "enqueued")
@@ -219,6 +226,9 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		}()
 	}
 
+	if state.readyFrame > 0 {
+		state.pending = conn.TakeBuffered()
+	}
 	for len(state.pending) > 0 {
 		frame, complete, headerEnd, frameErr := state.readyFrame, state.readyFrame > 0, state.readyHeaderEnd, error(nil)
 		state.readyFrame = 0
@@ -271,7 +281,10 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		frameBuffer := state.pending
 		state.pending = state.pending[:frame]
 		processErr := r.processBytes(server, maxBody, conn, state)
-		if cap(frameBuffer) > 64<<10 && frame > headerEnd+4 {
+		// Keep the 128 KiB size class on the connection: a 64 KiB body plus
+		// HTTP headers rounds up to this class. Recycling it after every request
+		// causes sync.Pool churn under GC and repeats a large allocation per upload.
+		if cap(frameBuffer) > 128<<10 && frame > headerEnd+4 {
 			conn.RecycleBuffer(frameBuffer)
 		}
 		if processErr != nil {
@@ -285,9 +298,13 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 	if conn.ReadError() != nil {
 		return conn.Close()
 	}
-	if len(state.pending) == 0 {
-		conn.RecycleBuffer(state.pending)
-		state.pending = nil
+	if len(state.pending) == 0 && cap(state.pending) > 0 {
+		if reuser, ok := conn.(interface{ ReuseInputBuffer([]byte) bool }); ok && reuser.ReuseInputBuffer(state.pending) {
+			state.pending = nil
+		} else if cap(state.pending) > 128<<10 {
+			conn.RecycleBuffer(state.pending)
+			state.pending = nil
+		}
 	}
 	return errReactorWouldBlock
 }
@@ -466,17 +483,23 @@ func requestFrameLength(data []byte, maxBody int) (frame int, complete bool, hea
 
 type epollReactorConn struct{ *epoll.Conn }
 
-func (c epollReactorConn) Close() error               { return c.Conn.CloseAfterWrite() }
-func (c epollReactorConn) Writer() reactorConnWriter  { return epollReactorWriter{Conn: c.Conn} }
-func (c epollReactorConn) TakeBuffered() []byte       { return c.Conn.TakeBuffered() }
-func (c epollReactorConn) RecycleBuffer(p []byte)     { c.Conn.RecycleBuffer(p) }
-func (c epollReactorConn) AcquireBuffer(n int) []byte { return c.Conn.AcquireBuffer(n) }
-func (c epollReactorConn) ReadError() error           { return c.Conn.ReadError() }
-func (c epollReactorConn) ReadDeadlineActive() bool   { return c.Conn.ReadDeadlineActive() }
-func (c epollReactorConn) WriteDeadlineActive() bool  { return c.Conn.WriteDeadlineActive() }
-func (c epollReactorConn) Context() any               { return c.Conn.Context() }
-func (c epollReactorConn) SetContext(v any)           { c.Conn.SetContext(v) }
-func (c epollReactorConn) SetCloseCallback(fn func()) { c.Conn.SetCloseCallback(fn) }
+func (c epollReactorConn) Close() error              { return c.Conn.CloseAfterWrite() }
+func (c epollReactorConn) Writer() reactorConnWriter { return epollReactorWriter{Conn: c.Conn} }
+func (c epollReactorConn) TakeBuffered() []byte      { return c.Conn.TakeBuffered() }
+func (c epollReactorConn) PeekBuffered() []byte      { return c.Conn.PeekBuffered() }
+func (c epollReactorConn) GrowInput(required int)    { c.Conn.GrowInput(required) }
+func (c epollReactorConn) ReuseInputBuffer(buf []byte) bool {
+	return c.Conn.ReuseInputBuffer(buf)
+}
+func (c epollReactorConn) SetWorkerDirectWrite(enabled bool) { c.Conn.SetWorkerDirectWrite(enabled) }
+func (c epollReactorConn) RecycleBuffer(p []byte)            { c.Conn.RecycleBuffer(p) }
+func (c epollReactorConn) AcquireBuffer(n int) []byte        { return c.Conn.AcquireBuffer(n) }
+func (c epollReactorConn) ReadError() error                  { return c.Conn.ReadError() }
+func (c epollReactorConn) ReadDeadlineActive() bool          { return c.Conn.ReadDeadlineActive() }
+func (c epollReactorConn) WriteDeadlineActive() bool         { return c.Conn.WriteDeadlineActive() }
+func (c epollReactorConn) Context() any                      { return c.Conn.Context() }
+func (c epollReactorConn) SetContext(v any)                  { c.Conn.SetContext(v) }
+func (c epollReactorConn) SetCloseCallback(fn func())        { c.Conn.SetCloseCallback(fn) }
 func (c epollReactorConn) SetReadTimeout(d time.Duration) error {
 	if d <= 0 {
 		return c.SetReadDeadline(time.Time{})

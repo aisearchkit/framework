@@ -87,6 +87,33 @@ func (r *byteRing) commitWrite(n int) {
 	r.size += n
 }
 
+func (r *byteRing) growTo(required int) {
+	if required <= len(r.data) {
+		return
+	}
+	old := r.data
+	capacity := len(old)
+	if capacity < defaultReadBuffer {
+		capacity = defaultReadBuffer
+	}
+	for capacity < required {
+		capacity <<= 1
+	}
+	next := acquireByteRingStorage(capacity)
+	if r.size > 0 {
+		first := r.size
+		if first > len(old)-r.read {
+			first = len(old) - r.read
+		}
+		copy(next, old[r.read:r.read+first])
+		copy(next[first:], old[:r.size-first])
+	}
+	r.data = next
+	r.read = 0
+	r.write = r.size
+	releaseByteRingStorage(old)
+}
+
 func (r *byteRing) grow() {
 	region := startTraceRegion("epoll.read-buffer.ring-grow")
 	defer endTraceRegion(region)
@@ -162,6 +189,29 @@ func (r *byteRing) appendTo(dst []byte) []byte {
 
 // take transfers the backing storage when unread bytes are contiguous. If
 // the ring wraps, it returns one compact copy and keeps its storage reusable.
+// peek returns a contiguous view without consuming the buffered bytes. If
+// the ring wraps, it linearizes once and keeps the resulting storage owned by
+// the ring until TakeBuffered transfers it to the request worker.
+func (r *byteRing) peek() []byte {
+	if r.size == 0 {
+		return nil
+	}
+	if r.read+r.size <= len(r.data) {
+		return r.data[r.read : r.read+r.size]
+	}
+	old := r.data
+	next := acquireByteRingStorage(r.size)
+	first := r.size
+	if first > len(old)-r.read {
+		first = len(old) - r.read
+	}
+	copy(next, old[r.read:r.read+first])
+	copy(next[first:], old[:r.size-first])
+	r.data, r.read, r.write = next, 0, r.size
+	releaseByteRingStorage(old)
+	return r.data[:r.size]
+}
+
 func (r *byteRing) take() []byte {
 	if r.size == 0 {
 		return nil
