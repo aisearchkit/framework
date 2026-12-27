@@ -17,6 +17,7 @@ CLIENT_GOMAXPROCS="${CLIENT_GOMAXPROCS:-2}"
 EPOLL_WORKERS="${EPOLL_WORKERS:-}"
 EPOLL_WORKER_IO="${EPOLL_WORKER_IO:-0}"
 EPOLL_WORKER_POLLER="${EPOLL_WORKER_POLLER:-0}"
+EPOLL_STATS="${EPOLL_STATS:-0}"
 PORT_BASE="${PORT_BASE:-21000}"
 SERVER_CPUSET="${SERVER_CPUSET:-}"
 CLIENT_CPUSET="${CLIENT_CPUSET:-}"
@@ -56,10 +57,12 @@ run_pair() {
     if [[ -n "$SERVER_CPUSET" ]]; then
       taskset -c "$SERVER_CPUSET" env GOMAXPROCS="$SERVER_GOMAXPROCS" "${server_worker_env[@]}" FRAMEWORK_EPOLL_WORKER_WRITE_BODY="$effective_worker_write_body" \
         FRAMEWORK_EPOLL_WORKER_IO="$EPOLL_WORKER_IO" FRAMEWORK_EPOLL_WORKER_POLLER="$EPOLL_WORKER_POLLER" \
+        FRAMEWORK_EPOLL_STATS="$EPOLL_STATS" \
         "$OUT_DIR/transportstress" -backend "$backend" -server-only -listen "127.0.0.1:$port" >"$server_log" 2>&1 &
     else
       env GOMAXPROCS="$SERVER_GOMAXPROCS" "${server_worker_env[@]}" FRAMEWORK_EPOLL_WORKER_WRITE_BODY="$effective_worker_write_body" \
         FRAMEWORK_EPOLL_WORKER_IO="$EPOLL_WORKER_IO" FRAMEWORK_EPOLL_WORKER_POLLER="$EPOLL_WORKER_POLLER" \
+        FRAMEWORK_EPOLL_STATS="$EPOLL_STATS" \
         "$OUT_DIR/transportstress" -backend "$backend" -server-only -listen "127.0.0.1:$port" >"$server_log" 2>&1 &
     fi
   else
@@ -93,6 +96,7 @@ run_pair() {
     if [[ -n "$CLIENT_CPUSET" ]]; then
       taskset -c "$CLIENT_CPUSET" env GOMAXPROCS="$CLIENT_GOMAXPROCS" FRAMEWORK_EPOLL_SERVER_GOMAXPROCS="$SERVER_GOMAXPROCS" FRAMEWORK_EPOLL_WORKERS="$effective_workers" \
         FRAMEWORK_EPOLL_WORKER_IO="$EPOLL_WORKER_IO" FRAMEWORK_EPOLL_WORKER_POLLER="$EPOLL_WORKER_POLLER" \
+        FRAMEWORK_EPOLL_STATS="$EPOLL_STATS" \
         timeout --signal=TERM --kill-after=10s "$SCENARIO_TIMEOUT" \
         "$OUT_DIR/transportstress" -backend "$backend" -client-url "http://127.0.0.1:$port" \
         -connections "$count" -hold "$HOLD" -churn "$CHURN" -requests "$REQUESTS" \
@@ -100,6 +104,7 @@ run_pair() {
     else
       GOMAXPROCS="$CLIENT_GOMAXPROCS" FRAMEWORK_EPOLL_SERVER_GOMAXPROCS="$SERVER_GOMAXPROCS" FRAMEWORK_EPOLL_WORKERS="$effective_workers" \
         FRAMEWORK_EPOLL_WORKER_IO="$EPOLL_WORKER_IO" FRAMEWORK_EPOLL_WORKER_POLLER="$EPOLL_WORKER_POLLER" \
+        FRAMEWORK_EPOLL_STATS="$EPOLL_STATS" \
         timeout --signal=TERM --kill-after=10s "$SCENARIO_TIMEOUT" \
         "$OUT_DIR/transportstress" -backend "$backend" -client-url "http://127.0.0.1:$port" \
         -connections "$count" -hold "$HOLD" -churn "$CHURN" -requests "$REQUESTS" \
