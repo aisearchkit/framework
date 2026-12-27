@@ -204,7 +204,6 @@ func TestSlowIncompleteConnectionDoesNotOccupyWorker(t *testing.T) {
 	if string(got) != "OK" {
 		t.Fatalf("response = %q, want OK", got)
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := loop.Shutdown(ctx); err != nil {
@@ -246,6 +245,7 @@ func TestSlowResponseReaderDoesNotOccupyWorker(t *testing.T) {
 	// buffer below forces EAGAIN so the unsent suffix must return to the
 	// dispatcher without monopolizing the only worker.
 	t.Setenv("FRAMEWORK_EPOLL_WORKER_WRITE_BODY", "1")
+	t.Setenv("FRAMEWORK_EPOLL_STATS", "1")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -314,6 +314,18 @@ func TestSlowResponseReaderDoesNotOccupyWorker(t *testing.T) {
 	if string(got) != "OK" {
 		t.Fatalf("response = %q, want OK", got)
 	}
+	if loop.directWriteCalls.Load() == 0 {
+		t.Fatal("worker direct-write path was not exercised")
+	}
+	if loop.directWriteEAGAIN.Load()+loop.directWriteShort.Load() == 0 {
+		t.Fatal("large response did not exercise direct-write partial/EAGAIN fallback")
+	}
+	if loop.writeEAGAIN.Load() == 0 {
+		t.Fatal("large response did not exercise dispatcher EPOLLOUT retry")
+	}
+	// Closing the slow peer while its response is still queued must not
+	// leave a stale EPOLLOUT registration or block the worker pool.
+	_ = slow.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

@@ -70,6 +70,8 @@ type workerTimingStats struct {
 	workerRunHistogram       [workerLatencyBuckets]atomic.Uint64
 	scheduleHistogram        [workerLatencyBuckets]atomic.Uint64
 	writeQueueHistogram      [workerLatencyBuckets]atomic.Uint64
+	readyQueueHistogram      [workerLatencyBuckets]atomic.Uint64
+	writeBatchHistogram      [workerLatencyBuckets]atomic.Uint64
 	scheduleToEnqueueNs      atomic.Uint64
 	channelWaitNs            atomic.Uint64
 	handoffNs                atomic.Uint64
@@ -162,6 +164,14 @@ type Loop struct {
 	queueDirect             atomic.Uint64
 	queueOverflow           atomic.Uint64
 	wakeWrites              atomic.Uint64
+	eventfdWriteEAGAIN      atomic.Uint64
+	eventfdWriteErrors      atomic.Uint64
+	readyQueueEnqueues      atomic.Uint64
+	readyQueueDepthMax      atomic.Uint64
+	readyQueueWaitNs        atomic.Uint64
+	writeBatchDurationNs    atomic.Uint64
+	writeBatchDurationMaxNs atomic.Uint64
+	writeQueueDepthMax      atomic.Uint64
 	writeQueueEnqueues      atomic.Uint64
 	writeQueueCoalesced     atomic.Uint64
 	writeQueueBatches       atomic.Uint64
@@ -216,6 +226,7 @@ type Conn struct {
 	writeArmed                   bool
 	writeQueued                  atomic.Bool
 	writeQueuedAt                atomic.Int64
+	readyQueuedAt                atomic.Int64
 	registered                   bool
 	closeAfterWrite              bool
 	closeAfterWritePending       atomic.Bool
@@ -727,10 +738,10 @@ func (l *Loop) reportStats() {
 	for i, poller := range l.workerPollers {
 		pollerAssigned[i] = poller.assigned.Load()
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
 		l.workers, l.workers, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
-		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
+		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load(), l.eventfdWriteEAGAIN.Load(), l.eventfdWriteErrors.Load(), l.readyQueueEnqueues.Load(), l.readyQueueDepthMax.Load(), l.readyQueueWaitNs.Load(), l.writeQueueDepthMax.Load(), l.writeBatchDurationNs.Load(), l.writeBatchDurationMaxNs.Load())
 	scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
 	channelSamples := l.workerTiming.channelWaitSamples.Load()
 	handoffSamples := l.workerTiming.handoffSamples.Load()
@@ -748,6 +759,8 @@ func (l *Loop) reportStats() {
 	reportLatencyHistogram("queue_wait", &l.workerTiming.queueWaitHistogram)
 	reportLatencyHistogram("worker_run", &l.workerTiming.workerRunHistogram)
 	reportLatencyHistogram("write_queue_wait", &l.workerTiming.writeQueueHistogram)
+	reportLatencyHistogram("ready_queue_wait", &l.workerTiming.readyQueueHistogram)
+	reportLatencyHistogram("write_batch_duration", &l.workerTiming.writeBatchHistogram)
 	for id := 0; id < l.workers && id < len(l.workerTiming.tasksByID); id++ {
 		tasks := l.workerTiming.tasksByID[id].Load()
 		wait := l.workerTiming.waitByID[id].Load()
@@ -1861,8 +1874,15 @@ func (l *Loop) queueReady(c *Conn) {
 	if c == nil || c.closed.Load() {
 		return
 	}
+	if l.statsEnabled {
+		c.readyQueuedAt.Store(time.Now().UnixNano())
+		l.readyQueueEnqueues.Add(1)
+	}
 	l.writeMu.Lock()
 	l.readyPending = append(l.readyPending, c)
+	if l.statsEnabled {
+		recordAtomicMax(&l.readyQueueDepthMax, uint64(len(l.readyPending)))
+	}
 	signal := !l.wakePending
 	l.wakePending = true
 	l.writeMu.Unlock()
@@ -1890,6 +1910,9 @@ func (l *Loop) queueWrite(c *Conn) {
 	}
 	l.writeMu.Lock()
 	l.writePending = append(l.writePending, c)
+	if l.statsEnabled {
+		recordAtomicMax(&l.writeQueueDepthMax, uint64(len(l.writePending)))
+	}
 	signal := !l.wakePending
 	l.wakePending = true
 	l.writeMu.Unlock()
@@ -1907,7 +1930,23 @@ func (l *Loop) wakeDispatcher() {
 	if l.statsEnabled {
 		l.eventfdWriteCalls.Add(1)
 	}
-	_, _ = unix.Write(l.wakefd, one[:])
+	for {
+		_, err := unix.Write(l.wakefd, one[:])
+		if err == nil {
+			return
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if l.statsEnabled {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				l.eventfdWriteEAGAIN.Add(1)
+			} else {
+				l.eventfdWriteErrors.Add(1)
+			}
+		}
+		return
+	}
 }
 
 func (l *Loop) dispatchReady(c *Conn) {
@@ -1945,9 +1984,21 @@ func (l *Loop) drainPendingTasks() {
 	// of completed responses must not keep newly readable requests waiting
 	// behind an unbounded socket-write batch.
 	for _, c := range readyBatch {
+		if l.statsEnabled {
+			if queuedAt := c.readyQueuedAt.Swap(0); queuedAt != 0 {
+				if waited := time.Now().UnixNano() - queuedAt; waited > 0 {
+					l.readyQueueWaitNs.Add(uint64(waited))
+					recordLatencyBucket(&l.workerTiming.readyQueueHistogram, uint64(waited))
+				}
+			}
+		}
 		l.dispatchReady(c)
 	}
 
+	var writeBatchStarted time.Time
+	if l.statsEnabled && len(writeBatch) > 0 {
+		writeBatchStarted = time.Now()
+	}
 	const maxWriteBatch = 64
 	writeCount := len(writeBatch)
 	if writeCount > maxWriteBatch {
@@ -1984,6 +2035,12 @@ func (l *Loop) drainPendingTasks() {
 	// Carry an oversized write burst into a later dispatcher turn. Keep its
 	// older entries ahead of writes concurrently queued by workers. The extra
 	// allocation is limited to overload turns; the common path stays zero-copy.
+	if l.statsEnabled && !writeBatchStarted.IsZero() {
+		duration := uint64(time.Since(writeBatchStarted))
+		l.writeBatchDurationNs.Add(duration)
+		recordAtomicMax(&l.writeBatchDurationMaxNs, duration)
+		recordLatencyBucket(&l.workerTiming.writeBatchHistogram, duration)
+	}
 	if writeCount < len(writeBatch) {
 		l.writeMu.Lock()
 		pending := make([]*Conn, 0, len(writeBatch)-writeCount+len(l.writePending))
