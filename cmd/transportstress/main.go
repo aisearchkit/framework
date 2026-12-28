@@ -39,21 +39,27 @@ import (
 )
 
 type config struct {
-	backend      string
-	connections  []int
-	hold         time.Duration
-	churn        int
-	requests     int
-	concurrency  int
-	uploadSize   int
-	uploadRounds int
-	tls          bool
-	heapProfile  string
-	traceProfile string
-	serverOnly   bool
-	listenAddr   string
-	clientURL    string
-	cpuProfile   string
+	backend               string
+	connections           []int
+	hold                  time.Duration
+	churn                 int
+	requests              int
+	concurrency           int
+	uploadSize            int
+	uploadRounds          int
+	tls                   bool
+	heapProfile           string
+	traceProfile          string
+	serverOnly            bool
+	listenAddr            string
+	clientURL             string
+	cpuProfile            string
+	mixedDuration         time.Duration
+	mixedReaders          int
+	mixedUploaders        int
+	slowClients           int
+	mixedPipelinedReaders int
+	pipelineDepth         int
 }
 
 type snapshot struct {
@@ -115,6 +121,11 @@ type report struct {
 	Streaming            latencyResult `json:"concurrent_streaming_upload"`
 	BufferedUpload       latencyResult `json:"buffered_upload"`
 	TLSStreaming         latencyResult `json:"tls_concurrent_streaming_upload"`
+	MixedRead            latencyResult `json:"mixed_read"`
+	MixedUpload          latencyResult `json:"mixed_upload"`
+	MixedPipeline        latencyResult `json:"mixed_pipeline"`
+	SlowClients          int           `json:"slow_clients"`
+	MixedDurationSeconds float64       `json:"mixed_duration_seconds"`
 	Notes                []string      `json:"notes"`
 }
 
@@ -135,6 +146,12 @@ func main() {
 	flag.BoolVar(&cfg.serverOnly, "server-only", false, "run only the HTTP server until SIGINT/SIGTERM")
 	flag.StringVar(&cfg.listenAddr, "listen", "127.0.0.1:0", "server-only listen address")
 	flag.StringVar(&cfg.clientURL, "client-url", "", "run the workload against an already-running external server")
+	flag.DurationVar(&cfg.mixedDuration, "mixed-duration", 0, "run concurrent mixed read/upload/slow-client workload for this duration")
+	flag.IntVar(&cfg.mixedReaders, "mixed-readers", 64, "concurrent small-response workers in mixed mode")
+	flag.IntVar(&cfg.mixedUploaders, "mixed-uploaders", 16, "concurrent upload workers in mixed mode")
+	flag.IntVar(&cfg.slowClients, "slow-clients", 256, "slow partial-header TCP clients held during mixed mode")
+	flag.IntVar(&cfg.mixedPipelinedReaders, "mixed-pipelined-readers", 16, "HTTP/1.1 pipelined reader connections in mixed mode")
+	flag.IntVar(&cfg.pipelineDepth, "pipeline-depth", 32, "requests sent per HTTP/1.1 pipeline batch")
 	flag.StringVar(&cfg.cpuProfile, "cpu-profile", "", "write a CPU profile (server-only mode profiles the server process)")
 	flag.Parse()
 	for _, raw := range strings.Split(sizes, ",") {
@@ -173,6 +190,9 @@ func main() {
 	}
 	if cfg.concurrency < 1 || cfg.requests < 1 || cfg.churn < 0 || cfg.uploadSize < 1 || cfg.uploadRounds < 1 {
 		fatalf("invalid workload parameters")
+	}
+	if cfg.mixedDuration < 0 || cfg.mixedReaders < 1 || cfg.mixedUploaders < 1 || cfg.slowClients < 0 || cfg.mixedPipelinedReaders < 0 || cfg.pipelineDepth < 1 {
+		fatalf("invalid mixed workload parameters")
 	}
 
 	var traceFile *os.File
@@ -344,6 +364,20 @@ func runExternal(cfg config, rawURL string) (report, error) {
 		heldConns = conns
 	}
 	phase("idle-connections-complete")
+	if cfg.mixedDuration > 0 {
+		phase("mixed-workload-start", cfg.mixedDuration, cfg.mixedReaders, cfg.mixedUploaders, cfg.slowClients)
+		out.MixedRead, out.MixedUpload, out.MixedPipeline, err = runMixedWorkload(addr, cfg)
+		out.SlowClients, out.MixedDurationSeconds = cfg.slowClients, cfg.mixedDuration.Seconds()
+		out.Notes = append(out.Notes, "Mixed mode runs small-response, buffered-upload and pipelined HTTP/1.1 traffic concurrently while incomplete-header TCP clients remain connected.", "Mixed pipeline latency is measured from the batch write until each response is read; requests in a pipeline batch are sent together.")
+		if err != nil {
+			return out, err
+		}
+		phase("mixed-workload-complete", out.MixedRead.RPS, out.MixedUpload.RPS)
+		closeAll(heldConns)
+		heldConns = nil
+		phase("complete")
+		return out, nil
+	}
 	phase("connection-churn-start", cfg.churn)
 	start := time.Now()
 	for i := 0; i < cfg.churn; i++ {
@@ -375,6 +409,173 @@ func runExternal(cfg config, rawURL string) (report, error) {
 	heldConns = nil
 	phase("complete")
 	return out, nil
+}
+
+func runMixedWorkload(addr string, cfg config) (latencyResult, latencyResult, latencyResult, error) {
+	deadline := time.Now().Add(cfg.mixedDuration)
+	readTr := &http.Transport{MaxIdleConns: cfg.mixedReaders, MaxIdleConnsPerHost: cfg.mixedReaders, MaxConnsPerHost: cfg.mixedReaders}
+	uploadTr := &http.Transport{MaxIdleConns: cfg.mixedUploaders, MaxIdleConnsPerHost: cfg.mixedUploaders, MaxConnsPerHost: cfg.mixedUploaders}
+	readClient := &http.Client{Transport: readTr, Timeout: 5 * time.Second}
+	uploadClient := &http.Client{Transport: uploadTr, Timeout: 10 * time.Second}
+	defer readTr.CloseIdleConnections()
+	defer uploadTr.CloseIdleConnections()
+	if err := warmHTTPConnections(readClient, "http://"+addr+"/", cfg.mixedReaders); err != nil {
+		return latencyResult{}, latencyResult{}, latencyResult{}, fmt.Errorf("mixed read warmup: %w", err)
+	}
+	if err := warmHTTPConnections(uploadClient, "http://"+addr+"/", cfg.mixedUploaders); err != nil {
+		return latencyResult{}, latencyResult{}, latencyResult{}, fmt.Errorf("mixed upload warmup: %w", err)
+	}
+	slow := make([]net.Conn, 0, cfg.slowClients)
+	for i := 0; i < cfg.slowClients; i++ {
+		c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			closeAll(slow)
+			return latencyResult{}, latencyResult{}, latencyResult{}, fmt.Errorf("slow client %d: %w", i, err)
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if _, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: "); err != nil {
+			_ = c.Close()
+			closeAll(slow)
+			return latencyResult{}, latencyResult{}, latencyResult{}, err
+		}
+		slow = append(slow, c)
+	}
+	defer closeAll(slow)
+	var pipelineLat []int64
+	var pipelineMu sync.Mutex
+	var pipelineN, pipelineErrs atomic.Int64
+	var pipelineWG sync.WaitGroup
+	for i := 0; i < cfg.mixedPipelinedReaders; i++ {
+		pipelineWG.Add(1)
+		go func() {
+			defer pipelineWG.Done()
+			conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+			if err != nil {
+				pipelineErrs.Add(1)
+				return
+			}
+			defer conn.Close()
+			reader := bufio.NewReader(conn)
+			request := strings.Repeat("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n", cfg.pipelineDepth)
+			for time.Now().Before(deadline) {
+				start := time.Now()
+				if _, err := io.WriteString(conn, request); err != nil {
+					pipelineErrs.Add(1)
+					return
+				}
+				for j := 0; j < cfg.pipelineDepth; j++ {
+					if err := readHTTP204(reader); err != nil {
+						pipelineErrs.Add(1)
+						return
+					}
+					pipelineN.Add(1)
+					pipelineMu.Lock()
+					pipelineLat = append(pipelineLat, time.Since(start).Microseconds())
+					pipelineMu.Unlock()
+				}
+			}
+		}()
+	}
+	var readLat, uploadLat []int64
+	var readN, uploadN, readErrs, uploadErrs atomic.Int64
+	var mu sync.Mutex
+	firstErr := ""
+	setErr := func(err error) {
+		mu.Lock()
+		if firstErr == "" {
+			firstErr = err.Error()
+		}
+		mu.Unlock()
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.mixedReaders; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				start := time.Now()
+				resp, err := readClient.Get("http://" + addr + "/")
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != 204 {
+						err = fmt.Errorf("read status %d", resp.StatusCode)
+					}
+				}
+				d := time.Since(start).Microseconds()
+				mu.Lock()
+				readLat = append(readLat, d)
+				mu.Unlock()
+				if err != nil {
+					readErrs.Add(1)
+					setErr(err)
+					continue
+				}
+				readN.Add(1)
+			}
+		}()
+	}
+	body := bytes.Repeat([]byte("u"), cfg.uploadSize)
+	for i := 0; i < cfg.mixedUploaders; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				start := time.Now()
+				req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/", bytes.NewReader(body))
+				resp, err := uploadClient.Do(req)
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != 204 {
+						err = fmt.Errorf("upload status %d", resp.StatusCode)
+					}
+				}
+				d := time.Since(start).Microseconds()
+				mu.Lock()
+				uploadLat = append(uploadLat, d)
+				mu.Unlock()
+				if err != nil {
+					uploadErrs.Add(1)
+					setErr(err)
+					continue
+				}
+				uploadN.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	pipelineWG.Wait()
+	elapsed := cfg.mixedDuration.Seconds()
+	sort.Slice(readLat, func(i, j int) bool { return readLat[i] < readLat[j] })
+	sort.Slice(uploadLat, func(i, j int) bool { return uploadLat[i] < uploadLat[j] })
+	sort.Slice(pipelineLat, func(i, j int) bool { return pipelineLat[i] < pipelineLat[j] })
+	read := latencyResult{Requests: int(readN.Load()), Attempted: len(readLat), Duration: elapsed, RPS: float64(readN.Load()) / elapsed, P50US: percentile(readLat, .50), P95US: percentile(readLat, .95), P99US: percentile(readLat, .99), Errors: readErrs.Load()}
+	upload := latencyResult{Requests: int(uploadN.Load()), Attempted: len(uploadLat), Duration: elapsed, RPS: float64(uploadN.Load()) / elapsed, P50US: percentile(uploadLat, .50), P95US: percentile(uploadLat, .95), P99US: percentile(uploadLat, .99), Errors: uploadErrs.Load()}
+	pipeline := latencyResult{Requests: int(pipelineN.Load()), Attempted: len(pipelineLat), Duration: elapsed, RPS: float64(pipelineN.Load()) / elapsed, P50US: percentile(pipelineLat, .50), P95US: percentile(pipelineLat, .95), P99US: percentile(pipelineLat, .99), Errors: pipelineErrs.Load()}
+	if read.Errors+upload.Errors+pipeline.Errors > 0 {
+		return read, upload, pipeline, fmt.Errorf("mixed workload errors: read=%d upload=%d pipeline=%d first=%s", read.Errors, upload.Errors, pipeline.Errors, firstErr)
+	}
+	return read, upload, pipeline, nil
+}
+
+func readHTTP204(r *bufio.Reader) error {
+	status, err := r.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(status, " 204 ") {
+		return fmt.Errorf("unexpected status %q", status)
+	}
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		if line == "\r\n" {
+			return nil
+		}
+	}
 }
 
 func fetchRemoteMetrics(addr string) (remoteProcessMetrics, error) {
