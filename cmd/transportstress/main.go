@@ -51,6 +51,7 @@ type config struct {
 	heapProfile           string
 	traceProfile          string
 	serverOnly            bool
+	uploadOnly            bool
 	listenAddr            string
 	clientURL             string
 	cpuProfile            string
@@ -144,6 +145,7 @@ func main() {
 	flag.StringVar(&cfg.heapProfile, "heap-profile", "", "write a heap profile after the idle-connection snapshot")
 	flag.StringVar(&cfg.traceProfile, "trace-profile", "", "write a Go execution trace with Reactor request phase regions")
 	flag.BoolVar(&cfg.serverOnly, "server-only", false, "run only the HTTP server until SIGINT/SIGTERM")
+	flag.BoolVar(&cfg.uploadOnly, "upload-only", false, "run only buffered uploads after establishing the idle connection population")
 	flag.StringVar(&cfg.listenAddr, "listen", "127.0.0.1:0", "server-only listen address")
 	flag.StringVar(&cfg.clientURL, "client-url", "", "run the workload against an already-running external server")
 	flag.DurationVar(&cfg.mixedDuration, "mixed-duration", 0, "run concurrent mixed read/upload/slow-client workload for this duration")
@@ -152,7 +154,7 @@ func main() {
 	flag.IntVar(&cfg.slowClients, "slow-clients", 256, "slow partial-header TCP clients held during mixed mode")
 	flag.IntVar(&cfg.mixedPipelinedReaders, "mixed-pipelined-readers", 16, "HTTP/1.1 pipelined reader connections in mixed mode")
 	flag.IntVar(&cfg.pipelineDepth, "pipeline-depth", 32, "requests sent per HTTP/1.1 pipeline batch")
-	flag.StringVar(&cfg.cpuProfile, "cpu-profile", "", "write a CPU profile (server-only mode profiles the server process)")
+	flag.StringVar(&cfg.cpuProfile, "cpu-profile", "", "CPU profile path: server-only configures it; upload-only client starts/stops the server profile around measured uploads")
 	flag.Parse()
 	for _, raw := range strings.Split(sizes, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
@@ -228,19 +230,99 @@ func main() {
 	}
 }
 
+var transportProfileMu sync.Mutex
+var transportProfilePath string
+var transportProfileFile *os.File
+var transportProfileActive bool
+
+func startTransportCPUProfile() error {
+	transportProfileMu.Lock()
+	defer transportProfileMu.Unlock()
+	if transportProfilePath == "" {
+		return fmt.Errorf("CPU profile path is not configured")
+	}
+	if transportProfileActive {
+		return nil
+	}
+	f, err := os.Create(transportProfilePath)
+	if err != nil {
+		return err
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		_ = f.Close()
+		return err
+	}
+	transportProfileFile, transportProfileActive = f, true
+	return nil
+}
+func stopTransportCPUProfile() error {
+	transportProfileMu.Lock()
+	defer transportProfileMu.Unlock()
+	if !transportProfileActive {
+		return nil
+	}
+	pprof.StopCPUProfile()
+	err := transportProfileFile.Close()
+	transportProfileFile, transportProfileActive = nil, false
+	return err
+}
+
+type standardReadStats struct {
+	calls   atomic.Uint64
+	bytes   atomic.Uint64
+	buckets [7]atomic.Uint64
+}
+
+type countingListener struct {
+	net.Listener
+	stats *standardReadStats
+}
+type countingConn struct {
+	net.Conn
+	stats *standardReadStats
+}
+
+func (l countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return countingConn{Conn: c, stats: l.stats}, nil
+}
+func (c countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.stats.calls.Add(1)
+	c.stats.bytes.Add(uint64(n))
+	b := 6
+	switch {
+	case n == 0:
+		b = 0
+	case n <= 1<<10:
+		b = 1
+	case n <= 4<<10:
+		b = 2
+	case n <= 8<<10:
+		b = 3
+	case n <= 16<<10:
+		b = 4
+	case n <= 32<<10:
+		b = 5
+	default:
+		b = 6
+	}
+	c.stats.buckets[b].Add(1)
+	return n, err
+}
+func (s *standardReadStats) report() {
+	fmt.Fprintf(os.Stderr, "standard-netconn-read calls=%d bytes=%d size_zero=%d size_le_1k=%d size_le_4k=%d size_le_8k=%d size_le_16k=%d size_le_32k=%d size_gt_32k=%d\n", s.calls.Load(), s.bytes.Load(), s.buckets[0].Load(), s.buckets[1].Load(), s.buckets[2].Load(), s.buckets[3].Load(), s.buckets[4].Load(), s.buckets[5].Load(), s.buckets[6].Load())
+}
+
 func serveOnly(cfg config) error {
-	var profileFile *os.File
 	if cfg.cpuProfile != "" {
-		var err error
-		profileFile, err = os.Create(cfg.cpuProfile)
-		if err != nil {
-			return fmt.Errorf("create CPU profile: %w", err)
-		}
-		if err := pprof.StartCPUProfile(profileFile); err != nil {
-			_ = profileFile.Close()
-			return fmt.Errorf("start CPU profile: %w", err)
-		}
-		defer func() { pprof.StopCPUProfile(); _ = profileFile.Close() }()
+		transportProfileMu.Lock()
+		transportProfilePath = cfg.cpuProfile
+		transportProfileMu.Unlock()
+		defer func() { _ = stopTransportCPUProfile() }()
 	}
 	addr, stop, err := startServerOn(cfg.backend, cfg.listenAddr, false, false)
 	if err != nil {
@@ -364,6 +446,29 @@ func runExternal(cfg config, rawURL string) (report, error) {
 		heldConns = conns
 	}
 	phase("idle-connections-complete")
+	if cfg.uploadOnly {
+		phase("isolated-buffered-upload-start", cfg.uploadSize, cfg.concurrency, cfg.uploadRounds)
+		if cfg.cpuProfile != "" {
+			if err := controlRemoteCPUProfile(addr, "start"); err != nil {
+				return out, fmt.Errorf("start server CPU profile: %w", err)
+			}
+		}
+		out.BufferedUpload = runBufferedUploadAt(cfg, addr)
+		if cfg.cpuProfile != "" {
+			if err := controlRemoteCPUProfile(addr, "stop"); err != nil {
+				return out, fmt.Errorf("stop server CPU profile: %w", err)
+			}
+		}
+		phase("isolated-buffered-upload-complete", out.BufferedUpload.RPS, out.BufferedUpload.Errors)
+		if out.BufferedUpload.Errors != 0 {
+			return out, fmt.Errorf("isolated buffered upload errors: %d (%s)", out.BufferedUpload.Errors, out.BufferedUpload.ErrorSample)
+		}
+		closeAll(heldConns)
+		heldConns = nil
+		out.Notes = append(out.Notes, "Upload-only mode keeps the configured idle connection population open and runs no churn or small-request latency phase.")
+		phase("complete")
+		return out, nil
+	}
 	if cfg.mixedDuration > 0 {
 		phase("mixed-workload-start", cfg.mixedDuration, cfg.mixedReaders, cfg.mixedUploaders, cfg.slowClients)
 		out.MixedRead, out.MixedUpload, out.MixedPipeline, err = runMixedWorkload(addr, cfg)
@@ -578,6 +683,23 @@ func readHTTP204(r *bufio.Reader) error {
 	}
 }
 
+func controlRemoteCPUProfile(addr, action string) error {
+	request, err := http.NewRequest(http.MethodPost, "http://"+addr+"/__transportstress/profile/"+action, nil)
+	if err != nil {
+		return err
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("server profile control returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
 func fetchRemoteMetrics(addr string) (remoteProcessMetrics, error) {
 	client := http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get("http://" + addr + "/__transportstress/metrics")
@@ -693,7 +815,6 @@ func run(cfg config) (report, error) {
 	shutdown()
 	phase("idle-connections-complete")
 	out.HoldSeconds = cfg.hold.Seconds()
-
 	phase("connection-churn-start", cfg.churn)
 	churnAddr, churnStop, err := startServer(cfg.backend, false, false)
 	if err != nil {
@@ -763,6 +884,11 @@ func startServerOn(backend, listenAddr string, useTLS, streamBody bool) (string,
 	if err != nil {
 		return "", nil, err
 	}
+	var standardStats *standardReadStats
+	if backend == "standard" && os.Getenv("FRAMEWORK_TRANSPORT_READ_STATS") == "1" {
+		standardStats = &standardReadStats{}
+		ln = countingListener{Listener: ln, stats: standardStats}
+	}
 	if useTLS {
 		cert, err := selfSignedCertificate()
 		if err != nil {
@@ -773,6 +899,20 @@ func startServerOn(backend, listenAddr string, useTLS, streamBody bool) (string,
 	}
 	server := &fasthttp.Server{StreamRequestBody: streamBody, Handler: func(ctx *fasthttp.RequestCtx) {
 		switch string(ctx.Path()) {
+		case "/__transportstress/profile/start":
+			if err := startTransportCPUProfile(); err != nil {
+				ctx.SetStatusCode(fasthttp.StatusInternalServerError)
+				ctx.SetBodyString(err.Error())
+				return
+			}
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
+		case "/__transportstress/profile/stop":
+			if err := stopTransportCPUProfile(); err != nil {
+				ctx.SetStatusCode(fasthttp.StatusInternalServerError)
+				ctx.SetBodyString(err.Error())
+				return
+			}
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
 		case "/__transportstress/metrics":
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
@@ -801,6 +941,9 @@ func startServerOn(backend, listenAddr string, useTLS, streamBody bool) (string,
 		select {
 		case <-serveErr:
 		case <-ctx.Done():
+		}
+		if standardStats != nil {
+			standardStats.report()
 		}
 	}
 	return ln.Addr().String(), stop, nil

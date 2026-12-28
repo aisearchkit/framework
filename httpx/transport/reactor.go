@@ -99,6 +99,7 @@ type reactorConnState struct {
 	input             bytes.Reader
 	bodyReader        reactorRequestBodyReader
 	writer            reactorConnWriterAdapter
+	headerCtx         *fasthttp.RequestCtx
 	expectContinue    bool
 	rejected          bool
 }
@@ -128,6 +129,27 @@ func (s *reactorConnState) stopTimeout() {
 	}
 	s.timerMode = timeoutNone
 	s.mu.Unlock()
+}
+
+func (s *reactorConnState) storeHeaderContext(ctx *fasthttp.RequestCtx) {
+	s.mu.Lock()
+	s.headerCtx = ctx
+	s.mu.Unlock()
+}
+
+func (s *reactorConnState) peekHeaderContext() *fasthttp.RequestCtx {
+	s.mu.Lock()
+	ctx := s.headerCtx
+	s.mu.Unlock()
+	return ctx
+}
+
+func (s *reactorConnState) takeHeaderContext() *fasthttp.RequestCtx {
+	s.mu.Lock()
+	ctx := s.headerCtx
+	s.headerCtx = nil
+	s.mu.Unlock()
+	return ctx
 }
 
 func (r *Reactor) Serve(server *fasthttp.Server, listener net.Listener) error {
@@ -289,28 +311,30 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 		if headerBytes > nativeMaxHeaderBytes {
 			return writeHTTPError(conn, fasthttp.StatusRequestHeaderFieldsTooLarge, "Request Header Fields Too Large")
 		}
+		ctx := state.takeHeaderContext()
+		if ctx == nil {
+			ctx = r.acquireRequestContext(server, conn)
+			state.input.Reset(state.pending[:headerBytes])
+			headerReader := acquireNativeReader(&state.input)
+			headerRegion := startTraceRegion("reactor.request.header-read-parse")
+			err := ctx.Request.Header.Read(headerReader)
+			endTraceRegion(headerRegion)
+			releaseNativeReader(headerReader)
+			state.input.Reset(nil)
+			if err != nil {
+				r.releaseRequestContext(server, ctx)
+				return writeBadRequest(conn)
+			}
+		}
 		if !state.expectContinue {
 			bodyAlreadyArrived := len(state.pending) > headerBytes
-			if err := maybeSendContinue(conn, state.pending[:headerBytes], bodyAlreadyArrived); err != nil {
+			if err := maybeSendContinueParsed(conn, state.pending[:headerBytes], bodyAlreadyArrived, &ctx.Request.Header); err != nil {
 				_ = conn.Close()
 				return err
 			}
 			state.expectContinue = true
 		}
-
-		ctx := r.acquireRequestContext(server, conn)
-		state.input.Reset(state.pending[:headerBytes])
-		headerReader := acquireNativeReader(&state.input)
-		headerRegion := startTraceRegion("reactor.request.header-read-parse")
-		err := ctx.Request.Header.Read(headerReader)
-		endTraceRegion(headerRegion)
-		releaseNativeReader(headerReader)
-		state.input.Reset(nil)
-		if err != nil {
-			r.releaseRequestContext(server, ctx)
-			return writeBadRequest(conn)
-		}
-
+		var err error
 		bodyPrefix := state.pending[headerBytes:]
 		contentLength := ctx.Request.Header.ContentLength()
 		if contentLength == -2 || contentLength == 0 {
@@ -428,11 +452,17 @@ func maybeSendContinue(conn reactorConn, headerBytes []byte, bodyAlreadyArrived 
 	if err := requestHeader.Header.Read(br); err != nil {
 		return err
 	}
-	if !strings.EqualFold(strings.TrimSpace(string(requestHeader.Header.Peek("Expect"))), "100-continue") {
+	return maybeSendContinueParsed(conn, headerBytes, bodyAlreadyArrived, &requestHeader.Header)
+}
+
+func maybeSendContinueParsed(conn reactorConn, headerBytes []byte, bodyAlreadyArrived bool, header *fasthttp.RequestHeader) error {
+	if bodyAlreadyArrived || !containsExpectHeader(headerBytes) {
 		return nil
 	}
-	contentLength := requestHeader.Header.ContentLength()
-	if contentLength == 0 {
+	if !strings.EqualFold(strings.TrimSpace(string(header.Peek("Expect"))), "100-continue") {
+		return nil
+	}
+	if header.ContentLength() == 0 {
 		return nil
 	}
 	writer := conn.Writer()
@@ -591,7 +621,13 @@ func (w *reactorConnWriterAdapter) Write(p []byte) (int, error) {
 	// For a response known to fit in one bufio flush, write directly to the
 	// connection and avoid a second adapter flush.
 	if w.directAllowed && !w.directFlushed {
-		n, err := w.conn.Write(p)
+		var n int
+		var err error
+		if owned, ok := w.conn.(interface{ WriteOwned([]byte) (int, error) }); ok {
+			n, err = owned.WriteOwned(p)
+		} else {
+			n, err = w.conn.Write(p)
+		}
 		if err == nil {
 			w.directFlushed = true
 		}

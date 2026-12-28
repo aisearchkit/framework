@@ -2169,6 +2169,26 @@ as a general performance claim. Future changes must pass the same paired
 matrix at 512, 1,024, and 4,096 connections, including throughput and both
 p95/p99 distributions for small requests and buffered uploads.
 
+A follow-up ownership audit found that deferred writes from a worker-poller
+connection could still enter the shared Loop write queue, even though the
+shared Dispatcher is not started in this mode. The worker-poller write queue
+also handed drained entries to `Loop.schedule`, whose worker queues are absent
+in this mode. Deferred output could therefore remain unserviced. The write
+notification now routes through the connection's owning poller, and that
+poller drains the write directly on its event-loop goroutine. A socket-pair
+regression test verifies that queued bytes reach the peer without using the
+shared Dispatcher. This is a correctness fix, not a performance optimization.
+
+A one-run 4,096-connection smoke comparison after the fix (100,000 small
+requests, 100 churn cycles, 20 buffered 64 KiB uploads per client, 64 clients,
+GOMAXPROCS=2) completed with zero request errors. Standard measured 70,378
+small requests/s (p95 2,173 µs, p99 3,072 µs) and 19,793 uploads/s (p95
+5,838 µs, p99 7,233 µs); worker-poller measured 71,663 small requests/s
+(p95 2,415 µs, p99 3,498 µs) and 14,429 uploads/s (p95 8,234 µs, p99
+9,850 µs). This abbreviated single pair is only a smoke check, not an
+acceptance run; it reinforces that upload behavior and tail latency still
+need work. Standard remains the production default.
+
 ### Shared-dispatcher tuning follow-up (2026-12-27)
 
 The shared-dispatcher path was retested separately from worker-poller mode on
@@ -2238,3 +2258,588 @@ input ring after a worker turn, which is uncommon for this HTTP path. Therefore
 its low sample count is expected and must not be used as the performance gate.
 Use `read_ready_wait` (schedule-to-worker-start), worker channel residence,
 end-to-end request p95/p99, and upload p95/p99 for the acceptance decision.
+
+### Write-mutex and Dispatcher delay diagnostics (2026-12-28)
+
+`FRAMEWORK_EPOLL_LOCK_STATS=1` enables a focused diagnostic mode without
+turning on the broader `FRAMEWORK_EPOLL_STATS` counters. It records acquisition
+wait and critical-section hold time separately for `ready_queue`,
+`single_write`, `batch_write`, `dispatcher_drain`, and `dispatcher_carry`.
+It also records `writeReady` duration, total Dispatcher drain duration and
+write-batch size, plus the time from an `epoll_wait` batch return until each
+socket event is handled. Socket-event delay is split according to whether the
+wakefd event appeared earlier in the same returned batch. Set
+`FRAMEWORK_EPOLL_STATS=1` as well when `read_ready_wait`, `write_queue_wait`,
+and the existing epoll counters are needed.
+
+The focused diagnostics were collected with 4,096 idle connections, 64 client
+workers, 400,000 small requests, 500 buffered 64 KiB uploads, server/client
+GOMAXPROCS=2, and five process-isolated Standard/Reactor pairs. Lock timings
+below are from the five Reactor server runs:
+
+| Lock path | Average acquisition wait | p95 / p99 wait | Average hold |
+|---|---:|---:|---:|
+| Worker single-response submit | 85 ns | 64 / 64 ns | 55 ns |
+| Dispatcher pending-queue detach | 78 ns | 64 / 128 ns | 63 ns |
+
+The Worker path recorded 440,622 lock acquisitions per run. Dispatcher drain
+recorded about 103k–116k acquisitions. Occasional maximum waits reached the
+millisecond range, but the p95/p99 distributions remained at 64–128 ns. Lock
+wait/hold samples are recorded after unlocking so diagnostic atomics do not
+inflate the measured critical section. This is not evidence of sustained
+`writeMu` contention, and replacing the mutex is not justified by these
+measurements.
+
+The larger delays are downstream in the Dispatcher path:
+
+- A Dispatcher drain processed an average of roughly 3.8–4.3 queued writes per
+  invocation (maximum 64). Its average duration was 32–37 µs, with p95 about
+  65 µs and p99 about 131 µs.
+- A `writeReady` call averaged about 8–9 µs; its p95/p99 buckets were about
+  8/16 µs.
+- With the broader counters enabled, `write_queue_wait` p95 was about
+  262 µs and p99 262–524 µs, while `read_ready_wait` was about 65/262–524 µs.
+  These are queue-to-dispatch and schedule-to-worker measurements, not mutex
+  acquisition times.
+- Socket events handled after a wakefd event in the same epoll batch had a
+  median delay bucket of 33–66 µs and p95/p99 around 262 µs. Events handled
+  before the wakefd had a p95 around 32 µs, although rare late-in-batch events
+  raised their p99 bucket to roughly 1–2 ms. This is batch-local delay from
+  `epoll_wait` returning, not end-to-end request latency.
+
+The evidence shifts the next investigation away from `writeMu`: the Dispatcher
+currently drains response writes inline when it encounters the wakefd, before
+processing later socket events in the same epoll batch. The bounded write
+budget protects other turns, but the per-turn drain still adds measurable delay
+to socket events that follow the wakefd. The next candidate should therefore
+be an event-batch ordering/fairness change, validated against read throughput,
+write queue latency, and the existing small-request and upload acceptance
+gates. No queue replacement or production-default change is justified yet;
+Standard remains the production default.
+
+A follow-up experiment deferred the write drain until all socket events in the
+current epoll batch had been processed. This moved the after-wake socket-event
+delay p95 from about 262 µs to 65 µs, confirming that inline draining delays
+later events in the same batch. However, `write_queue_wait` remained at about
+262 µs p95 and rose to about 524 µs p99; the five uninstrumented paired runs
+also left small-request throughput about 5% below Standard and small-request
+p99 about 6.5% higher. Buffered-upload throughput was about 2.8% higher, but
+its p99 was about 4.8% higher. The simple defer-to-end change was therefore
+reverted: it shifts latency from reads to queued writes rather than improving
+both sides of the fairness requirement. The original event ordering remains
+in place while a bounded interleaving strategy is evaluated.
+
+
+### Worker-poller owner-local write queue bound (2026-12-28)
+
+The worker-poller write queue now has a hard primary capacity equal to its
+configured queue allocation. `queueWrite` still deduplicates per connection
+and coalesces eventfd notifications. If the bounded queue is full, it marks an
+overflow-scan request and leaves the connection's queued bit set; the owning
+poller collects those overflow entries from its own connection registry on
+the next wake. No write task is dropped or sent to the shared Dispatcher. The
+registry scan is an overflow-only recovery path, not the normal scheduling
+path. `TestWorkerPollerWriteQueueOverflowIsRecovered` verifies that both a
+queued task and an overflow task reach their socket peers with a queue limit
+of one.
+
+Validation: the focused poller tests passed 50 repetitions, the epoll package
+passed under `-race`, and `make check` passed (all tests, race tests, vet,
+build, and module verification).
+
+A fresh three-pair 4,096-idle-connection run used server/client GOMAXPROCS=2,
+server CPUs 0-1, client CPUs 2-3, two pollers, 64 concurrent clients, 400,000
+small requests, 500 connection-churn cycles, and 500 buffered 64 KiB uploads
+per client. Median results were:
+
+| Metric | Standard | Worker-poller | Delta |
+|---|---:|---:|---:|
+| Small-request throughput | 85,544 req/s | 72,061 req/s | -15.8% |
+| Small-request p95 | 1,917 us | 2,239 us | +16.8% |
+| Small-request p99 | 3,688 us | 3,599 us | -2.4% |
+| Buffered-upload throughput | 21,172 req/s | 23,729 req/s | +12.1% |
+| Buffered-upload p95 | 7,030 us | 6,222 us | -11.5% |
+| Buffered-upload p99 | 10,379 us | 8,352 us | -19.5% |
+
+The upload throughput samples varied substantially (18.9k–28.2k req/s for
+worker-poller), so this is not an acceptance result. Small-request throughput
+and p95 remain clearly behind Standard. Standard remains the production
+backend.
+
+A separate process-isolated CPU-profile pair produced a worker-poller upload
+sample at 17.9k req/s versus 26.2k req/s for Standard. In both CPU profiles,
+Linux syscall execution accounted for about 83% of sampled CPU. The Standard
+profile attributed about 48% cumulative CPU to `bufio.Writer.Flush` and
+`internal/poll.(*FD).Write`; the worker-poller profile attributed about 46%
+to `epoll.(*Conn).Write`, almost all of it inside `unix.Write`. The profiles
+therefore do not support a claim that the owner-local queue mutex or eventfd
+is the 64 KiB upload bottleneck. They point instead to socket write syscall
+cost and the amount/shape of data passed through the output path. A dedicated
+upload-only profile with syscall counts, short-write/EAGAIN counters, and
+buffer-copy measurements is still required before changing that path.
+
+### Worker-poller connection lifecycle ownership and isolated upload profile (2026-12-28)
+
+Worker-poller connections now use an owner-local lifecycle command queue in
+addition to the owner-local write queue. `Close`, read-deadline expiry, and
+write-deadline expiry are coalesced into atomic per-connection command bits.
+The primary command queue has a hard capacity; overflow requests a scan of the
+owning poller's connection registry, so lifecycle commands are not dropped or
+sent through the shared Dispatcher. Timer callbacks only publish commands;
+they no longer perform epoll deletion or close the socket. The poller validates
+that a deadline is still expired before applying it, preventing a stale timer
+callback from closing a connection after its deadline has been extended.
+
+For a live worker-poller connection, `Conn.Close` requests owner execution and
+returns; the owner performs epoll removal, descriptor close, waiter wakeup and
+close callback. If the poller has already stopped, the shutdown/error cleanup
+path closes the descriptor directly because no owner loop remains. Shutdown
+wakes each poller and waits for its owner-side connection cleanup before the
+poller exits.
+
+Regression coverage includes external Close on a live TCP connection, a real
+read-deadline timer firing through the owner, read-timeout application,
+stale write-timeout suppression, and command-queue overflow recovery. The
+focused owner lifecycle tests passed 50 repetitions. `make check` passed,
+including all package tests, race tests, vet, build, and module verification.
+
+`cmd/transportstress` adds `-upload-only`: it establishes and retains the
+configured idle-connection population, then runs only buffered uploads (no
+connection churn and no small-request phase). This isolates upload behavior
+while preserving the 4,096-idle-connection condition. A three-run paired test
+used 64 concurrent upload clients, 300 requests per client, and 64 KiB bodies.
+The median results were:
+
+| Metric | Standard | Worker-poller | Delta |
+|---|---:|---:|---:|
+| Upload throughput | 20,323 req/s | 19,850 req/s | -2.3% |
+| p50 | 2,519 us | 2,775 us | +10.2% |
+| p95 | 7,387 us | 7,376 us | -0.1% |
+| p99 | 10,586 us | 10,933 us | +3.3% |
+
+The isolated result does not show a material Worker-Poller upload advantage.
+Across the three Reactor runs, the server reported 199,480 socket reads and
+3,783,254,742 received bytes (including the three upload runs and connection
+warmups), 135 input-ring growths copying 585,728 bytes, and zero peek/take
+linearization copies. Thus ring growth and linearization are not a plausible
+primary cost for these buffered uploads. The profile still shows most sampled
+CPU in syscall entry: 84.6% for Worker-Poller and 75.3% for Standard. This
+profile alone cannot identify the exact syscall mix; syscall tracing tools
+were unavailable in the environment.
+
+After the owner-lifecycle changes, the full paired matrix was repeated three
+times at 4,096 idle connections, 64 concurrent clients, 400,000 small
+requests, 500 churn cycles, and 500 buffered 64 KiB uploads per client. Median
+results:
+
+| Metric | Standard | Worker-poller | Delta |
+|---|---:|---:|---:|
+| Small-request throughput | 71,674 req/s | 71,401 req/s | -0.4% |
+| Small-request p95 | 2,105 us | 2,074 us | -1.5% |
+| Small-request p99 | 3,278 us | 3,169 us | -3.3% |
+| Upload throughput | 18,228 req/s | 17,224 req/s | -5.5% |
+| Upload p95 | 8,095 us | 8,401 us | +3.8% |
+| Upload p99 | 10,758 us | 10,925 us | +1.6% |
+
+All requests completed without errors. The small-request results are close to
+Standard, but upload throughput remains lower. Worker-Poller therefore stays
+opt-in and Standard remains the default. The next performance investigation
+should compare syscall counts and size distributions against Standard, rather
+than changing ring buffers or queue sizes without evidence.
+
+### Syscall-level 64 KiB upload comparison (2026-12-28)
+
+The upload-only harness now has opt-in read-path diagnostics. Reactor reports
+actual `unix.Read` syscall return sizes, `EAGAIN`/`EINTR`, and short reads.
+Standard can wrap accepted connections when `FRAMEWORK_TRANSPORT_READ_STATS=1`
+and reports `net.Conn.Read` call sizes; these are Runtime Netpoll API calls,
+not guaranteed one-to-one kernel syscall counts. Normal benchmarks leave this
+instrumentation disabled. Both sides also support a CPU-profile window controlled by the upload
+client, so the profile starts immediately before the measured upload phase and
+stops immediately after it, excluding idle-connection setup and shutdown.
+
+A 4,096-idle-connection / 64-client / 500-upload-per-client profile window
+(32,000 requests, 64 KiB bodies) produced the following observations:
+
+- Standard: 89,100 `net.Conn.Read` calls, 2,101,482,007 bytes.
+- Worker-Poller: 90,471 actual `unix.Read` calls, 2,101,482,007 bytes.
+- Excluding 4,161 zero-byte close reads, this is about 2.65 Standard Read
+  calls and 2.70 Reactor read syscalls per upload. The count difference is
+  about 1.6%, not enough to explain a large CPU gap by itself.
+- Sampled cumulative read-path CPU was about 0.59 s for Standard
+  (`internal/poll.(*FD).Read`) and 0.52 s for Reactor (`readReadyWorkerOwned` /
+  `unix.Read`). Reactor's read path was not more expensive in this sample.
+- Sampled cumulative write-path CPU was about 0.30 s for Standard and 0.29 s
+  for Reactor, also broadly comparable.
+- Reactor spent about 0.30 s in `unix.EpollWait`; Standard spent about
+  0.10 s in the Go runtime's `runtime.netpoll` / `internal/runtime/syscall/linux.EpollWait`.
+  Reactor recorded 79,926 epoll wait calls for 95,661 events, an average batch
+  of only 1.20 events per wait.
+
+This changes the working diagnosis: the higher syscall CPU share is not
+primarily caused by undersized 64 KiB socket reads. The measurable gap is the
+poller wait path. `golang.org/x/sys/unix.EpollWait` uses `syscall.Syscall6`,
+which enters and exits the Go runtime syscall state on each wait. The Go
+runtime's own netpoll uses its internal Linux epoll wait path instead. The
+profile suggests this per-wait scheduler transition, multiplied by a high
+number of small epoll batches, is a more important cost than the read syscall
+itself. This is a profile-based diagnosis, not yet a validated optimization.
+
+The next experiment should target epoll-wait batching and wait-path overhead,
+while preserving scheduler safety. Replacing the blocking wait with a raw
+syscall is not an acceptable shortcut: it would prevent the Go scheduler from
+knowing that the poller goroutine is blocked. No such change has been made.
+Standard remains the default; no dependency was added.
+
+### Worker-Poller owner-only write boundary (2026-12-28)
+
+A connection-ownership audit found that `workerActive` describes a handler
+turn, not the identity of the goroutine calling `Conn.Write`. A helper goroutine
+could therefore observe `workerActive=true` and execute `unix.Write` outside
+the owning poller. The generic `Conn.Write` path now always queues output for a
+worker-poller connection. The HTTP response adapter has a separate explicit
+`WriteOwned` fast path, used only by its synchronous owner callback. This
+preserves the short-response direct-write optimization without allowing
+ordinary connection writers to bypass the owner-local queue.
+
+`TestWorkerPollerWriteNeverBypassesOwner` verifies that `Conn.Write` does not
+make the peer socket readable while a handler turn is active, and that the
+owner can drain the queued bytes. It also verifies the explicit owner callback
+fast path. The existing owner-command, timeout, close, write-queue and overflow
+regressions were repeated 20 times.
+
+A five-run paired comparison was then performed with server CPU affinity
+0-1, client affinity 2-3, `GOMAXPROCS=2` on both sides, 4,096 idle connections,
+64 concurrent clients, 500 churn cycles, 400,000 small requests, and 500
+buffered 64 KiB uploads per client. Worker-Poller used two pollers. Median
+results:
+
+| Metric | Standard | Worker-Poller | Delta |
+|---|---:|---:|---:|
+| Small-request throughput | 76,897 req/s | 76,975 req/s | +0.1% |
+| Small-request p95 | 2,152 us | 2,137 us | -0.7% |
+| Small-request p99 | 3,884 us | 3,479 us | -10.4% |
+| 64 KiB upload throughput | 18,807 req/s | 19,131 req/s | +1.7% |
+| Upload p95 | 7,959 us | 7,722 us | -3.0% |
+| Upload p99 | 10,663 us | 10,512 us | -1.4% |
+
+All requests completed without errors. This is a useful parity result, not a
+promotion decision: the upload gain is small, and the comparison covers one
+host configuration and one concurrency profile. It also differs from the
+previous three-run matrix, which measured Worker-Poller upload throughput 5.5%
+below Standard under the same nominal workload. Until that discrepancy is
+explained and the result is reproduced, no stable upload advantage is claimed.
+Standard remains the default.
+The raw per-run JSON files are retained under
+`/tmp/framework-owner-closure-acceptance/` in the Box environment.
+
+### Poller-count and owner/handler separation experiments (2026-12-28)
+
+The Standard-side `net.Conn.Read` instrumentation is now opt-in via
+`FRAMEWORK_TRANSPORT_READ_STATS=1`. Normal benchmarks no longer wrap Standard
+connections or add atomic counters to their read path. Any earlier Standard
+comparison captured while that wrapper was unconditional must be treated as
+instrumented and not used as a clean baseline.
+
+An isolated 64 KiB upload sweep (4,096 held idle connections, 64 upload
+clients, 500 uploads/client, GOMAXPROCS=2, server/client pinned to disjoint
+CPU pairs) compared one, two, four and eight worker pollers. The results were
+noisy; the five-run fair comparison of Standard against four pollers produced
+medians of 21,013 and 20,050 req/s respectively (Worker-Poller -4.6%). A
+separate five-run comparison against one poller produced medians of 18,607 and
+19,626 req/s, but paired run-to-run variance was large and the median paired
+gain was only about 2%. Neither result establishes a reliable win. Four and
+eight pollers did not consistently improve tail latency. Standard remains the
+default.
+
+A prototype that moved request handling off the owner poller into one
+per-poller worker queue was also tested. It preserved owner-local completion
+notifications and queued worker writes back to the poller, but the five-run
+median upload throughput fell to 19,394 req/s versus 21,872 req/s for the
+unmodified Standard baseline in that experiment. The prototype was removed;
+no asynchronous handler-dispatch code remains. This indicates that merely
+freeing the poller while keeping one handler worker per poller does not solve
+the throughput gap, and the added owner-completion wakeups are not free.
+
+The current evidence does not justify changing the default poller count or
+claiming a performance breakthrough. The next meaningful experiment needs to
+measure scheduler transition and wakeup cost separately from HTTP framing,
+using equivalent syscall/read instrumentation only when explicitly enabled,
+and should compare a poller that batches independent ready connections with
+Standard's shared Runtime Netpoll. Avoid `RawSyscall` or runtime-private
+linkname shortcuts: they are not safe substitutes for the scheduler-aware
+blocking path.
+
+### Runtime-Netpoll-inspired handler scheduling (2026-12-28)
+
+The Go runtime source was inspected before changing the handler path. Its
+Linux netpoll path returns ready goroutines directly to the runtime scheduler;
+it does not route every completed HTTP request through an application worker
+queue and a second eventfd handoff. The runtime scheduler integration is the
+important distinction, not simply the use of epoll.
+
+Two independent handler-separation prototypes were evaluated and removed:
+
+- A bounded shared handler queue with owner-local completion commands avoided
+  running handlers on pollers, but a full queue initially exposed a missing
+  cross-owner queue-capacity notification. After fixing that wakeup, 4,096
+  idle connections / 64 upload clients / 64 KiB bodies still measured a
+  three-run median of 15,449 req/s versus 20,886 req/s for Standard.
+- A connection-scoped goroutine awakened by the poller (first via a condition
+  variable, then via a buffered channel) also remained slower. The extra
+  poller-to-goroutine handoff and ring-buffer read path did not reproduce the
+  runtime's scheduler-integrated netpoll wakeup. These prototypes were fully
+  removed; the worker-poller path continues to execute each connection turn
+  on its owning poller. No per-connection handler goroutines or shared handler
+  queues remain.
+
+The HTTP framing path now detaches bytes from the input ring when readiness is
+checked and retains incomplete pipelined bytes across subsequent fragments.
+This avoids borrowing ring storage across a handler turn and avoids replacing
+an already detached partial frame when the next socket fragment arrives.
+Fragmented-request, keep-alive, pipelining, owner lifecycle and race tests pass.
+
+A final one-poller full-matrix smoke comparison used 4,096 idle connections,
+64 clients, 100,000 small requests, 200 churn cycles and 100 buffered 64 KiB
+uploads per client (GOMAXPROCS=2, disjoint server/client CPU pairs). One run
+reported:
+
+| Metric | Standard | Worker-Poller (1 poller) | Delta |
+|---|---:|---:|---:|
+| Small-request throughput | 66,311 req/s | 67,313 req/s | +1.5% |
+| Small-request p95 | 2,404 us | 2,274 us | -5.4% |
+| 64 KiB upload throughput | 19,494 req/s | 18,582 req/s | -4.7% |
+| Upload p95 | 7,384 us | 7,382 us | -0.0% |
+| Idle + workload heap delta | 45.7 MiB | 21.4 MiB | -53.2% |
+| Idle + workload RSS delta | 82.9 MiB | 23.8 MiB | -71.3% |
+
+This is a single smoke run, not a repeatable performance claim. It shows a
+memory advantage and small-request parity, but it does not meet the required
+criterion of consistently beating Standard across both request and upload
+workloads. Standard remains the default. No gnet dependency, runtime-private
+linkname, or raw-syscall scheduler bypass was introduced.
+
+### Keep incomplete HTTP frames in the owner read ring (2026-12-28)
+
+The worker-poller HTTP path no longer detaches socket input on every EPOLLET
+readiness edge. `readyEpollRequest` now peeks at the connection-owned ring while
+headers or bodies are incomplete, grows that ring in place once the known
+Content-Length is available, and calls `TakeBuffered` only after the complete
+frame is present. The next nonblocking read therefore appends directly after
+the bytes already received. Complete frames are still transferred to the
+serialized request handler, and incomplete pipelined frames are restored to the
+owner ring before yielding.
+
+This removes the repeated `TakeBuffered` -> append-to-`state.pending` copy for
+fragmented bodies. A before/after upload CPU-profile pair showed
+`runtime.memmove` at 15.4% of sampled CPU before the change; after the change it
+was absent from the top 35 nodes, while `readyEpollRequest` cumulative samples
+fell from 38.9% to 2.0%. These are diagnostic profiles, not the performance
+acceptance gate.
+
+Five independent process-isolated paired runs were then collected with 4,096
+idle connections, 64 concurrent clients, 400,000 small requests, 500 buffered
+64 KiB uploads per client, server/client GOMAXPROCS=2, server CPUs 0-1 and
+client CPUs 2-3. Diagnostics were disabled. Median paired deltas (Reactor
+versus Standard, pairing by run number) were:
+
+| Metric | Standard median | Worker-Poller median | Median paired delta |
+|---|---:|---:|---:|
+| Small-request throughput | 71,141 req/s | 87,962 req/s | +12.5% |
+| Small-request p95 | 2,274 us | 1,855 us | -10.6% |
+| Small-request p99 | 3,926 us | 3,324 us | -14.4% |
+| 64 KiB upload throughput | 20,283 req/s | 29,198 req/s | +31.4% |
+| Upload p95 | 7,107 us | 4,822 us | -27.3% |
+| Upload p99 | 9,150 us | 6,619 us | -29.8% |
+| Heap delta | 45.7 MiB | 21.4 MiB | -53.2% |
+| RSS delta | 82.8 MiB | 23.8 MiB | -71.3% |
+
+All five pairs completed with zero request or upload errors. The per-pair
+throughput ratios were 1.003–1.330 for small requests and 1.102–1.546 for
+uploads; the median paired gains are used above to avoid overstating the best
+samples. This is the first repeatable local result in this workstream that
+improves both workloads and their tail latency at the 4,096-connection target.
+
+The result is promising but does not justify changing the production backend
+default: the lower-connection validation below did not establish a consistent
+win. Standard remains the fallback/default until a stable mode-selection
+policy and CI gate are available. No gnet dependency or runtime-private
+scheduler hook was added.
+
+The same three-run matrix was also executed at 512 and 1,024 idle connections
+with identical client, upload and CPU-affinity settings. The 512-connection
+samples had high run-to-run variance and did not establish a consistent win;
+the unpaired medians were 84.5k versus 81.7k small requests/s and 24.0k versus
+22.3k uploads/s (Standard versus Reactor). At 1,024 connections, Reactor's
+unpaired medians were 3.2% lower for small-request throughput and 5.1% lower
+for uploads. Therefore the improvement is currently specific to the
+4,096-connection workload and must not be generalized to lower connection
+counts. Keep Standard as the default; a future mode-selection policy would
+need its own stable thresholds and full paired validation.
+
+### Socket-read batching and shared-epoll waiter experiments (2026-12-28)
+
+A matched 64 KiB upload diagnostic moved the investigation away from raw socket
+read count. For 6,400 uploads (about 420.7 MB), Worker-Poller performed 25,720
+socket reads versus 27,265 reads in Standard. The same Worker-Poller run made
+24,825 `epoll_wait` calls for 30,772 returned events (1.24 events/wait on
+average). This indicates that reducing read calls alone is not the missing
+step; readiness/wait granularity and scheduling remain the more interesting
+cost centers.
+
+Several targeted prototypes were measured and removed:
+
+- A lock-free input-ring/read path for the exclusive owner did not produce a
+  repeatable win over the existing locked path. It was removed rather than
+  retaining an extra ownership-specific API with an uncertain benefit.
+- A shared epoll fd with multiple concurrent `epoll_wait` waiters was explored
+  to reduce independent-poller overhead. The first implementation exposed
+  intermittent request timeouts under two waiters (5 failures in 20 repeated
+  keep-alive tests). The prototype was removed; independent per-poller epoll
+  ownership remains the supported path.
+- Dynamic `SO_RCVLOWAT` for incomplete Content-Length bodies was tested at
+  16/32/64 KiB. A 64 KiB threshold looked better in one 10-run, 100-upload
+  matrix, but a longer 1,000-upload-per-client comparison reduced the paired
+  median upload gain to about 0.9% (3/5 wins), with no consistent latency win.
+  The 16/32 KiB settings were worse. The option and its setsockopt calls were
+  removed; the default TCP receive low-water mark remains unchanged.
+- Routing every response writer call through `WriteOwned` bypassed the
+  existing response coalescing behavior and did not improve the measured path;
+  the buffered writer path remains unchanged.
+
+The 10-run full-matrix baseline (4,096 idle connections, 64 clients, 100,000
+small requests, 200 churn cycles and 100 buffered 64 KiB uploads per client)
+still shows substantial run-to-run variance. The paired median was +3.1% for
+uploads (6/10 wins), while small-request throughput was -6.3% (3/10 wins).
+This is not a stable overall win, so Standard remains the default. No shared
+waiter prototype, lock-free owner API, dynamic receive low-water option, gnet
+dependency, runtime-private linkname, or raw-syscall bypass remains in the
+implementation.
+
+### Runtime netpoll comparison and poller phase attribution (2026-12-28)
+
+The Linux runtime source (runtime/netpoll_epoll.go and runtime/netpoll.go)
+shows the important architectural distinction: the runtime owns one process-wide
+epoll descriptor, maps ready descriptors to pollDesc read/write waiters, builds
+a runnable gList with netpollready, and returns those goroutines to the
+scheduler. A blocked net.Conn.Read parks its goroutine with gopark; the runtime
+can run other ready goroutines while that connection waits. The custom
+worker-poller instead executes the complete read/parse/handler/write turn
+inline on the goroutine that called EpollWait.
+
+Opt-in FRAMEWORK_EPOLL_STATS=1 now emits an epoll-poller-attribution line for
+worker-poller mode. It separates aggregate poller wait time, event-loop
+processing, fd-to-connection lookup, connection turns, read readiness, HTTP
+readiness/framing, handler/response work, and owner release. These counters
+are diagnostics only; the normal benchmark path does not call time.Now for
+them.
+
+Five diagnostic runs used 4,096 idle connections, 64 clients, 100,000 small
+requests, 200 churn cycles, and 1,000 buffered 64 KiB uploads per client. The
+median aggregate timings were:
+
+| Phase | Aggregate time |
+|---|---:|
+| epoll_wait across poller goroutines | 15.38 s |
+| Event-loop batch processing | 5.15 s |
+| Connection turns within those batches | 4.83 s |
+| Socket-read phase | 2.16 s |
+| HTTP readiness/framing phase | 0.245 s |
+| Handler and response phase | 2.31 s |
+| fd-to-connection lookup | 17.8 ms |
+
+The wait duration is summed across poller goroutines and is not CPU time; it
+must not be added to event-loop time as if the phases were serial. Within
+event-loop processing, connection turns account for most of the time. Lookup
+is only about 0.35% of event-loop time. This rules out fd lookup and map access
+as the next optimization target. The meaningful costs are the socket read,
+HTTP/handler/response path, and the fact that each poller runs turns inline.
+
+A separate upload-only CPU profile (64,000 x 64 KiB uploads, 4,096 idle
+connections, GOMAXPROCS=2) gave these directional, single-run results:
+
+- Worker-Poller: 3.58 s wall time, 2.75 s CPU samples. unix.Read accounted
+  for 1.21 s cumulative, unix.Write 0.65 s, and unix.EpollWait 0.58 s.
+- Standard: 2.22 s wall time, 1.98 s CPU samples. syscall.Read accounted
+  for 0.87 s cumulative, bufio.Writer.Flush 0.41 s, and runtime.netpoll
+  0.40 s.
+
+This is evidence that raw socket I/O and its scheduling path deserve attention;
+it is not a paired performance result. The earlier apparent comparison of
+253,215 Reactor reads versus 180,033 Standard reads was invalid: Reactor
+counted raw unix.Read syscalls, while the Standard wrapper counted public
+net.Conn.Read calls. Those are different measurement layers and must not be
+used to claim a 40.6% syscall increase.
+
+Two further prototypes were removed after testing:
+
+- Collecting all events into a batch before running connection turns did not
+  reduce read-call counts or improve the 5-run upload result.
+- Multiple goroutines waiting on one shared epoll fd had intermittent
+  keep-alive timeouts with two or more waiters. The ownership handoff was not
+  sufficiently reliable, so shared multi-waiter epoll is not retained.
+- A public-API net.Conn runtime-netpoll driver passed repeated request tests,
+  but it retained roughly one parked goroutine per idle connection (about
+  4,100 goroutines for 4,096 idle sockets), violating the Reactor's idle
+  connection model. One 64,000-upload run measured 22,854 req/s, but retained
+  4,102 goroutines and added about 58.3 MiB RSS; this was not a paired
+  performance run. The prototype was removed as well.
+
+The practical conclusion is narrower and more useful: Go Runtime Netpoll's
+advantage is scheduler-integrated parking and wakeup, not a fundamentally
+cheaper epoll_wait syscall. Reproducing that scheduling behavior without
+retaining one goroutine per idle connection is the hard part. No runtime
+private APIs, linkname, raw-syscall scheduler bypass, shared-waiter prototype,
+or gnet dependency is used by the retained implementation. Standard remains
+the default transport.
+
+### Runtime-netpoll ownership handoff feasibility (2026-12-28)
+
+A standalone TCP experiment tested the proposed descriptor handoff without changing
+production transport code:
+
+1. Keep the accepted public `net.Conn` alive so the Go runtime retains its
+   `netFD`/netpoll registration.
+2. Duplicate its socket descriptor and register only the duplicate in a private
+   epoll instance.
+3. On an epoll readiness event, `EPOLL_CTL_DEL` the duplicate before reading
+   through the original public `net.Conn`.
+4. Let `io.ReadFull` wait for the rest of a deliberately fragmented two-byte
+   frame through Runtime Netpoll.
+5. Re-register the duplicate with `EPOLL_CTL_ADD` after the runtime read finishes.
+
+The experiment completed 10,000 delayed-read handoffs without a lost wakeup or
+concurrent consumption. A separate 50,000-iteration pipelined-input run also
+passed: bytes arriving while the duplicate was removed remained readable after
+`EPOLL_CTL_ADD`, including when the data was already queued before re-registration.
+This validates the basic same-socket/different-descriptor handoff on Linux; it does
+not yet validate HTTP parser state, close/deadline races, or multi-connection load.
+
+The measured `EPOLL_CTL_DEL` + `EPOLL_CTL_ADD` cost was approximately 2.8–4.6 us
+per handoff in these runs (roughly 1.4–2.3 us per operation). A synthetic
+fragmented-frame comparison used 3,000 two-byte frames, with the second byte sent
+80 us after the first:
+
+| GOMAXPROCS | Pure epoll median wall | Runtime handoff median wall | Handoff ctl time |
+|---:|---:|---:|---:|
+| 4 | 3.322 s | 3.294 s | 15.56 ms |
+| 2 | 3.305 s | 3.297 s | 10.77 ms |
+
+The wall-time differences are below 1% and within the noise expected from this
+single-connection, timer-paced synthetic workload. They do not demonstrate a
+throughput advantage for Runtime Netpoll. The handoff does replace a second
+`epoll_wait` with a parked Runtime read, but the runtime read still waits for the
+same network data; it is not inherently faster. The descriptor control calls add
+measurable work on every transition.
+
+Conclusion: the handoff mechanism is technically feasible, and the `epoll_ctl`
+cost is small compared with a long fragmented-body wait. However, there is no
+measured reason to hand off ordinary requests or complete frames. Any production
+prototype should be limited to connections whose request frame is known to be
+incomplete after the poller has drained the socket to `EAGAIN`. It must retain the
+original `net.Conn`, remove the duplicate from epoll before Runtime reads, and
+return the connection to its owner before protocol processing resumes. It must
+also prove bounded active-goroutine behavior, request-buffer ownership, pipelined
+input preservation, deadlines, EOF, and close/shutdown ordering under race tests.
+No production handoff path is enabled by this experiment; Standard remains the
+default transport.

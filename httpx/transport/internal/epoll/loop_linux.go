@@ -49,6 +49,52 @@ func recordAtomicMax(value *atomic.Uint64, candidate uint64) {
 	}
 }
 
+const (
+	writeMuReadyQueue = iota
+	writeMuSingleWrite
+	writeMuBatchWrite
+	writeMuDrain
+	writeMuCarry
+	writeMuKinds
+)
+
+var writeMuKindNames = [writeMuKinds]string{"ready_queue", "single_write", "batch_write", "dispatcher_drain", "dispatcher_carry"}
+
+type writeMuLockSample struct {
+	acquired time.Time
+	waitNs   uint64
+}
+
+// lockWriteMu records acquisition delay only when the dedicated diagnostic
+// switch is enabled. unlockWriteMu publishes measurements after releasing the
+// mutex so diagnostic atomics do not inflate the measured critical section.
+func (l *Loop) lockWriteMu(kind int) writeMuLockSample {
+	if !l.lockStatsEnabled {
+		l.writeMu.Lock()
+		return writeMuLockSample{}
+	}
+	started := time.Now()
+	l.writeMu.Lock()
+	acquired := time.Now()
+	return writeMuLockSample{acquired: acquired, waitNs: uint64(acquired.Sub(started))}
+}
+
+func (l *Loop) unlockWriteMu(kind int, sample writeMuLockSample) {
+	if !l.lockStatsEnabled || sample.acquired.IsZero() {
+		l.writeMu.Unlock()
+		return
+	}
+	held := uint64(time.Since(sample.acquired))
+	l.writeMu.Unlock()
+	l.writeMuWaitNs[kind].Add(sample.waitNs)
+	l.writeMuSamples[kind].Add(1)
+	recordAtomicMax(&l.writeMuWaitMaxNs[kind], sample.waitNs)
+	recordLatencyBucket(&l.writeMuWaitHistogram[kind], sample.waitNs)
+	l.writeMuHoldNs[kind].Add(held)
+	recordAtomicMax(&l.writeMuHoldMaxNs[kind], held)
+	recordLatencyBucket(&l.writeMuHoldHistogram[kind], held)
+}
+
 // ErrWouldBlock asks the scheduler to resume this connection on its next read event.
 var ErrWouldBlock = errors.New("epoll: more input required")
 
@@ -133,65 +179,119 @@ type Loop struct {
 	acceptWG                sync.WaitGroup
 	closeOnce               sync.Once
 	writeMu                 sync.Mutex
-	readyPending            []*Conn
-	readyBatch              []*Conn
-	writePending            []*Conn
-	writeBatch              []*Conn
-	wakePending             bool
-	serveError              error
-	waitCalls               atomic.Uint64
-	waitEvents              atomic.Uint64
-	emptyWaits              atomic.Uint64
-	maxBatch                atomic.Uint64
-	tasksScheduled          atomic.Uint64
-	coalescedEdges          atomic.Uint64
-	statsEnabled            bool
-	readCalls               atomic.Uint64
-	readBytes               atomic.Uint64
-	writeCalls              atomic.Uint64
-	writeBytes              atomic.Uint64
-	writeShort              atomic.Uint64
-	writeEAGAIN             atomic.Uint64
-	directWriteCalls        atomic.Uint64
-	directWriteShort        atomic.Uint64
-	directWriteEAGAIN       atomic.Uint64
-	epollCtlCalls           atomic.Uint64
-	epollWaitNs             atomic.Uint64
-	eventBatchNs            atomic.Uint64
-	scheduleNs              atomic.Uint64
-	workerQueueWaitNs       atomic.Uint64
-	workerRunNs             atomic.Uint64
-	workerTurns             atomic.Uint64
-	workerTiming            workerTimingStats
-	queueDirect             atomic.Uint64
-	queueOverflow           atomic.Uint64
-	wakeWrites              atomic.Uint64
-	eventfdWriteEAGAIN      atomic.Uint64
-	eventfdWriteErrors      atomic.Uint64
-	readyQueueEnqueues      atomic.Uint64
-	readyQueueDepthMax      atomic.Uint64
-	readyQueueWaitNs        atomic.Uint64
-	writeBatchDurationNs    atomic.Uint64
-	writeBatchDurationMaxNs atomic.Uint64
-	writeQueueDepthMax      atomic.Uint64
-	writeQueueEnqueues      atomic.Uint64
-	writeQueueCoalesced     atomic.Uint64
-	writeQueueBatches       atomic.Uint64
-	writeQueueBatchConns    atomic.Uint64
-	workerSubmitBatches     atomic.Uint64
-	workerSubmitBatchConns  atomic.Uint64
-	writeCopyBytes          atomic.Uint64
-	writeQueueWaitNs        atomic.Uint64
-	eventfdWriteCalls       atomic.Uint64
-	eventfdReadCalls        atomic.Uint64
-	shardWaitNs             [64]atomic.Uint64
-	shardWaitMaxNs          [64]atomic.Uint64
-	shardRunNs              [64]atomic.Uint64
-	shardRunMaxNs           [64]atomic.Uint64
-	shardTurns              [64]atomic.Uint64
-	shardQueueSum           [64]atomic.Uint64
-	shardQueueMax           [64]atomic.Uint64
-	shardQueueSamples       [64]atomic.Uint64
+	// lockStatsEnabled is an opt-in focused diagnostic independent of
+	// statsEnabled; it measures writeMu contention and Dispatcher batch delay.
+	lockStatsEnabled              bool
+	writeMuWaitNs                 [5]atomic.Uint64
+	writeMuHoldNs                 [5]atomic.Uint64
+	writeMuSamples                [5]atomic.Uint64
+	writeMuWaitMaxNs              [5]atomic.Uint64
+	writeMuHoldMaxNs              [5]atomic.Uint64
+	writeMuWaitHistogram          [5][workerLatencyBuckets]atomic.Uint64
+	writeMuHoldHistogram          [5][workerLatencyBuckets]atomic.Uint64
+	dispatchWriteNs               atomic.Uint64
+	dispatchWriteSamples          atomic.Uint64
+	dispatchWriteHistogram        [workerLatencyBuckets]atomic.Uint64
+	dispatcherDrainNs             atomic.Uint64
+	dispatcherDrainSamples        atomic.Uint64
+	dispatcherDrainHistogram      [workerLatencyBuckets]atomic.Uint64
+	dispatcherDrainWriteCount     atomic.Uint64
+	dispatcherDrainWriteMax       atomic.Uint64
+	dispatcherSocketDelayNs       atomic.Uint64
+	dispatcherSocketSamples       atomic.Uint64
+	dispatcherSocketHistogram     [workerLatencyBuckets]atomic.Uint64
+	dispatcherAfterWakeDelayNs    atomic.Uint64
+	dispatcherAfterWakeSamples    atomic.Uint64
+	dispatcherAfterWakeHistogram  [workerLatencyBuckets]atomic.Uint64
+	dispatcherBeforeWakeDelayNs   atomic.Uint64
+	dispatcherBeforeWakeSamples   atomic.Uint64
+	dispatcherBeforeWakeHistogram [workerLatencyBuckets]atomic.Uint64
+	readyPending                  []*Conn
+	readyBatch                    []*Conn
+	writePending                  []*Conn
+	writeBatch                    []*Conn
+	wakePending                   bool
+	serveError                    error
+	waitCalls                     atomic.Uint64
+	waitEvents                    atomic.Uint64
+	emptyWaits                    atomic.Uint64
+	maxBatch                      atomic.Uint64
+	tasksScheduled                atomic.Uint64
+	coalescedEdges                atomic.Uint64
+	statsEnabled                  bool
+	readCalls                     atomic.Uint64
+	readBytes                     atomic.Uint64
+	readEAGAIN                    atomic.Uint64
+	readEINTR                     atomic.Uint64
+	readShort                     atomic.Uint64
+	readSizeHistogram             [8]atomic.Uint64
+	readBufferGrowCalls           atomic.Uint64
+	readBufferGrowCopyBytes       atomic.Uint64
+	readBufferPeekCopyCalls       atomic.Uint64
+	readBufferPeekCopyBytes       atomic.Uint64
+	readBufferTakeCopyCalls       atomic.Uint64
+	readBufferTakeCopyBytes       atomic.Uint64
+	writeCalls                    atomic.Uint64
+	writeBytes                    atomic.Uint64
+	writeShort                    atomic.Uint64
+	writeEAGAIN                   atomic.Uint64
+	directWriteCalls              atomic.Uint64
+	directWriteShort              atomic.Uint64
+	directWriteEAGAIN             atomic.Uint64
+	epollCtlCalls                 atomic.Uint64
+	epollWaitNs                   atomic.Uint64
+	eventBatchNs                  atomic.Uint64
+	pollerWaitNs                  atomic.Uint64
+	pollerEventLoopNs             atomic.Uint64
+	pollerLookupNs                atomic.Uint64
+	pollerConnTurnNs              atomic.Uint64
+	pollerReadPhaseNs             atomic.Uint64
+	pollerReadyPhaseNs            atomic.Uint64
+	pollerHandlerPhaseNs          atomic.Uint64
+	pollerWritePhaseNs            atomic.Uint64
+	pollerReleasePhaseNs          atomic.Uint64
+	pollerSocketEvents            atomic.Uint64
+	pollerWakeEvents              atomic.Uint64
+	pollerStaleEvents             atomic.Uint64
+	pollerConnTurns               atomic.Uint64
+	pollerReadPhases              atomic.Uint64
+	pollerReadyPhases             atomic.Uint64
+	pollerHandlerPhases           atomic.Uint64
+	pollerWritePhases             atomic.Uint64
+	scheduleNs                    atomic.Uint64
+	workerQueueWaitNs             atomic.Uint64
+	workerRunNs                   atomic.Uint64
+	workerTurns                   atomic.Uint64
+	workerTiming                  workerTimingStats
+	queueDirect                   atomic.Uint64
+	queueOverflow                 atomic.Uint64
+	wakeWrites                    atomic.Uint64
+	eventfdWriteEAGAIN            atomic.Uint64
+	eventfdWriteErrors            atomic.Uint64
+	readyQueueEnqueues            atomic.Uint64
+	readyQueueDepthMax            atomic.Uint64
+	readyQueueWaitNs              atomic.Uint64
+	writeBatchDurationNs          atomic.Uint64
+	writeBatchDurationMaxNs       atomic.Uint64
+	writeQueueDepthMax            atomic.Uint64
+	writeQueueEnqueues            atomic.Uint64
+	writeQueueCoalesced           atomic.Uint64
+	writeQueueBatches             atomic.Uint64
+	writeQueueBatchConns          atomic.Uint64
+	workerSubmitBatches           atomic.Uint64
+	workerSubmitBatchConns        atomic.Uint64
+	writeCopyBytes                atomic.Uint64
+	writeQueueWaitNs              atomic.Uint64
+	eventfdWriteCalls             atomic.Uint64
+	eventfdReadCalls              atomic.Uint64
+	shardWaitNs                   [64]atomic.Uint64
+	shardWaitMaxNs                [64]atomic.Uint64
+	shardRunNs                    [64]atomic.Uint64
+	shardRunMaxNs                 [64]atomic.Uint64
+	shardTurns                    [64]atomic.Uint64
+	shardQueueSum                 [64]atomic.Uint64
+	shardQueueMax                 [64]atomic.Uint64
+	shardQueueSamples             [64]atomic.Uint64
 }
 
 // workerWriteBatch collects output notifications produced while a worker
@@ -257,6 +357,8 @@ type Conn struct {
 	clearWriteDeadlineAfterDrain bool
 	writeArmed                   bool
 	writeQueued                  atomic.Bool
+	ownerCommands                atomic.Uint32
+	ownerCommandQueued           atomic.Bool
 	writeQueuedAt                atomic.Int64
 	readyQueuedAt                atomic.Int64
 	registered                   bool
@@ -362,6 +464,7 @@ func newLoop(workers int, workerPollerMode bool) (*Loop, error) {
 		workerSubmitBatchSize:   configuredWorkerSubmitBatchSize(),
 		workerPollerMode:        workerPollerMode,
 		statsEnabled:            os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
+		lockStatsEnabled:        os.Getenv("FRAMEWORK_EPOLL_LOCK_STATS") == "1",
 		accepted:                make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
 		connsFast:    make([]atomic.Pointer[Conn], 1<<16),
 		readyPending: make([]*Conn, 0, workers*4), readyBatch: make([]*Conn, 0, workers*4),
@@ -506,12 +609,14 @@ func (l *Loop) dispatch() error {
 			return err
 		}
 		var batchStarted time.Time
-		if l.statsEnabled {
+		if l.statsEnabled || l.lockStatsEnabled {
 			batchStarted = time.Now()
 		}
+		wakeSeen := false
 		for i := 0; i < n; i++ {
 			fd := int(events[i].Fd)
 			if fd == l.wakefd {
+				wakeSeen = true
 				var counter [8]byte
 				for {
 					if _, err := unix.Read(l.wakefd, counter[:]); err != nil {
@@ -535,6 +640,21 @@ func (l *Loop) dispatch() error {
 			}
 			if conn == nil || conn.eventKey != uint32(events[i].Pad) {
 				continue
+			}
+			if l.lockStatsEnabled {
+				delay := uint64(time.Since(batchStarted))
+				l.dispatcherSocketDelayNs.Add(delay)
+				l.dispatcherSocketSamples.Add(1)
+				recordLatencyBucket(&l.dispatcherSocketHistogram, delay)
+				if wakeSeen {
+					l.dispatcherAfterWakeDelayNs.Add(delay)
+					l.dispatcherAfterWakeSamples.Add(1)
+					recordLatencyBucket(&l.dispatcherAfterWakeHistogram, delay)
+				} else {
+					l.dispatcherBeforeWakeDelayNs.Add(delay)
+					l.dispatcherBeforeWakeSamples.Add(1)
+					recordLatencyBucket(&l.dispatcherBeforeWakeHistogram, delay)
+				}
 			}
 			if l.workerOwnedIO {
 				if events[i].Events&unix.EPOLLRDHUP != 0 {
@@ -644,6 +764,43 @@ func (l *Loop) registerAccepted() {
 	}
 }
 
+// recordReadResult records the actual result size of one socket read syscall.
+// Buckets are <=1K, <=4K, <=8K, <=16K, <=32K, <=64K, >64K, and zero.
+func (l *Loop) recordReadResult(n, requested int, err error) {
+	if !l.statsEnabled {
+		return
+	}
+	if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+		l.readEAGAIN.Add(1)
+	}
+	if errors.Is(err, unix.EINTR) {
+		l.readEINTR.Add(1)
+	}
+	if n == 0 {
+		l.readSizeHistogram[7].Add(1)
+		return
+	}
+	if n < requested {
+		l.readShort.Add(1)
+	}
+	bucket := 6
+	switch {
+	case n <= 1<<10:
+		bucket = 0
+	case n <= 4<<10:
+		bucket = 1
+	case n <= 8<<10:
+		bucket = 2
+	case n <= 16<<10:
+		bucket = 3
+	case n <= 32<<10:
+		bucket = 4
+	case n <= 64<<10:
+		bucket = 5
+	}
+	l.readSizeHistogram[bucket].Add(1)
+}
+
 func (l *Loop) readReady(c *Conn) (bool, error) {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
@@ -661,6 +818,7 @@ func (l *Loop) readReady(c *Conn) (bool, error) {
 			l.readCalls.Add(1)
 		}
 		n, err := unix.Read(c.fd, free)
+		l.recordReadResult(n, len(free), err)
 		endTraceRegion(readRegion)
 		if n > 0 {
 			if l.statsEnabled {
@@ -714,11 +872,6 @@ func (l *Loop) readReady(c *Conn) (bool, error) {
 	}
 }
 
-// readReadyWorkerOwned consumes an edge-triggered connection while holding its
-// state lock once. A short read normally means the socket's queued bytes were
-// drained; when EPOLLRDHUP was reported, keep reading after a short read so a
-// queued FIN is observed before the edge is consumed. The worker remains the
-// exclusive I/O owner until it consumes pendingReady and releases scheduled.
 func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
@@ -735,6 +888,7 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 			l.readCalls.Add(1)
 		}
 		n, err := unix.Read(c.fd, free)
+		l.recordReadResult(n, len(free), err)
 		endTraceRegion(readRegion)
 		if n > 0 {
 			if l.statsEnabled {
@@ -792,87 +946,120 @@ func (l *Loop) recordEpollWait(n int) {
 }
 
 func (l *Loop) reportStats() {
-	if !l.statsEnabled {
+	if !l.statsEnabled && !l.lockStatsEnabled {
 		return
 	}
-	waits := l.waitCalls.Load()
-	events := l.waitEvents.Load()
-	average := float64(0)
-	if waits > 0 {
-		average = float64(events) / float64(waits)
-	}
-	pollerAssigned := make([]uint64, len(l.workerPollers))
-	for i, poller := range l.workerPollers {
-		pollerAssigned[i] = poller.assigned.Load()
-	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d write_batch_limit=%d worker_submit_batch_size=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d worker_submit_batches=%d worker_submit_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
-		l.workers, l.workers, l.writeBatchLimit, l.workerSubmitBatchSize, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
-		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
-		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.workerSubmitBatches.Load(), l.workerSubmitBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load(), l.eventfdWriteEAGAIN.Load(), l.eventfdWriteErrors.Load(), l.readyQueueEnqueues.Load(), l.readyQueueDepthMax.Load(), l.readyQueueWaitNs.Load(), l.writeQueueDepthMax.Load(), l.writeBatchDurationNs.Load(), l.writeBatchDurationMaxNs.Load())
-	scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
-	channelSamples := l.workerTiming.channelWaitSamples.Load()
-	handoffSamples := l.workerTiming.handoffSamples.Load()
-	depthSamples := l.workerTiming.queueDepthSamples.Load()
-	depthAverage := float64(0)
-	if depthSamples > 0 {
-		depthAverage = float64(l.workerTiming.queueDepthSum.Load()) / float64(depthSamples)
-	}
-	fmt.Fprintf(os.Stderr, "epoll-worker-timing schedule_to_enqueue_ns=%d schedule_to_enqueue_samples=%d schedule_to_enqueue_avg_us=%.3f channel_wait_ns=%d channel_wait_samples=%d channel_wait_avg_us=%.2f worker_handoff_ns=%d worker_handoff_samples=%d worker_handoff_avg_us=%.3f queue_depth_sum=%d queue_depth_samples=%d queue_depth_avg=%.2f queue_depth_max=%d\n",
-		l.workerTiming.scheduleToEnqueueNs.Load(), scheduleSamples, averageNanoseconds(l.workerTiming.scheduleToEnqueueNs.Load(), scheduleSamples)/1000,
-		l.workerTiming.channelWaitNs.Load(), channelSamples, averageNanoseconds(l.workerTiming.channelWaitNs.Load(), channelSamples)/1000,
-		l.workerTiming.handoffNs.Load(), handoffSamples, averageNanoseconds(l.workerTiming.handoffNs.Load(), handoffSamples)/1000,
-		l.workerTiming.queueDepthSum.Load(), depthSamples, depthAverage, l.workerTiming.queueDepthMax.Load())
-	reportLatencyHistogram("schedule_to_enqueue", &l.workerTiming.scheduleHistogram)
-	reportLatencyHistogram("read_ready_wait", &l.workerTiming.queueWaitHistogram)
-	reportLatencyHistogram("worker_run", &l.workerTiming.workerRunHistogram)
-	reportLatencyHistogram("write_queue_wait", &l.workerTiming.writeQueueHistogram)
-	reportLatencyHistogram("ready_queue_wait", &l.workerTiming.readyQueueHistogram)
-	reportLatencyHistogram("write_batch_duration", &l.workerTiming.writeBatchHistogram)
-	for id := 0; id < l.workers && id < len(l.workerTiming.tasksByID); id++ {
-		tasks := l.workerTiming.tasksByID[id].Load()
-		wait := l.workerTiming.waitByID[id].Load()
-		run := l.workerTiming.runNsByID[id].Load()
-		fmt.Fprintf(os.Stderr, "epoll-worker-id id=%d tasks=%d channel_wait_ns=%d channel_wait_avg_us=%.2f run_ns=%d run_avg_us=%.2f\n",
-			id, tasks, wait, averageNanoseconds(wait, tasks)/1000, run, averageNanoseconds(run, tasks)/1000)
-	}
-	if len(l.workerTiming.schedLatencyBase) > 0 {
-		buckets, counts := readSchedulerLatencyHistogram()
-		if len(counts) == len(l.workerTiming.schedLatencyBase) && len(buckets) == len(l.workerTiming.schedLatencyBuckets) {
-			var total uint64
-			for i, count := range counts {
-				if count < l.workerTiming.schedLatencyBase[i] {
-					continue
-				}
-				delta := count - l.workerTiming.schedLatencyBase[i]
-				if delta == 0 {
-					continue
-				}
-				total += delta
-				fmt.Fprintf(os.Stderr, "epoll-scheduler-latency lower_seconds=%g upper_seconds=%g count=%d\n", buckets[i], buckets[i+1], delta)
-			}
-			fmt.Fprintf(os.Stderr, "epoll-scheduler-latency-total samples=%d\n", total)
+	if l.statsEnabled {
+		waits := l.waitCalls.Load()
+		events := l.waitEvents.Load()
+		average := float64(0)
+		if waits > 0 {
+			average = float64(events) / float64(waits)
 		}
-	}
-	if l.workerOwnedIO && len(l.workerQueues) > 0 {
-		fmt.Fprint(os.Stderr, "epoll-worker-shards")
-		for shard := range l.workerQueues {
-			turns := l.shardTurns[shard].Load()
-			wait := l.shardWaitNs[shard].Load()
-			run := l.shardRunNs[shard].Load()
-			depthSum := l.shardQueueSum[shard].Load()
-			depthSamples := l.shardQueueSamples[shard].Load()
-			depthAverage := float64(0)
-			if depthSamples > 0 {
-				depthAverage = float64(depthSum) / float64(depthSamples)
-			}
-			avgWaitUs, avgRunUs := float64(0), float64(0)
-			if turns > 0 {
-				avgWaitUs = float64(wait) / float64(turns) / 1000
-				avgRunUs = float64(run) / float64(turns) / 1000
-			}
-			fmt.Fprintf(os.Stderr, " shard=%d turns=%d queue_wait_ns=%d queue_wait_avg_us=%.2f queue_wait_max_ns=%d worker_run_ns=%d worker_run_avg_us=%.2f worker_run_max_ns=%d queue_depth_avg=%.2f queue_depth_max=%d", shard, turns, wait, avgWaitUs, l.shardWaitMaxNs[shard].Load(), run, avgRunUs, l.shardRunMaxNs[shard].Load(), depthAverage, l.shardQueueMax[shard].Load())
+		pollerAssigned := make([]uint64, len(l.workerPollers))
+		for i, poller := range l.workerPollers {
+			pollerAssigned[i] = poller.assigned.Load()
 		}
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d write_batch_limit=%d worker_submit_batch_size=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d read_eagain=%d read_eintr=%d read_short=%d read_size_le_1k=%d read_size_le_4k=%d read_size_le_8k=%d read_size_le_16k=%d read_size_le_32k=%d read_size_le_64k=%d read_size_gt_64k=%d read_size_zero=%d read_buffer_grow_calls=%d read_buffer_grow_copy_bytes=%d read_buffer_peek_copy_calls=%d read_buffer_peek_copy_bytes=%d read_buffer_take_copy_calls=%d read_buffer_take_copy_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d worker_submit_batches=%d worker_submit_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
+			l.workers, l.workers, l.writeBatchLimit, l.workerSubmitBatchSize, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
+			l.readCalls.Load(), l.readBytes.Load(), l.readEAGAIN.Load(), l.readEINTR.Load(), l.readShort.Load(), l.readSizeHistogram[0].Load(), l.readSizeHistogram[1].Load(), l.readSizeHistogram[2].Load(), l.readSizeHistogram[3].Load(), l.readSizeHistogram[4].Load(), l.readSizeHistogram[5].Load(), l.readSizeHistogram[6].Load(), l.readSizeHistogram[7].Load(), l.readBufferGrowCalls.Load(), l.readBufferGrowCopyBytes.Load(), l.readBufferPeekCopyCalls.Load(), l.readBufferPeekCopyBytes.Load(), l.readBufferTakeCopyCalls.Load(), l.readBufferTakeCopyBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
+			l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.workerSubmitBatches.Load(), l.workerSubmitBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load(), l.eventfdWriteEAGAIN.Load(), l.eventfdWriteErrors.Load(), l.readyQueueEnqueues.Load(), l.readyQueueDepthMax.Load(), l.readyQueueWaitNs.Load(), l.writeQueueDepthMax.Load(), l.writeBatchDurationNs.Load(), l.writeBatchDurationMaxNs.Load())
+	}
+	if l.statsEnabled && l.workerPollerMode {
+		fmt.Fprintf(os.Stderr, "epoll-poller-attribution wait_ns=%d event_loop_ns=%d lookup_ns=%d conn_turn_ns=%d read_ns=%d read_phases=%d ready_ns=%d ready_phases=%d handler_ns=%d handler_phases=%d write_ns=%d write_phases=%d release_ns=%d socket_events=%d wake_events=%d stale_events=%d conn_turns=%d\n",
+			l.pollerWaitNs.Load(), l.pollerEventLoopNs.Load(), l.pollerLookupNs.Load(), l.pollerConnTurnNs.Load(), l.pollerReadPhaseNs.Load(), l.pollerReadPhases.Load(), l.pollerReadyPhaseNs.Load(), l.pollerReadyPhases.Load(), l.pollerHandlerPhaseNs.Load(), l.pollerHandlerPhases.Load(), l.pollerWritePhaseNs.Load(), l.pollerWritePhases.Load(), l.pollerReleasePhaseNs.Load(), l.pollerSocketEvents.Load(), l.pollerWakeEvents.Load(), l.pollerStaleEvents.Load(), l.pollerConnTurns.Load())
+	}
+	if l.lockStatsEnabled {
+		for kind, name := range writeMuKindNames {
+			samples := l.writeMuSamples[kind].Load()
+			wait := l.writeMuWaitNs[kind].Load()
+			held := l.writeMuHoldNs[kind].Load()
+			avgWait, avgHold := averageNanoseconds(wait, samples), averageNanoseconds(held, samples)
+			fmt.Fprintf(os.Stderr, "epoll-write-mutex kind=%s samples=%d wait_ns=%d wait_avg_ns=%.1f wait_max_ns=%d hold_ns=%d hold_avg_ns=%.1f hold_max_ns=%d\n", name, samples, wait, avgWait, l.writeMuWaitMaxNs[kind].Load(), held, avgHold, l.writeMuHoldMaxNs[kind].Load())
+			reportLatencyHistogram("write_mu_"+name+"_wait", &l.writeMuWaitHistogram[kind])
+			reportLatencyHistogram("write_mu_"+name+"_hold", &l.writeMuHoldHistogram[kind])
+		}
+		samples := l.dispatchWriteSamples.Load()
+		total := l.dispatchWriteNs.Load()
+		fmt.Fprintf(os.Stderr, "epoll-dispatch-write samples=%d total_ns=%d avg_ns=%.1f\n", samples, total, averageNanoseconds(total, samples))
+		reportLatencyHistogram("dispatch_write_duration", &l.dispatchWriteHistogram)
+		drainSamples := l.dispatcherDrainSamples.Load()
+		drainTotal := l.dispatcherDrainNs.Load()
+		fmt.Fprintf(os.Stderr, "epoll-dispatch-drain samples=%d total_ns=%d avg_ns=%.1f write_count=%d write_count_max=%d\n", drainSamples, drainTotal, averageNanoseconds(drainTotal, drainSamples), l.dispatcherDrainWriteCount.Load(), l.dispatcherDrainWriteMax.Load())
+		reportLatencyHistogram("dispatch_drain_duration", &l.dispatcherDrainHistogram)
+		socketSamples := l.dispatcherSocketSamples.Load()
+		socketTotal := l.dispatcherSocketDelayNs.Load()
+		fmt.Fprintf(os.Stderr, "epoll-dispatch-socket-event samples=%d total_delay_ns=%d avg_delay_ns=%.1f before_wake_samples=%d before_wake_avg_ns=%.1f after_wake_samples=%d after_wake_avg_ns=%.1f\n", socketSamples, socketTotal, averageNanoseconds(socketTotal, socketSamples), l.dispatcherBeforeWakeSamples.Load(), averageNanoseconds(l.dispatcherBeforeWakeDelayNs.Load(), l.dispatcherBeforeWakeSamples.Load()), l.dispatcherAfterWakeSamples.Load(), averageNanoseconds(l.dispatcherAfterWakeDelayNs.Load(), l.dispatcherAfterWakeSamples.Load()))
+		reportLatencyHistogram("dispatch_socket_event_delay", &l.dispatcherSocketHistogram)
+		reportLatencyHistogram("dispatch_socket_before_wake_delay", &l.dispatcherBeforeWakeHistogram)
+		reportLatencyHistogram("dispatch_socket_after_wake_delay", &l.dispatcherAfterWakeHistogram)
+	}
+	if l.statsEnabled {
+		scheduleSamples := l.workerTiming.scheduleToEnqueueSamples.Load()
+		channelSamples := l.workerTiming.channelWaitSamples.Load()
+		handoffSamples := l.workerTiming.handoffSamples.Load()
+		depthSamples := l.workerTiming.queueDepthSamples.Load()
+		depthAverage := float64(0)
+		if depthSamples > 0 {
+			depthAverage = float64(l.workerTiming.queueDepthSum.Load()) / float64(depthSamples)
+		}
+		fmt.Fprintf(os.Stderr, "epoll-worker-timing schedule_to_enqueue_ns=%d schedule_to_enqueue_samples=%d schedule_to_enqueue_avg_us=%.3f channel_wait_ns=%d channel_wait_samples=%d channel_wait_avg_us=%.2f worker_handoff_ns=%d worker_handoff_samples=%d worker_handoff_avg_us=%.3f queue_depth_sum=%d queue_depth_samples=%d queue_depth_avg=%.2f queue_depth_max=%d\n",
+			l.workerTiming.scheduleToEnqueueNs.Load(), scheduleSamples, averageNanoseconds(l.workerTiming.scheduleToEnqueueNs.Load(), scheduleSamples)/1000,
+			l.workerTiming.channelWaitNs.Load(), channelSamples, averageNanoseconds(l.workerTiming.channelWaitNs.Load(), channelSamples)/1000,
+			l.workerTiming.handoffNs.Load(), handoffSamples, averageNanoseconds(l.workerTiming.handoffNs.Load(), handoffSamples)/1000,
+			l.workerTiming.queueDepthSum.Load(), depthSamples, depthAverage, l.workerTiming.queueDepthMax.Load())
+		reportLatencyHistogram("schedule_to_enqueue", &l.workerTiming.scheduleHistogram)
+		reportLatencyHistogram("read_ready_wait", &l.workerTiming.queueWaitHistogram)
+		reportLatencyHistogram("worker_run", &l.workerTiming.workerRunHistogram)
+		reportLatencyHistogram("write_queue_wait", &l.workerTiming.writeQueueHistogram)
+		reportLatencyHistogram("ready_queue_wait", &l.workerTiming.readyQueueHistogram)
+		reportLatencyHistogram("write_batch_duration", &l.workerTiming.writeBatchHistogram)
+		for id := 0; id < l.workers && id < len(l.workerTiming.tasksByID); id++ {
+			tasks := l.workerTiming.tasksByID[id].Load()
+			wait := l.workerTiming.waitByID[id].Load()
+			run := l.workerTiming.runNsByID[id].Load()
+			fmt.Fprintf(os.Stderr, "epoll-worker-id id=%d tasks=%d channel_wait_ns=%d channel_wait_avg_us=%.2f run_ns=%d run_avg_us=%.2f\n",
+				id, tasks, wait, averageNanoseconds(wait, tasks)/1000, run, averageNanoseconds(run, tasks)/1000)
+		}
+		if len(l.workerTiming.schedLatencyBase) > 0 {
+			buckets, counts := readSchedulerLatencyHistogram()
+			if len(counts) == len(l.workerTiming.schedLatencyBase) && len(buckets) == len(l.workerTiming.schedLatencyBuckets) {
+				var total uint64
+				for i, count := range counts {
+					if count < l.workerTiming.schedLatencyBase[i] {
+						continue
+					}
+					delta := count - l.workerTiming.schedLatencyBase[i]
+					if delta == 0 {
+						continue
+					}
+					total += delta
+					fmt.Fprintf(os.Stderr, "epoll-scheduler-latency lower_seconds=%g upper_seconds=%g count=%d\n", buckets[i], buckets[i+1], delta)
+				}
+				fmt.Fprintf(os.Stderr, "epoll-scheduler-latency-total samples=%d\n", total)
+			}
+		}
+		if l.workerOwnedIO && len(l.workerQueues) > 0 {
+			fmt.Fprint(os.Stderr, "epoll-worker-shards")
+			for shard := range l.workerQueues {
+				turns := l.shardTurns[shard].Load()
+				wait := l.shardWaitNs[shard].Load()
+				run := l.shardRunNs[shard].Load()
+				depthSum := l.shardQueueSum[shard].Load()
+				depthSamples := l.shardQueueSamples[shard].Load()
+				depthAverage := float64(0)
+				if depthSamples > 0 {
+					depthAverage = float64(depthSum) / float64(depthSamples)
+				}
+				avgWaitUs, avgRunUs := float64(0), float64(0)
+				if turns > 0 {
+					avgWaitUs = float64(wait) / float64(turns) / 1000
+					avgRunUs = float64(run) / float64(turns) / 1000
+				}
+				fmt.Fprintf(os.Stderr, " shard=%d turns=%d queue_wait_ns=%d queue_wait_avg_us=%.2f queue_wait_max_ns=%d worker_run_ns=%d worker_run_avg_us=%.2f worker_run_max_ns=%d queue_depth_avg=%.2f queue_depth_max=%d", shard, turns, wait, avgWaitUs, l.shardWaitMaxNs[shard].Load(), run, avgRunUs, l.shardRunMaxNs[shard].Load(), depthAverage, l.shardQueueMax[shard].Load())
+			}
+			fmt.Fprintln(os.Stderr)
+		}
 	}
 }
 
@@ -1323,10 +1510,10 @@ func (l *Loop) processWorkerOwnedConn(c *Conn) {
 	l.processWorkerOwnedConnMode(c, false)
 }
 
-// processWorkerPollerConn is called only by the single goroutine owning a
-// workerPoller's epoll instance. No other goroutine can consume an event for
-// the same connection while this call is running, so it does not need the
-// scheduled/pendingReady handoff used by shared-dispatcher worker queues.
+// processWorkerPollerConn runs the complete nonblocking connection turn on
+// the goroutine that owns this poller's epoll instance. This avoids a per-event
+// dispatcher/worker handoff and keeps reads, protocol readiness, writes and
+// lifecycle transitions serialized by one owner.
 func (l *Loop) processWorkerPollerConn(c *Conn) {
 	l.processWorkerOwnedConnMode(c, true)
 }
@@ -1337,6 +1524,10 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 	}
 	c.workerActive.Store(true)
 	defer func() {
+		var started time.Time
+		if l.statsEnabled {
+			started = time.Now()
+		}
 		c.workerActive.Store(false)
 		c.mu.Lock()
 		pending := c.writeBytes > 0 && !c.writeArmed
@@ -1344,10 +1535,21 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 		if pending {
 			c.loop.queueWrite(c)
 		}
+		if l.statsEnabled {
+			l.pollerReleasePhaseNs.Add(uint64(time.Since(started)))
+		}
 	}()
-
 	for {
-		if err := l.readReadyWorkerOwned(c); err != nil {
+		var phase time.Time
+		if l.statsEnabled {
+			phase = time.Now()
+		}
+		err := l.readReadyWorkerOwned(c)
+		if l.statsEnabled {
+			l.pollerReadPhaseNs.Add(uint64(time.Since(phase)))
+			l.pollerReadPhases.Add(1)
+		}
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				c.markReadClosed()
 				c.setReadError(io.EOF)
@@ -1360,10 +1562,25 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 		if !c.closed.Load() {
 			ready := l.ready == nil
 			if l.ready != nil {
+				if l.statsEnabled {
+					phase = time.Now()
+				}
 				ready = l.ready(c)
+				if l.statsEnabled {
+					l.pollerReadyPhaseNs.Add(uint64(time.Since(phase)))
+					l.pollerReadyPhases.Add(1)
+				}
 			}
 			if ready {
-				if err := l.handler(c); err != nil && !errors.Is(err, ErrWouldBlock) {
+				if l.statsEnabled {
+					phase = time.Now()
+				}
+				handlerErr := l.handler(c)
+				if l.statsEnabled {
+					l.pollerHandlerPhaseNs.Add(uint64(time.Since(phase)))
+					l.pollerHandlerPhases.Add(1)
+				}
+				if handlerErr != nil && !errors.Is(handlerErr, ErrWouldBlock) {
 					_ = c.Close()
 					return
 				}
@@ -1373,7 +1590,15 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 			}
 		}
 		if !c.closed.Load() && c.writePending.Load() {
-			if err := c.writeReady(); err != nil {
+			if l.statsEnabled {
+				phase = time.Now()
+			}
+			writeErr := c.writeReady()
+			if l.statsEnabled {
+				l.pollerWritePhaseNs.Add(uint64(time.Since(phase)))
+				l.pollerWritePhases.Add(1)
+			}
+			if writeErr != nil {
 				_ = c.Close()
 				return
 			}
@@ -1384,10 +1609,6 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 		if singlePoller {
 			return
 		}
-
-		// EPOLLET can deliver another edge while the worker is in the handler.
-		// Consume it before releasing ownership. Clear scheduled before the
-		// second check so a racing edge is either consumed here or queued anew.
 		if c.pendingReady.Swap(false) {
 			continue
 		}
@@ -1515,6 +1736,7 @@ func (c *Conn) hasBufferedInput() bool {
 }
 
 // Read implements io.Reader over the connection-owned input buffer.
+
 func (c *Conn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -1544,13 +1766,25 @@ func (c *Conn) Read(p []byte) (int, error) {
 func (c *Conn) PeekBuffered() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.input.peek()
+	oldData, size := c.input.data, c.input.size
+	out := c.input.peek()
+	if c.loop.statsEnabled && len(oldData) != 0 && &oldData[0] != &c.input.data[0] {
+		c.loop.readBufferPeekCopyCalls.Add(1)
+		c.loop.readBufferPeekCopyBytes.Add(uint64(size))
+	}
+	return out
 }
 
 func (c *Conn) TakeBuffered() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	wrapped := c.input.size > 0 && c.input.read+c.input.size > len(c.input.data)
+	size := c.input.size
 	out := c.input.take()
+	if wrapped && c.loop.statsEnabled {
+		c.loop.readBufferTakeCopyCalls.Add(1)
+		c.loop.readBufferTakeCopyBytes.Add(uint64(size))
+	}
 	if len(c.input.data) == 0 && cap(c.spare) > 0 {
 		c.input = newByteRing(c.spare)
 		c.spare = nil
@@ -1572,8 +1806,51 @@ func (c *Conn) GrowInput(required int) {
 		return
 	}
 	c.mu.Lock()
+	oldCapacity, copied := cap(c.input.data), c.input.size
 	c.input.growTo(required)
+	if c.loop.statsEnabled && cap(c.input.data) > oldCapacity {
+		c.loop.readBufferGrowCalls.Add(1)
+		c.loop.readBufferGrowCopyBytes.Add(uint64(copied))
+	}
 	c.mu.Unlock()
+}
+
+// RestoreBufferedInput transfers an incomplete request buffer back to the
+// connection's read ring. The next EPOLLET read appends directly after the
+// existing bytes, avoiding a copy into state.pending on every body fragment.
+// If the current buffer cannot hold the known frame, it is grown once here.
+func (c *Conn) RestoreBufferedInput(buf []byte, required int) bool {
+	if len(buf) == 0 {
+		return true
+	}
+	if required < len(buf) {
+		required = len(buf)
+	}
+	c.mu.Lock()
+	if c.closed.Load() || c.input.size != 0 {
+		c.mu.Unlock()
+		return false
+	}
+	oldInput, oldSpare := c.input.data, c.spare
+	storage := buf
+	if cap(storage) < required {
+		storage = acquireByteRingStorage(required)
+		copy(storage, buf)
+		releaseByteRingStorage(buf)
+		if c.loop.statsEnabled {
+			c.loop.readBufferGrowCalls.Add(1)
+			c.loop.readBufferGrowCopyBytes.Add(uint64(len(buf)))
+		}
+	}
+	if len(storage) != cap(storage) {
+		storage = storage[:cap(storage)]
+	}
+	c.input = byteRing{data: storage, write: len(buf) % len(storage), size: len(buf)}
+	c.spare = nil
+	c.mu.Unlock()
+	releaseByteRingStorage(oldInput)
+	releaseByteRingStorage(oldSpare)
+	return true
 }
 
 // ReuseInputBuffer transfers an empty request-frame buffer back to the
@@ -1662,6 +1939,17 @@ func (c *Conn) appendBuffered(dst []byte) []byte {
 // Write sends directly when called by the current worker owner, otherwise it
 // copies p into a bounded output queue drained by the owning event loop.
 func (c *Conn) Write(p []byte) (int, error) {
+	return c.write(p, false)
+}
+
+// WriteOwned is the synchronous fast path for the HTTP adapter while it is
+// executing inside the owning poller's handler callback. General callers must
+// use Write, which always returns socket output to the owner queue.
+func (c *Conn) WriteOwned(p []byte) (int, error) {
+	return c.write(p, true)
+}
+
+func (c *Conn) write(p []byte, ownerCallback bool) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -1681,10 +1969,12 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if total > maxQueuedWriteBytes-c.writeBytes {
 		return 0, errors.New("epoll: output queue limit exceeded")
 	}
-	// In worker-owned mode the current worker is the sole socket-I/O owner.
-	// Try the response directly before allocating/copying it into the async
-	// queue. Only the unsent suffix is queued when the socket applies backpressure.
-	if (c.loop.workerOwnedIO || c.workerDirectWrite.Load()) && c.workerActive.Load() && c.writeBytes == 0 &&
+	// Direct socket writes are restricted to the current serialized owner
+	// callback. In poller mode ordinary Conn.Write calls may come from helper
+	// goroutines, so only the HTTP adapter's explicit WriteOwned path can use
+	// this fast path.
+	directOwner := c.workerActive.Load() && ((c.poller == nil && (c.loop.workerOwnedIO || c.workerDirectWrite.Load())) || (c.poller != nil && ownerCallback))
+	if directOwner && c.writeBytes == 0 &&
 		len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 {
 		for {
 			writeRegion := startTraceRegion("epoll.output.direct-write")
@@ -1748,8 +2038,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 	c.writeBytes += total
 	c.writePending.Store(true)
 	c.armWriteTimerLocked()
-	// Worker-owned I/O drains this queue before releasing the connection.
-	// The legacy mode uses the coalesced dispatcher wakeup path.
+	// Worker-poller handlers may write directly while holding the serialized
+	// connection turn. Any deferred suffix is returned to the poller when the
+	// handler yields; helper goroutines use the normal owner-local queue.
 	if !c.loop.workerOwnedIO || !c.workerActive.Load() {
 		c.loop.queueWrite(c)
 	}
@@ -1828,7 +2119,11 @@ func (c *Conn) armWriteTimerLocked() {
 	}
 	delay := time.Until(c.writeDeadline)
 	if delay <= 0 {
-		go c.Close()
+		if c.poller != nil {
+			c.requestOwnerCommand(ownerCommandWriteTimeout)
+		} else {
+			go c.Close()
+		}
 		return
 	}
 	if c.writeTimer == nil {
@@ -1837,7 +2132,11 @@ func (c *Conn) armWriteTimerLocked() {
 			expired := c.writeBytes > 0 && !c.writeDeadline.IsZero() && !time.Now().Before(c.writeDeadline)
 			c.mu.Unlock()
 			if expired {
-				_ = c.Close()
+				if c.poller != nil {
+					c.requestOwnerCommand(ownerCommandWriteTimeout)
+				} else {
+					_ = c.Close()
+				}
 			}
 		})
 	} else {
@@ -2017,14 +2316,14 @@ func (l *Loop) queueReady(c *Conn) {
 		c.readyQueuedAt.Store(time.Now().UnixNano())
 		l.readyQueueEnqueues.Add(1)
 	}
-	l.writeMu.Lock()
+	lockAt := l.lockWriteMu(writeMuReadyQueue)
 	l.readyPending = append(l.readyPending, c)
 	if l.statsEnabled {
 		recordAtomicMax(&l.readyQueueDepthMax, uint64(len(l.readyPending)))
 	}
 	signal := !l.wakePending
 	l.wakePending = true
-	l.writeMu.Unlock()
+	l.unlockWriteMu(writeMuReadyQueue, lockAt)
 	if signal {
 		l.wakeDispatcher()
 	}
@@ -2035,6 +2334,12 @@ func (l *Loop) queueReady(c *Conn) {
 // that returned EAGAIN and therefore need kernel-driven retry notification.
 func (l *Loop) queueWrite(c *Conn) {
 	if c == nil || c.closed.Load() {
+		return
+	}
+	// A worker-poller connection must return deferred writes to its owning
+	// event loop. The shared Dispatcher is not running in this mode.
+	if c.poller != nil {
+		c.poller.queueWrite(c)
 		return
 	}
 	if !c.writeQueued.CompareAndSwap(false, true) {
@@ -2054,14 +2359,14 @@ func (l *Loop) queueWrite(c *Conn) {
 }
 
 func (l *Loop) enqueueWrite(c *Conn) {
-	l.writeMu.Lock()
+	lockAt := l.lockWriteMu(writeMuSingleWrite)
 	l.writePending = append(l.writePending, c)
 	if l.statsEnabled {
 		recordAtomicMax(&l.writeQueueDepthMax, uint64(len(l.writePending)))
 	}
 	signal := !l.wakePending
 	l.wakePending = true
-	l.writeMu.Unlock()
+	l.unlockWriteMu(writeMuSingleWrite, lockAt)
 	if signal {
 		l.wakeDispatcher()
 	}
@@ -2077,14 +2382,14 @@ func (l *Loop) queueWriteBatch(conns []*Conn) {
 		l.enqueueWrite(conns[0])
 		return
 	}
-	l.writeMu.Lock()
+	lockAt := l.lockWriteMu(writeMuBatchWrite)
 	l.writePending = append(l.writePending, conns...)
 	if l.statsEnabled {
 		recordAtomicMax(&l.writeQueueDepthMax, uint64(len(l.writePending)))
 	}
 	signal := !l.wakePending
 	l.wakePending = true
-	l.writeMu.Unlock()
+	l.unlockWriteMu(writeMuBatchWrite, lockAt)
 	if signal {
 		l.wakeDispatcher()
 	}
@@ -2140,10 +2445,14 @@ func (l *Loop) dispatchReady(c *Conn) {
 }
 
 func (l *Loop) drainPendingTasks() {
+	var drainStarted time.Time
+	if l.lockStatsEnabled {
+		drainStarted = time.Now()
+	}
 	// Swap the pending slices with the previous batch buffers instead of
 	// copying every queued connection into a second slice. Producers append to
 	// the now-detached pending buffers while the dispatcher drains this batch.
-	l.writeMu.Lock()
+	lockAt := l.lockWriteMu(writeMuDrain)
 	readyBatch := l.readyPending
 	l.readyPending = l.readyBatch[:0]
 	l.readyBatch = readyBatch
@@ -2151,7 +2460,7 @@ func (l *Loop) drainPendingTasks() {
 	l.writePending = l.writeBatch[:0]
 	l.writeBatch = writeBatch
 	l.wakePending = false
-	l.writeMu.Unlock()
+	l.unlockWriteMu(writeMuDrain, lockAt)
 
 	// Protocol work gets first access to each dispatcher turn. A large burst
 	// of completed responses must not keep newly readable requests waiting
@@ -2173,6 +2482,10 @@ func (l *Loop) drainPendingTasks() {
 		writeBatchStarted = time.Now()
 	}
 	writeCount := len(writeBatch)
+	if l.lockStatsEnabled {
+		l.dispatcherDrainWriteCount.Add(uint64(writeCount))
+		recordAtomicMax(&l.dispatcherDrainWriteMax, uint64(writeCount))
+	}
 	if writeCount > l.writeBatchLimit {
 		writeCount = l.writeBatchLimit
 	}
@@ -2200,7 +2513,17 @@ func (l *Loop) drainPendingTasks() {
 			l.schedule(c)
 			continue
 		}
-		if err := c.writeReady(); err != nil {
+		if l.lockStatsEnabled {
+			started := time.Now()
+			err := c.writeReady()
+			duration := uint64(time.Since(started))
+			l.dispatchWriteNs.Add(duration)
+			l.dispatchWriteSamples.Add(1)
+			recordLatencyBucket(&l.dispatchWriteHistogram, duration)
+			if err != nil {
+				_ = c.Close()
+			}
+		} else if err := c.writeReady(); err != nil {
 			_ = c.Close()
 		}
 	}
@@ -2214,14 +2537,14 @@ func (l *Loop) drainPendingTasks() {
 		recordLatencyBucket(&l.workerTiming.writeBatchHistogram, duration)
 	}
 	if writeCount < len(writeBatch) {
-		l.writeMu.Lock()
+		lockAt := l.lockWriteMu(writeMuCarry)
 		pending := make([]*Conn, 0, len(writeBatch)-writeCount+len(l.writePending))
 		pending = append(pending, writeBatch[writeCount:]...)
 		pending = append(pending, l.writePending...)
 		l.writePending = pending
 		signal := !l.wakePending
 		l.wakePending = true
-		l.writeMu.Unlock()
+		l.unlockWriteMu(writeMuCarry, lockAt)
 		if signal {
 			l.wakeDispatcher()
 		}
@@ -2240,6 +2563,12 @@ func (l *Loop) drainPendingTasks() {
 	// slices under writeMu, so resetting these detached buffers needs no lock.
 	l.readyBatch = readyBatch[:0]
 	l.writeBatch = writeBatch[:0]
+	if l.lockStatsEnabled {
+		duration := uint64(time.Since(drainStarted))
+		l.dispatcherDrainNs.Add(duration)
+		l.dispatcherDrainSamples.Add(1)
+		recordLatencyBucket(&l.dispatcherDrainHistogram, duration)
+	}
 }
 
 func (c *Conn) closePendingOutput() bool {
@@ -2294,9 +2623,8 @@ func (c *Conn) SetDeadline(t time.Time) error {
 }
 
 // SetReadDeadline is owned by the native loop rather than the Go runtime
-// poller. Accepted sockets are read exclusively through epoll, so registering
-// a second runtime-poller deadline for every RequestCtx would add needless
-// poller bookkeeping and split deadline ownership across two event loops.
+// poller. In worker-poller mode the timer callback only publishes an owner
+// command; the poller applies the timeout and closes the descriptor itself.
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	if c.closed.Load() {
@@ -2310,17 +2638,17 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 		c.readTimer = nil
 	}
 	expired := !t.IsZero() && !time.Now().Before(t)
-	if expired {
+	if expired && c.poller == nil {
 		if c.readErr == nil {
 			c.readErr = os.ErrDeadlineExceeded
 		}
 		c.cond.Broadcast()
-	} else if !t.IsZero() {
+	} else if !t.IsZero() && !expired {
 		delay := time.Until(t)
 		c.readTimer = time.AfterFunc(delay, func() {
 			c.mu.Lock()
 			expired := !c.closed.Load() && !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline)
-			if expired {
+			if expired && c.poller == nil {
 				if c.readErr == nil {
 					c.readErr = os.ErrDeadlineExceeded
 				}
@@ -2328,12 +2656,18 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 			}
 			c.mu.Unlock()
 			if expired {
-				_ = c.Close()
+				if c.poller != nil {
+					c.requestOwnerCommand(ownerCommandReadTimeout)
+				} else {
+					_ = c.Close()
+				}
 			}
 		})
 	}
 	c.mu.Unlock()
-	if expired {
+	if expired && c.poller != nil {
+		c.requestOwnerCommand(ownerCommandReadTimeout)
+	} else if expired {
 		_ = c.Close()
 	}
 	return nil
@@ -2364,8 +2698,19 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// Close unregisters the descriptor and wakes any worker blocked in Read.
+// Close requests descriptor teardown. In worker-poller mode the request is
+// executed by the owning poller; other modes retain synchronous teardown.
 func (c *Conn) Close() error {
+	if c.poller != nil && c.poller.running.Load() {
+		c.requestOwnerCommand(ownerCommandClose)
+		return nil
+	}
+	return c.closeNow()
+}
+
+// closeNow performs descriptor teardown. In worker-poller mode it is called
+// by the owning poller command loop; shutdown may use it after the loop stops.
+func (c *Conn) closeNow() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}

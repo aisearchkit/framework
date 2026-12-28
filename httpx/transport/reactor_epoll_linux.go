@@ -62,7 +62,7 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	err = loop.ServeWithHandlers(listener, func(c *epoll.Conn) error {
 		return r.serveEpollAccept(server, epollReactorConn{Conn: c})
 	}, func(c *epoll.Conn) bool {
-		return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
+		return r.readyEpollRequest(server, maxBody, epollReactorConn{Conn: c})
 	}, func(c *epoll.Conn) error {
 		requestErr := r.serveEpollRequest(server, maxBody, epollReactorConn{Conn: c})
 		if errors.Is(requestErr, errReactorWouldBlock) {
@@ -110,16 +110,23 @@ func (r *Reactor) serveEpollAccept(server *fasthttp.Server, conn reactorEventCon
 		state.armTimeout(conn, server.ReadTimeout, timeoutRead)
 	}
 	conn.SetContext(state)
-	conn.SetCloseCallback(func() { state.stopTimeout(); r.releaseConnection(state) })
+	conn.SetCloseCallback(func() {
+		state.stopTimeout()
+		if pending := state.takeHeaderContext(); pending != nil {
+			r.releaseRequestContext(server, pending)
+		}
+		r.releaseConnection(state)
+	})
 	return nil
 }
 
 var errReactorWouldBlock = errors.New("transport: request needs more input")
 
-// readyEpollRequest runs on the epoll dispatcher. It owns incremental HTTP
-// framing and retains incomplete bytes on connection state; workers are only
-// scheduled after a complete request frame is available.
-func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
+// readyEpollRequest peeks at the owner ring while a frame is incomplete and
+// detaches bytes only after the complete request is available. The same ring
+// storage therefore receives every fragment without per-event accumulation
+// copies.
+func (r *Reactor) readyEpollRequest(server *fasthttp.Server, maxBody int, conn reactorEventConn) bool {
 	phase := startTraceRegion("reactor.dispatcher.frame-readiness")
 	defer endTraceRegion(phase)
 	state, _ := conn.Context().(*reactorConnState)
@@ -128,8 +135,15 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	}
 	state.readyFrame = 0
 	state.readyHeaderEnd = -1
-	state.pending = conn.PeekBuffered()
-	if len(state.pending) == 0 {
+	// Keep incomplete request bytes in the socket ring. Peek is zero-copy;
+	// TakeBuffered is reserved for a complete frame, so fragmented bodies are
+	// appended by the next read syscall into the same backing allocation.
+	buffered := conn.PeekBuffered()
+	data := buffered
+	if len(state.pending) > 0 {
+		data = append(state.pending, buffered...)
+	}
+	if len(data) == 0 {
 		return false
 	}
 	var frame, headerEnd int
@@ -137,23 +151,44 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	var frameErr error
 	if state.expectedFrame > 0 {
 		frame, headerEnd = state.expectedFrame, state.expectedHeaderEnd
-		complete = len(state.pending) >= frame
+		complete = len(data) >= frame
 	} else {
-		frame, complete, headerEnd, frameErr = requestFrameLength(state.pending, maxBody)
-		if frameErr == nil && frame > 0 && headerEnd >= 0 {
-			state.expectedFrame = frame
-			state.expectedHeaderEnd = headerEnd
+		headerEnd = bytes.Index(data, []byte("\r\n\r\n"))
+		if headerEnd < 0 {
+			if len(data) > nativeMaxHeaderBytes {
+				frameErr = &requestLimitError{fasthttp.StatusRequestHeaderFieldsTooLarge, "Request Header Fields Too Large"}
+			} else {
+				return false
+			}
+		} else if headerEnd+4 > nativeMaxHeaderBytes {
+			frameErr = &requestLimitError{fasthttp.StatusRequestHeaderFieldsTooLarge, "Request Header Fields Too Large"}
+		} else {
+			// Parse the HTTP header once with fasthttp. Retain the parsed header
+			// while the body arrives, then hand the complete frame to the worker.
+			ctx := r.acquireRequestContext(server, conn)
+			state.input.Reset(data[:headerEnd+4])
+			headerReader := acquireNativeReader(&state.input)
+			headerErr := ctx.Request.Header.Read(headerReader)
+			releaseNativeReader(headerReader)
+			state.input.Reset(nil)
+			if headerErr != nil {
+				r.releaseRequestContext(server, ctx)
+				_ = writeBadRequest(conn)
+				return false
+			}
+			frame, complete, headerEnd, frameErr = requestFrameLengthFromHeader(data, maxBody, headerEnd, &ctx.Request.Header)
+			if frameErr == nil {
+				state.storeHeaderContext(ctx)
+				state.expectedFrame = frame
+				state.expectedHeaderEnd = headerEnd
+			} else {
+				r.releaseRequestContext(server, ctx)
+			}
 		}
 	}
 	if headerEnd >= 0 {
 		state.headerEnd = headerEnd
 		state.headerScan = headerEnd + 4
-	}
-	if frame > 0 && headerEnd >= 0 && frame <= 1<<20 && frame > len(state.pending) && len(state.pending) > headerEnd+4 {
-		if grower, ok := conn.(interface{ GrowInput(int) }); ok {
-			grower.GrowInput(frame)
-			state.pending = conn.PeekBuffered()
-		}
 	}
 	if frameErr != nil {
 		status, message := fasthttp.StatusBadRequest, "Bad Request"
@@ -163,6 +198,17 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 		}
 		_ = writeHTTPError(conn, status, message)
 		return false
+	}
+	if !complete && frame > len(data) && frame <= 1<<20 {
+		// Reserve a known Content-Length frame in the live ring. The next
+		// EPOLLET read appends directly to this storage instead of copying each
+		// fragment from a detached buffer into state.pending.
+		if grower, ok := conn.(interface{ GrowInput(int) }); ok {
+			grower.GrowInput(frame)
+			if len(state.pending) == 0 {
+				data = conn.PeekBuffered()
+			}
+		}
 	}
 	if trace.IsEnabled() && headerEnd >= 0 && state.traceTask == nil {
 		state.traceCtx, state.traceTask = trace.NewTask(context.Background(), "reactor.request")
@@ -176,9 +222,14 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 			return false
 		}
 		if headerEnd >= 0 && !state.expectContinue {
-			headerBytes := state.pending[:headerEnd+4]
-			bodyArrived := len(state.pending) > len(headerBytes)
-			if err := maybeSendContinue(conn, headerBytes, bodyArrived); err != nil {
+			headerBytes := data[:headerEnd+4]
+			bodyArrived := len(data) > len(headerBytes)
+			if parsed := state.peekHeaderContext(); parsed != nil {
+				if err := maybeSendContinueParsed(conn, headerBytes, bodyArrived, &parsed.Request.Header); err != nil {
+					_ = conn.Close()
+					return false
+				}
+			} else if err := maybeSendContinue(conn, headerBytes, bodyArrived); err != nil {
 				_ = conn.Close()
 				return false
 			}
@@ -186,6 +237,15 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 		}
 		return false
 	}
+	// Only a complete frame is detached from the socket ring. If the request
+	// was pipelined, TakeBuffered also transfers the following bytes for the
+	// same serialized request turn.
+	if len(state.pending) == 0 {
+		state.pending = conn.TakeBuffered()
+	} else {
+		state.pending = append(state.pending, conn.TakeBuffered()...)
+	}
+
 	state.readyFrame = frame
 	state.readyHeaderEnd = headerEnd
 	if frame > headerEnd+4 {
@@ -200,9 +260,21 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	return true
 }
 
-// serveEpollRequest runs in a bounded worker only after the dispatcher has
-// identified a complete request frame. It depends only on reactorEventConn,
-// not on the concrete epoll.Conn implementation.
+func (r *Reactor) restorePendingInput(conn reactorEventConn, state *reactorConnState, required int) {
+	if len(state.pending) == 0 {
+		return
+	}
+	restorer, ok := conn.(interface{ RestoreBufferedInput([]byte, int) bool })
+	if !ok || !restorer.RestoreBufferedInput(state.pending, required) {
+		return
+	}
+	state.pending = nil
+}
+
+// serveEpollRequest processes a complete request frame identified by the
+// owning event loop. Shared-dispatcher mode runs it on a bounded worker;
+// worker-poller mode runs it inline on the connection owner. It depends only
+// on reactorEventConn, not on the concrete epoll.Conn implementation.
 func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn reactorEventConn) error {
 	state, _ := conn.Context().(*reactorConnState)
 	if state != nil && state.rejected {
@@ -223,9 +295,9 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		}()
 	}
 
-	if state.readyFrame > 0 {
-		state.pending = conn.TakeBuffered()
-	}
+	// readyEpollRequest has already detached the complete frame and any
+	// pipelined bytes from the owner ring. This request turn exclusively owns
+	// state.pending until it yields for more input.
 	for len(state.pending) > 0 {
 		frame, complete, headerEnd, frameErr := state.readyFrame, state.readyFrame > 0, state.readyHeaderEnd, error(nil)
 		state.readyFrame = 0
@@ -270,6 +342,7 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 				}
 				state.expectContinue = true
 			}
+			r.restorePendingInput(conn, state, frame)
 			return errReactorWouldBlock
 		}
 		pipelineRegion := startTraceRegion("reactor.request-buffer.pipeline-copy")
@@ -407,6 +480,11 @@ func parseHexBytes(v []byte) (uint64, bool) {
 	return n, true
 }
 
+func requestFrameLengthFromHeader(data []byte, maxBody, headerEnd int, header *fasthttp.RequestHeader) (frame int, complete bool, parsedHeaderEnd int, err error) {
+	contentLength := header.ContentLength()
+	return requestFrameLengthFromFraming(data, maxBody, headerEnd, int64(contentLength), contentLength == -1)
+}
+
 func requestFrameLength(data []byte, maxBody int) (frame int, complete bool, headerEnd int, err error) {
 	headerEnd = bytes.Index(data, []byte("\r\n\r\n"))
 	if headerEnd < 0 {
@@ -418,11 +496,15 @@ func requestFrameLength(data []byte, maxBody int) (frame int, complete bool, hea
 	if headerEnd+4 > nativeMaxHeaderBytes {
 		return 0, false, headerEnd, &requestLimitError{fasthttp.StatusRequestHeaderFieldsTooLarge, "Request Header Fields Too Large"}
 	}
-	bodyStart := headerEnd + 4
 	contentLength, chunked, headerErr := requestFramingHeaders(data[:headerEnd+2])
 	if headerErr != nil {
 		return 0, false, headerEnd, headerErr
 	}
+	return requestFrameLengthFromFraming(data, maxBody, headerEnd, contentLength, chunked)
+}
+
+func requestFrameLengthFromFraming(data []byte, maxBody, headerEnd int, contentLength int64, chunked bool) (frame int, complete bool, parsedHeaderEnd int, err error) {
+	bodyStart := headerEnd + 4
 	if contentLength >= 0 {
 		if contentLength > int64(maxBody) {
 			return 0, false, headerEnd, &requestLimitError{fasthttp.StatusRequestEntityTooLarge, "Payload Too Large"}
@@ -476,15 +558,20 @@ func requestFrameLength(data []byte, maxBody int) (frame int, complete bool, hea
 		}
 		pos += 2
 	}
+
 }
 
 type epollReactorConn struct{ *epoll.Conn }
 
-func (c epollReactorConn) Close() error              { return c.Conn.CloseAfterWrite() }
-func (c epollReactorConn) Writer() reactorConnWriter { return epollReactorWriter{Conn: c.Conn} }
-func (c epollReactorConn) TakeBuffered() []byte      { return c.Conn.TakeBuffered() }
-func (c epollReactorConn) PeekBuffered() []byte      { return c.Conn.PeekBuffered() }
-func (c epollReactorConn) GrowInput(required int)    { c.Conn.GrowInput(required) }
+func (c epollReactorConn) Close() error                     { return c.Conn.CloseAfterWrite() }
+func (c epollReactorConn) Writer() reactorConnWriter        { return epollReactorWriter{Conn: c.Conn} }
+func (c epollReactorConn) WriteOwned(p []byte) (int, error) { return c.Conn.WriteOwned(p) }
+func (c epollReactorConn) TakeBuffered() []byte             { return c.Conn.TakeBuffered() }
+func (c epollReactorConn) RestoreBufferedInput(p []byte, required int) bool {
+	return c.Conn.RestoreBufferedInput(p, required)
+}
+func (c epollReactorConn) PeekBuffered() []byte   { return c.Conn.PeekBuffered() }
+func (c epollReactorConn) GrowInput(required int) { c.Conn.GrowInput(required) }
 func (c epollReactorConn) ReuseInputBuffer(buf []byte) bool {
 	return c.Conn.ReuseInputBuffer(buf)
 }

@@ -19,6 +19,362 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestWorkerPollerReadDeadlineTimerUsesOwner(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan *Conn, 1)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, func(conn *Conn) error {
+			accepted <- conn
+			return conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		}, func(*Conn) bool { return false }, func(*Conn) error { return nil })
+	}()
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var conn *Conn
+	select {
+	case conn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection was not accepted")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("client read after owner-applied timeout = %v, want EOF/closed", err)
+	}
+	if !conn.closed.Load() {
+		t.Fatal("read deadline timer did not close through the owner")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerPollerExternalCloseIsExecutedByOwner(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan *Conn, 1)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, func(conn *Conn) error { accepted <- conn; return nil }, func(*Conn) bool { return false }, func(*Conn) error { return nil })
+	}()
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var conn *Conn
+	select {
+	case conn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection was not accepted")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !conn.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !conn.closed.Load() {
+		t.Fatal("external Close was not executed by the owner poller")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("client read after owner close = %v, want EOF/closed", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerPollerCloseRunsOnOwnerCommandDrain(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	loop := &Loop{conns: make(map[int]*Conn)}
+	poller := &workerPoller{loop: loop, wakefd: -1, conns: make(map[int32]*Conn), commandLimit: 1}
+	conn := &Conn{loop: loop, poller: poller, fd: fds[0], pollKey: 1}
+	conn.cond = sync.NewCond(&conn.mu)
+	loop.conns[fds[0]] = conn
+	poller.conns[1] = conn
+	conn.poller.running.Store(true)
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if conn.closed.Load() {
+		t.Fatal("connection closed before owner drained command")
+	}
+	if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); err != nil {
+		t.Fatalf("fd closed before owner drain: %v", err)
+	}
+	poller.drainOwnerCommands()
+	if !conn.closed.Load() {
+		t.Fatal("owner did not close connection")
+	}
+	if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("fd still open after owner drain, err=%v", err)
+	}
+}
+
+func TestWorkerPollerOwnerCommandOverflowClosesAllConnections(t *testing.T) {
+	loop := &Loop{conns: make(map[int]*Conn)}
+	poller := &workerPoller{loop: loop, wakefd: -1, conns: make(map[int32]*Conn), commandLimit: 1, commandQueue: make([]*Conn, 0, 1), commandBatch: make([]*Conn, 0, 1)}
+	fdsList := make([][2]int, 0, 2)
+	for i := 0; i < 2; i++ {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fdsList = append(fdsList, fds)
+		conn := &Conn{loop: loop, poller: poller, fd: fds[0], pollKey: int32(i + 1)}
+		conn.cond = sync.NewCond(&conn.mu)
+		loop.conns[fds[0]] = conn
+		poller.conns[conn.pollKey] = conn
+		conn.requestOwnerCommand(ownerCommandClose)
+	}
+	defer func() {
+		for _, fds := range fdsList {
+			_ = unix.Close(fds[1])
+		}
+	}()
+	if len(poller.commandQueue) != 1 || !poller.commandScan {
+		t.Fatalf("queue=%d scan=%v, want bounded queue and overflow scan", len(poller.commandQueue), poller.commandScan)
+	}
+	poller.drainOwnerCommands()
+	for _, fds := range fdsList {
+		if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("fd %d was not closed by owner: %v", fds[0], err)
+		}
+	}
+}
+
+func TestWorkerPollerReadDeadlineIsAppliedByOwner(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	loop := &Loop{conns: make(map[int]*Conn)}
+	poller := &workerPoller{loop: loop, wakefd: -1, conns: make(map[int32]*Conn), commandLimit: 2, commandQueue: make([]*Conn, 0, 2), commandBatch: make([]*Conn, 0, 2)}
+	conn := &Conn{loop: loop, poller: poller, fd: fds[0], pollKey: 1}
+	conn.cond = sync.NewCond(&conn.mu)
+	loop.conns[fds[0]] = conn
+	poller.conns[1] = conn
+	if err := conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if conn.closed.Load() || conn.ReadError() != nil {
+		t.Fatal("deadline was applied outside the owning poller")
+	}
+	poller.drainOwnerCommands()
+	if !conn.closed.Load() || !errors.Is(conn.ReadError(), os.ErrDeadlineExceeded) {
+		t.Fatalf("owner did not apply read timeout: closed=%v err=%v", conn.closed.Load(), conn.ReadError())
+	}
+}
+
+func TestWorkerPollerIgnoresStaleWriteDeadlineCommand(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	loop := &Loop{conns: make(map[int]*Conn)}
+	poller := &workerPoller{loop: loop, wakefd: -1, conns: make(map[int32]*Conn), commandLimit: 1, commandQueue: make([]*Conn, 0, 1), commandBatch: make([]*Conn, 0, 1)}
+	conn := &Conn{loop: loop, poller: poller, fd: fds[0], pollKey: 1, writeBytes: 1}
+	conn.cond = sync.NewCond(&conn.mu)
+	loop.conns[fds[0]] = conn
+	poller.conns[1] = conn
+	conn.writeDeadline = time.Now().Add(-time.Second)
+	conn.requestOwnerCommand(ownerCommandWriteTimeout)
+	if err := conn.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	poller.drainOwnerCommands()
+	if conn.closed.Load() {
+		t.Fatal("stale write timeout closed a connection after deadline extension")
+	}
+	conn.mu.Lock()
+	if conn.writeTimer != nil {
+		conn.writeTimer.Stop()
+		conn.writeTimer = nil
+	}
+	conn.mu.Unlock()
+	_ = conn.closeNow()
+}
+
+func TestWorkerPollerQueueWriteDrainsOnOwningPoller(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	wakefd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(wakefd)
+
+	loop := &Loop{}
+	poller := &workerPoller{loop: loop, wakefd: wakefd}
+	conn := &Conn{
+		loop: loop, poller: poller, fd: fds[0],
+		writeBuf: []byte("owner-poller-write"), writeBytes: len("owner-poller-write"),
+	}
+	conn.writePending.Store(true)
+
+	loop.queueWrite(conn)
+	if !conn.writeQueued.Load() {
+		t.Fatal("worker-poller write was not queued")
+	}
+	if got := len(poller.writeQueue); got != 1 {
+		t.Fatalf("owning poller queue length = %d, want 1", got)
+	}
+
+	poller.drainPendingWrites()
+	if conn.writePending.Load() {
+		t.Fatal("write remains pending after owner poller drain")
+	}
+	if conn.writeQueued.Load() {
+		t.Fatal("write queued flag remains set after drain")
+	}
+	got := make([]byte, len("owner-poller-write"))
+	if _, err := unix.Read(fds[1], got); err != nil {
+		t.Fatalf("read peer socket: %v", err)
+	}
+	if string(got) != "owner-poller-write" {
+		t.Fatalf("peer received %q", got)
+	}
+}
+
+func TestWorkerPollerWriteNeverBypassesOwner(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	loop := &Loop{workerOwnedIO: true}
+	poller := &workerPoller{loop: loop, wakefd: -1}
+	conn := &Conn{loop: loop, poller: poller, fd: fds[0]}
+	conn.workerActive.Store(true)
+	conn.workerDirectWrite.Store(true)
+
+	payload := []byte("only-the-owner-may-write")
+	if n, err := conn.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	var probe [1]byte
+	if _, err := unix.Read(fds[1], probe[:]); !errors.Is(err, unix.EAGAIN) {
+		t.Fatalf("peer observed a non-owner socket write: err=%v", err)
+	}
+	if !conn.writePending.Load() {
+		t.Fatal("write was not retained for the owner")
+	}
+
+	// Simulate the owner finishing its handler turn and draining the response.
+	conn.workerActive.Store(false)
+	if err := conn.writeReady(); err != nil {
+		t.Fatalf("owner writeReady(): %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := unix.Read(fds[1], got); err != nil {
+		t.Fatalf("read peer socket: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("peer received %q, want %q", got, payload)
+	}
+
+	// The HTTP adapter may use the explicit owner-only fast path while the
+	// synchronous callback is running on this poller.
+	conn.workerActive.Store(true)
+	ownerPayload := []byte("owner-callback-fast-path")
+	if n, err := conn.WriteOwned(ownerPayload); err != nil || n != len(ownerPayload) {
+		t.Fatalf("WriteOwned() = (%d, %v), want (%d, nil)", n, err, len(ownerPayload))
+	}
+	got = make([]byte, len(ownerPayload))
+	if _, err := unix.Read(fds[1], got); err != nil {
+		t.Fatalf("read owner fast-path response: %v", err)
+	}
+	if !bytes.Equal(got, ownerPayload) {
+		t.Fatalf("owner fast-path peer received %q, want %q", got, ownerPayload)
+	}
+}
+
+func TestWorkerPollerWriteQueueOverflowIsRecovered(t *testing.T) {
+	loop := &Loop{workerOwnedIO: true}
+	poller := &workerPoller{
+		loop: loop, wakefd: -1, conns: make(map[int32]*Conn),
+		writeQueue: make([]*Conn, 0, 1), writeQueueLimit: 1,
+		writeBatch: make([]*Conn, 0, 1),
+	}
+	peers := make([]int, 0, 2)
+	for i, payload := range []string{"first", "overflow"} {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fds[0])
+		defer unix.Close(fds[1])
+		peers = append(peers, fds[1])
+		conn := &Conn{
+			loop: loop, poller: poller, fd: fds[0], pollKey: int32(i + 1),
+			writeBuf: []byte(payload), writeBytes: len(payload),
+		}
+		conn.writePending.Store(true)
+		poller.conns[conn.pollKey] = conn
+		poller.queueWrite(conn)
+	}
+	if got := len(poller.writeQueue); got != 1 {
+		t.Fatalf("bounded queue length = %d, want 1", got)
+	}
+	if !poller.writeQueueScan {
+		t.Fatal("overflow did not request a registry scan")
+	}
+	poller.drainPendingWrites()
+	for i, want := range []string{"first", "overflow"} {
+		got := make([]byte, len(want))
+		if _, err := unix.Read(peers[i], got); err != nil {
+			t.Fatalf("read peer %d: %v", i, err)
+		}
+		if string(got) != want {
+			t.Fatalf("peer %d received %q, want %q", i, got, want)
+		}
+	}
+}
+
 func TestWorkerQueueDepthIncludesPendingTasks(t *testing.T) {
 	loop := &Loop{workerQueue: make(chan *Conn, 4)}
 	loop.workerQueue <- &Conn{}
@@ -1300,5 +1656,84 @@ func TestWorkerSubmissionBatchPreservesResponses(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func TestWriteMutexDiagnosticsMeasureWaitAndHold(t *testing.T) {
+	loop := &Loop{lockStatsEnabled: true}
+	loop.writeMu.Lock()
+	go func() {
+		time.Sleep(time.Millisecond)
+		loop.writeMu.Unlock()
+	}()
+	sample := loop.lockWriteMu(writeMuSingleWrite)
+	time.Sleep(time.Millisecond)
+	loop.unlockWriteMu(writeMuSingleWrite, sample)
+
+	if sample.waitNs < uint64(500*time.Microsecond) {
+		t.Fatalf("write mutex wait = %d ns, want at least 500 µs", sample.waitNs)
+	}
+	if got := loop.writeMuSamples[writeMuSingleWrite].Load(); got != 1 {
+		t.Fatalf("write mutex samples = %d, want 1", got)
+	}
+	if got := loop.writeMuHoldNs[writeMuSingleWrite].Load(); got < uint64(time.Millisecond) {
+		t.Fatalf("write mutex hold duration = %d ns, want at least 1 ms", got)
+	}
+	if got := histogramCount(&loop.writeMuWaitHistogram[writeMuSingleWrite]); got != 1 {
+		t.Fatalf("write mutex wait histogram samples = %d, want 1", got)
+	}
+}
+
+func TestRestoreBufferedInputAppendsToTransferredBuffer(t *testing.T) {
+	loop := &Loop{}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	conn := &Conn{loop: loop, fd: fds[0], input: newByteRing(make([]byte, 0, 4))}
+	defer unix.Close(fds[0])
+	storage := make([]byte, 4, 32)
+	copy(storage, "head")
+	if !conn.RestoreBufferedInput(storage, 16) {
+		t.Fatal("RestoreBufferedInput returned false")
+	}
+	if &conn.input.data[0] != &storage[0] {
+		t.Fatal("restore copied a buffer that already had enough capacity")
+	}
+	if _, err := unix.Write(fds[1], []byte("body")); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.readReadyWorkerOwned(conn); err != nil {
+		t.Fatal(err)
+	}
+	got := conn.TakeBuffered()
+	if string(got) != "headbody" {
+		t.Fatalf("restored input = %q, want headbody", got)
+	}
+	if &got[0] != &storage[0] {
+		t.Fatal("read path did not preserve the transferred backing buffer")
+	}
+}
+
+func TestRestoreBufferedInputGrowsForKnownFrame(t *testing.T) {
+	loop := &Loop{}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	conn := &Conn{loop: loop, fd: fds[0]}
+	defer unix.Close(fds[0])
+	storage := make([]byte, 4, 4)
+	copy(storage, "head")
+	if !conn.RestoreBufferedInput(storage, 64) {
+		t.Fatal("RestoreBufferedInput returned false")
+	}
+	if cap(conn.input.data) < 64 {
+		t.Fatalf("restored ring capacity = %d, want at least 64", cap(conn.input.data))
+	}
+	if got := string(conn.input.data[:conn.input.size]); got != "head" {
+		t.Fatalf("restored bytes = %q, want head", got)
 	}
 }

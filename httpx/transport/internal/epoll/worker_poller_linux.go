@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,20 +19,29 @@ import (
 // lifecycle for its connections. It handles readiness, protocol callbacks
 // and deferred writes without handing a connection to another goroutine.
 type workerPoller struct {
-	loop       *Loop
-	epfd       int
-	started    atomic.Bool
-	assigned   atomic.Uint64
-	wakefd     int
-	accepted   chan net.Conn
-	nextKey    atomic.Uint32
-	connsMu    sync.RWMutex
-	conns      map[int32]*Conn
-	connsFast  []atomic.Pointer[Conn]
-	writeMu    sync.Mutex
-	writeQueue []*Conn
-	writeBatch []*Conn
-	wakeQueued bool
+	loop            *Loop
+	epfd            int
+	started         atomic.Bool
+	running         atomic.Bool
+	assigned        atomic.Uint64
+	wakefd          int
+	accepted        chan net.Conn
+	nextKey         atomic.Uint32
+	connsMu         sync.RWMutex
+	conns           map[int32]*Conn
+	connsFast       []atomic.Pointer[Conn]
+	writeMu         sync.Mutex
+	writeQueue      []*Conn
+	writeQueueLimit int
+	writeBatch      []*Conn
+	wakeQueued      bool
+	writeQueueScan  bool
+	commandMu       sync.Mutex
+	commandQueue    []*Conn
+	commandLimit    int
+	commandBatch    []*Conn
+	commandWake     bool
+	commandScan     bool
 }
 
 func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
@@ -52,8 +63,8 @@ func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
 		loop: loop, epfd: epfd, wakefd: wakefd,
 		accepted: make(chan net.Conn, queueSize),
 		conns:    make(map[int32]*Conn), connsFast: make([]atomic.Pointer[Conn], 1<<16),
-		writeQueue: make([]*Conn, 0, queueSize),
-		writeBatch: make([]*Conn, 0, queueSize),
+		writeQueue: make([]*Conn, 0, max(1, queueSize)), writeQueueLimit: max(1, queueSize), writeBatch: make([]*Conn, 0, max(1, queueSize)),
+		commandQueue: make([]*Conn, 0, max(1, queueSize)), commandLimit: max(1, queueSize), commandBatch: make([]*Conn, 0, max(1, queueSize)),
 	}, nil
 }
 
@@ -143,7 +154,6 @@ func (l *Loop) serveWorkerPollers() error {
 		close(l.serveDone)
 		return nil
 	}
-
 	pollerErrors := make(chan error, len(pollers))
 	var pollersWG sync.WaitGroup
 	l.workerPollerStart = func(p *workerPoller) {
@@ -166,7 +176,6 @@ func (l *Loop) serveWorkerPollers() error {
 	}
 	l.acceptWG.Add(1)
 	go l.acceptLoop()
-
 	var serveErr error
 	select {
 	case <-l.stopCh:
@@ -192,35 +201,68 @@ func (l *Loop) serveWorkerPollers() error {
 }
 
 func (p *workerPoller) run() error {
+	p.running.Store(true)
+	defer p.running.Store(false)
 	defer unix.Close(p.wakefd)
 	defer unix.Close(p.epfd)
 	events := make([]unix.EpollEvent, 256)
-	for !p.loop.closed.Load() {
+	for {
+		if p.loop.closed.Load() {
+			p.closeAllOwned()
+			return nil
+		}
 		p.registerAccepted()
+		var waitStarted time.Time
+		if p.loop.statsEnabled {
+			waitStarted = time.Now()
+		}
 		n, err := unix.EpollWait(p.epfd, events, 100)
+		if p.loop.statsEnabled {
+			p.loop.pollerWaitNs.Add(uint64(time.Since(waitStarted)))
+		}
 		p.loop.recordEpollWait(n)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
 			if p.loop.closed.Load() || errors.Is(err, unix.EBADF) {
+				p.closeAllOwned()
 				return nil
 			}
 			return fmt.Errorf("worker epoll wait: %w", err)
 		}
+		var batchStarted time.Time
+		if p.loop.statsEnabled {
+			batchStarted = time.Now()
+		}
 		for i := 0; i < n; i++ {
 			key := events[i].Fd
 			if int(key) == p.wakefd {
+				if p.loop.statsEnabled {
+					p.loop.pollerWakeEvents.Add(1)
+				}
 				p.drainWake()
 				p.registerAccepted()
+				p.drainOwnerCommands()
 				p.drainPendingWrites()
 				continue
+			}
+			if p.loop.statsEnabled {
+				p.loop.pollerSocketEvents.Add(1)
+			}
+			var lookupStarted time.Time
+			if p.loop.statsEnabled {
+				lookupStarted = time.Now()
 			}
 			var conn *Conn
 			fd := int(key)
 			if fd >= 0 && fd < len(p.connsFast) {
 				conn = p.connsFast[fd].Load()
 				if conn == nil || conn.pollKey != events[i].Pad {
+					if p.loop.statsEnabled {
+						p.loop.pollerStaleEvents.Add(1)
+						p.loop.pollerLookupNs.Add(uint64(time.Since(lookupStarted)))
+					}
 					continue
 				}
 			} else {
@@ -228,16 +270,32 @@ func (p *workerPoller) run() error {
 				conn = p.conns[key]
 				p.connsMu.RUnlock()
 			}
+			if p.loop.statsEnabled {
+				p.loop.pollerLookupNs.Add(uint64(time.Since(lookupStarted)))
+			}
 			if conn == nil || conn.closed.Load() {
+				if p.loop.statsEnabled {
+					p.loop.pollerStaleEvents.Add(1)
+				}
 				continue
 			}
 			if events[i].Events&unix.EPOLLRDHUP != 0 {
 				conn.readHangupPending.Store(true)
 			}
+			var turnStarted time.Time
+			if p.loop.statsEnabled {
+				turnStarted = time.Now()
+			}
 			p.loop.processWorkerPollerConn(conn)
+			if p.loop.statsEnabled {
+				p.loop.pollerConnTurnNs.Add(uint64(time.Since(turnStarted)))
+				p.loop.pollerConnTurns.Add(1)
+			}
+		}
+		if p.loop.statsEnabled {
+			p.loop.pollerEventLoopNs.Add(uint64(time.Since(batchStarted)))
 		}
 	}
-	return nil
 }
 
 func (p *workerPoller) registerAccepted() {
@@ -330,6 +388,109 @@ func (p *workerPoller) registerAccepted() {
 	}
 }
 
+const (
+	ownerCommandClose uint32 = 1 << iota
+	ownerCommandReadTimeout
+	ownerCommandWriteTimeout
+)
+
+// requestOwnerCommand coalesces lifecycle operations per connection. The
+// bounded queue is only the fast path; overflow is recovered by scanning the
+// owning poller's connection registry, so close/deadline commands are never
+// dropped and never migrate to a global dispatcher.
+func (c *Conn) requestOwnerCommand(command uint32) {
+	if c == nil || c.poller == nil || c.closed.Load() {
+		return
+	}
+	c.ownerCommands.Or(command)
+	p := c.poller
+	if !c.ownerCommandQueued.CompareAndSwap(false, true) {
+		return
+	}
+	p.commandMu.Lock()
+	if p.commandLimit < 1 {
+		p.commandLimit = max(1, cap(p.commandQueue))
+	}
+	if len(p.commandQueue) < p.commandLimit {
+		p.commandQueue = append(p.commandQueue, c)
+	} else {
+		p.commandScan = true
+	}
+	wake := !p.commandWake
+	p.commandWake = true
+	p.commandMu.Unlock()
+	if wake {
+		p.wake()
+	}
+}
+
+func (p *workerPoller) drainOwnerCommands() {
+	p.commandMu.Lock()
+	batch := p.commandQueue
+	p.commandQueue = p.commandBatch[:0]
+	p.commandBatch = batch
+	scan := p.commandScan
+	p.commandScan = false
+	p.commandWake = false
+	p.commandMu.Unlock()
+	for _, conn := range batch {
+		conn.ownerCommandQueued.Store(false)
+	}
+	if scan {
+		p.connsMu.RLock()
+		for _, conn := range p.conns {
+			if conn.ownerCommandQueued.CompareAndSwap(true, false) {
+				batch = append(batch, conn)
+			}
+		}
+		p.connsMu.RUnlock()
+	}
+	for _, conn := range batch {
+		commands := conn.ownerCommands.Swap(0)
+		if commands == 0 || conn.closed.Load() {
+			continue
+		}
+		if commands&ownerCommandReadTimeout != 0 {
+			conn.mu.Lock()
+			if !conn.readDeadline.IsZero() && !time.Now().Before(conn.readDeadline) {
+				if conn.readErr == nil {
+					conn.readErr = os.ErrDeadlineExceeded
+				}
+				conn.cond.Broadcast()
+			} else {
+				commands &^= ownerCommandReadTimeout
+			}
+			conn.mu.Unlock()
+		}
+		if commands&ownerCommandWriteTimeout != 0 {
+			conn.mu.Lock()
+			if conn.writeBytes == 0 || conn.writeDeadline.IsZero() || time.Now().Before(conn.writeDeadline) {
+				commands &^= ownerCommandWriteTimeout
+			}
+			conn.mu.Unlock()
+		}
+		if commands&(ownerCommandClose|ownerCommandReadTimeout|ownerCommandWriteTimeout) != 0 {
+			_ = conn.closeNow()
+		}
+	}
+	for i := range batch {
+		batch[i] = nil
+	}
+	p.commandBatch = batch[:0]
+}
+
+func (p *workerPoller) closeAllOwned() {
+	p.connsMu.RLock()
+	all := make([]*Conn, 0, len(p.conns))
+	for _, conn := range p.conns {
+		all = append(all, conn)
+	}
+	p.connsMu.RUnlock()
+	for _, conn := range all {
+		_ = conn.closeNow()
+	}
+}
+
 // queueWrite hands deferred output back to the poller that owns this socket.
 // One eventfd notification covers the whole pending batch.
 func (p *workerPoller) queueWrite(conn *Conn) {
@@ -337,7 +498,17 @@ func (p *workerPoller) queueWrite(conn *Conn) {
 		return
 	}
 	p.writeMu.Lock()
-	p.writeQueue = append(p.writeQueue, conn)
+	if p.writeQueueLimit < 1 {
+		p.writeQueueLimit = max(1, cap(p.writeQueue))
+	}
+	// The primary owner-local queue has a hard capacity. A full queue does
+	// not drop work: the connection remains marked queued and the poller
+	// performs one registry scan on the next wake to collect overflow entries.
+	if len(p.writeQueue) < p.writeQueueLimit {
+		p.writeQueue = append(p.writeQueue, conn)
+	} else {
+		p.writeQueueScan = true
+	}
 	signal := !p.wakeQueued
 	p.wakeQueued = true
 	p.writeMu.Unlock()
@@ -351,14 +522,31 @@ func (p *workerPoller) drainPendingWrites() {
 	batch := p.writeQueue
 	p.writeQueue = p.writeBatch[:0]
 	p.writeBatch = batch
+	scanOverflow := p.writeQueueScan
+	p.writeQueueScan = false
 	p.wakeQueued = false
 	p.writeMu.Unlock()
+	// Clear the queued bit before the overflow scan. A concurrent publisher
+	// can then either append a fresh queue entry or be discovered by the scan.
 	for _, conn := range batch {
 		conn.writeQueued.Store(false)
+	}
+	if scanOverflow {
+		p.connsMu.RLock()
+		for _, conn := range p.conns {
+			if conn.writeQueued.CompareAndSwap(true, false) {
+				batch = append(batch, conn)
+			}
+		}
+		p.connsMu.RUnlock()
+	}
+	for _, conn := range batch {
 		if conn.closed.Load() || (!conn.writePending.Load() && !conn.closeAfterWritePending.Load()) {
 			continue
 		}
-		p.loop.schedule(conn)
+		if err := conn.writeReady(); err != nil {
+			_ = conn.Close()
+		}
 	}
 	for i := range batch {
 		batch[i] = nil
