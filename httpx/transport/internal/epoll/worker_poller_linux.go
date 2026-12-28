@@ -5,6 +5,7 @@ package epoll
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -343,6 +344,9 @@ func (p *workerPoller) registerAccepted() {
 			// later connection when the numeric socket FD is reused.
 			key := int32(p.nextKey.Add(1) | (1 << 31))
 			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			if p.loop.runtimeHandoff {
+				conn.netConn = nc
+			}
 			conn.cond = sync.NewCond(&conn.mu)
 			eventFD, eventPad := key, int32(0)
 			if fd >= 0 && fd < len(p.connsFast) {
@@ -364,7 +368,9 @@ func (p *workerPoller) registerAccepted() {
 			}
 			p.connsMu.Unlock()
 			p.loop.connsMu.Unlock()
-			_ = nc.Close()
+			if !p.loop.runtimeHandoff {
+				_ = nc.Close()
+			}
 
 			conn.workerActive.Store(true)
 			if p.loop.onAccept != nil {
@@ -392,6 +398,7 @@ const (
 	ownerCommandClose uint32 = 1 << iota
 	ownerCommandReadTimeout
 	ownerCommandWriteTimeout
+	ownerCommandRuntimeRead
 )
 
 // requestOwnerCommand coalesces lifecycle operations per connection. The
@@ -471,6 +478,10 @@ func (p *workerPoller) drainOwnerCommands() {
 		}
 		if commands&(ownerCommandClose|ownerCommandReadTimeout|ownerCommandWriteTimeout) != 0 {
 			_ = conn.closeNow()
+			continue
+		}
+		if commands&ownerCommandRuntimeRead != 0 {
+			conn.completeRuntimeHandoff()
 		}
 	}
 	for i := range batch {
@@ -578,4 +589,107 @@ func (p *workerPoller) remove(conn *Conn) {
 		delete(p.conns, conn.pollKey)
 	}
 	p.connsMu.Unlock()
+}
+
+// startRuntimeHandoff pauses this poller's duplicate descriptor and lets the
+// Go runtime netpoller wait for the next fragment on the retained public
+// net.Conn. The goroutine owns only its scratch buffer; it never touches the
+// connection input ring or protocol state.
+func (c *Conn) startRuntimeHandoff() bool {
+	if c == nil || c.poller == nil || c.netConn == nil || c.closed.Load() {
+		return false
+	}
+	if !c.runtimeHandoffState.CompareAndSwap(0, 1) {
+		return false
+	}
+	if err := unix.EpollCtl(c.poller.epfd, unix.EPOLL_CTL_DEL, c.fd, nil); err != nil && !errors.Is(err, unix.ENOENT) {
+		c.runtimeHandoffState.CompareAndSwap(1, 0)
+		return false
+	}
+	c.registered = false
+	generation := c.runtimeHandoffGeneration.Add(1)
+	go func() {
+		buffer := make([]byte, 32<<10)
+		n, readErr := c.netConn.Read(buffer)
+		if n > 0 {
+			buffer = buffer[:n]
+		} else {
+			buffer = nil
+		}
+		c.runtimeHandoffMu.Lock()
+		if c.runtimeHandoffGeneration.Load() != generation || c.closed.Load() {
+			c.runtimeHandoffMu.Unlock()
+			return
+		}
+		c.runtimeHandoffData = buffer
+		c.runtimeHandoffErr = readErr
+		c.runtimeHandoffMu.Unlock()
+		if !c.runtimeHandoffState.CompareAndSwap(1, 2) {
+			return
+		}
+		c.requestOwnerCommand(ownerCommandRuntimeRead)
+	}()
+	return true
+}
+
+// completeRuntimeHandoff runs only on the owning poller. It merges the
+// scratch bytes into the existing input ring (which may already contain the
+// HTTP header/body prefix), re-registers the duplicate descriptor, and then
+// resumes the ordinary read/ready/handler turn. Bytes beyond the current
+// request frame are deliberately retained for HTTP pipelining.
+func (c *Conn) completeRuntimeHandoff() {
+	if c == nil || c.closed.Load() || c.poller == nil || c.runtimeHandoffState.Load() != 2 {
+		return
+	}
+	c.runtimeHandoffMu.Lock()
+	data, readErr := c.runtimeHandoffData, c.runtimeHandoffErr
+	c.runtimeHandoffData, c.runtimeHandoffErr = nil, nil
+	c.runtimeHandoffMu.Unlock()
+	if len(data) > 0 {
+		c.mu.Lock()
+		if !c.closed.Load() {
+			remaining := data
+			for len(remaining) > 0 {
+				writable := c.input.writable()
+				n := copy(writable, remaining)
+				c.input.commitWrite(n)
+				remaining = remaining[n:]
+			}
+		}
+		c.mu.Unlock()
+	}
+	if readErr != nil {
+		if errors.Is(readErr, io.EOF) {
+			// net.Conn.Read may return both data and EOF. Preserve the bytes
+			// first, then expose half-close to the normal owner turn.
+			c.markReadClosed()
+			c.setReadError(io.EOF)
+		} else {
+			_ = c.closeNow()
+			return
+		}
+	}
+	if c.closed.Load() {
+		return
+	}
+	c.mu.Lock()
+	shouldRegister := !c.closeAfterWrite && !c.closed.Load()
+	c.mu.Unlock()
+	if shouldRegister {
+		eventFD, eventPad := int32(c.fd), c.pollKey
+		if c.fd < 0 || c.fd >= len(c.poller.connsFast) {
+			eventFD, eventPad = c.pollKey, 0
+		}
+		event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: eventFD, Pad: eventPad}
+		if err := unix.EpollCtl(c.poller.epfd, unix.EPOLL_CTL_ADD, c.fd, event); err != nil {
+			_ = c.closeNow()
+			return
+		}
+		c.registered = true
+	}
+	if !c.runtimeHandoffState.CompareAndSwap(2, 0) {
+		_ = c.closeNow()
+		return
+	}
+	c.loop.processWorkerPollerConn(c)
 }

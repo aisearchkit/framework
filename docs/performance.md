@@ -2843,3 +2843,103 @@ also prove bounded active-goroutine behavior, request-buffer ownership, pipeline
 input preservation, deadlines, EOF, and close/shutdown ordering under race tests.
 No production handoff path is enabled by this experiment; Standard remains the
 default transport.
+
+### Concurrent Runtime-netpoll handoff probe (2026-12-28)
+
+Added `runtime_handoff_linux_test.go` as a test-only prototype. It intentionally
+keeps the experiment out of the production transport API and exercises the
+handoff lifecycle using the accepted public `net.Conn` plus a duplicated FD in a
+private epoll instance.
+
+Coverage:
+- 32 concurrent connections independently receive a partial frame, leave the
+  duplicate FD removed from epoll, park in `io.ReadFull` through Runtime Netpoll,
+  consume the remaining bytes, and re-register the duplicate.
+- 128 idle accepted connections retain no per-connection blocking waiter
+  goroutines (the test allows a small process-wide goroutine-count fluctuation).
+- Runtime `SetReadDeadline` interrupts a parked public `net.Conn.Read`; closing
+  the connection then makes subsequent reads fail.
+- The tests passed five consecutive runs under the race detector.
+
+This is still an isolated FD/Runtime-Netpoll lifecycle probe, not an HTTP Reactor
+integration. It does not yet prove the Reactor owner-command handoff, HTTP input
+ring merge, pipelining, request-context cleanup, or upload throughput. The
+production transport remains unchanged by this prototype; do not interpret
+these tests as evidence that the mixed mode is ready to enable.
+
+### Experimental Runtime-netpoll owner handoff (2026-12-28)
+
+The mixed handoff is now implemented behind both `FRAMEWORK_EPOLL_WORKER_POLLER=1` and the opt-in `FRAMEWORK_EPOLL_RUNTIME_HANDOFF=1`. It is not enabled by default.
+
+- The accepted public `net.Conn` is retained only in this mode; the poller continues to own a duplicated descriptor.
+- After the owner has drained the socket to `EAGAIN` and the HTTP readiness callback reports an incomplete frame, the owner removes the duplicate descriptor from its epoll set and starts one Runtime `net.Conn.Read` against a private scratch buffer.
+- The Runtime reader never touches `Conn.input`, HTTP state, epoll registration, or connection teardown. It publishes bytes/error with a generation check and sends `ownerCommandRuntimeRead` through the existing bounded/coalesced owner-local command queue.
+- The owner merges the scratch bytes into the existing ring (so prefix bytes and pipelined bytes remain ordered), re-adds the duplicate descriptor, and resumes the normal owner read/ready/handler turn.
+- Close, read timeout, and Shutdown move the handoff state to closed and close the retained public connection, interrupting the Runtime read. Late completions are rejected by the state/generation checks.
+- Runtime reads use a 32 KiB scratch buffer. This is a lifecycle prototype, not a claim that the Runtime path is a faster upload path.
+
+Validation:
+
+- `TestRuntimeHandoffReturnsPipelinedBytesToOwnerRing`: fragmented input and pipelined bytes return in order.
+- `TestRuntimeHandoffReadDeadlineClosesBlockedRead` and `TestRuntimeHandoffShutdownInterruptsBlockedRead`: deadline and Shutdown interrupt a blocked Runtime read.
+- `TestRuntimeHandoffIdleConnectionsDoNotCreateWaiters`: 128 idle accepted sockets add no per-connection waiter goroutines (goroutine delta threshold: 8).
+- The five handoff integration tests (including a 64 KiB body split across multiple Runtime reads) passed ten consecutive race-detector runs.
+- A 64 KiB buffered-upload smoke (1,024 idle connections, 64 upload clients, 6,400 requests) completed with zero errors and one server goroutine delta.
+
+Three-run 64 KiB buffered-upload comparison (1,024 idle connections, 64 clients, 100 uploads/client; isolated server/client processes; GOMAXPROCS 4/2):
+
+| Backend | Median upload req/s | p95 range | Errors | Server goroutine delta |
+|---|---:|---:|---:|---:|
+| Standard | 20,286 | 5.2–6.7 ms | 0 | 1,025 |
+| Pure worker-poller epoll | 21,561 | 6.2–7.3 ms | 0 | 1 |
+| Runtime-netpoll handoff | 18,704 | 6.6–8.2 ms | 0 | 1 |
+
+The handoff path did not improve the 64 KiB upload workload; its median was about 13% below the pure worker-poller median in this small sample. This is not a stable performance conclusion, but it is enough to reject enabling the mode by default or claiming a throughput win. Keep it experimental until a workload demonstrates a concrete benefit that outweighs the extra goroutine, command, and epoll registration transitions.
+
+The streamed-response compatibility issue observed during the first integration pass is now fixed. When a fasthttp stream writer flushes a chunk from inside the owner callback, the adapter uses `WriteOwned` so the chunk reaches the socket before the handler continues. Queueing the chunk until the handler returns deadlocked handlers that wait between flushes. `TestReactorFlushesStreamedResponseChunks` passed 20 normal runs, five race runs across the Reactor transport tests, and ten race runs with Runtime handoff enabled; the complete `httpx/transport` package also passed under `FRAMEWORK_EPOLL_WORKER_POLLER=1` with the race detector.
+
+
+A further short smoke on this checkout used 512 idle connections, 32 concurrent
+clients, 10,000 small requests, and 30 x 64 KiB uploads per run (three runs,
+GOMAXPROCS 4/2). The handoff upload median was 18,475 req/s versus 23,923 req/s
+for pure worker-poller mode; small-request medians were 69,384 versus 81,601
+req/s. There were zero request/upload errors. This run is not a stable benchmark
+claim, but it confirms that the current handoff implementation is not a
+performance optimization for this workload. The mode remains opt-in and should
+not replace the pure owner-poller path.
+
+
+### Worker-poller streamed response flush correction (2026-12-28)
+
+Fixed the worker-poller compatibility gap for streaming responses. The
+`reactorConnWriterAdapter` now uses the owner's `WriteOwned` path when
+`flushOnWrite` is set, ensuring a flushed chunk is written before control
+returns to a stream handler that may block before producing the next chunk.
+Non-streamed responses retain their existing buffered/direct-write behavior.
+
+Validation: the targeted streamed-chunk test passed 20 consecutive runs;
+`go test -race ./httpx/transport` passed with worker-poller enabled; the same
+target passed ten race runs with Runtime handoff enabled; and the repository's
+full `make check` passed. This fixes a correctness/compatibility issue, not a
+throughput optimization claim.
+
+### Worker-poller streamed output under backpressure (2026-12-28)
+
+Added `TestWorkerPollerStreamedWritesResumeAfterBackpressureAndClose` to
+exercise the production owner-poller write path rather than only the legacy
+worker-owned dispatcher path. The test constrains `SO_SNDBUF`, emits a 4 MiB
+stream chunk through `WriteOwned`, queues an interleaved helper-goroutine
+`Conn.Write`, emits a final owner chunk, and calls `CloseAfterWrite` while the
+client deliberately delays reading.
+
+The client then drains the response and verifies byte-for-byte ordering and
+completeness through EOF. The test also asserts that the direct write observed a
+short write, the owner-poller retry observed `EAGAIN`, and the connection
+completed its deferred close. It passed ten consecutive normal runs and five
+race-detector runs. The related worker-poller queue/close tests passed five race
+runs, the Reactor streamed-response and large-response backpressure tests
+passed five race runs, and `make check` passed (`go test ./...`, `go test -race
+./...`, `go vet ./...`, `go build ./...`, and `go mod verify`).
+
+This validates output correctness and lifecycle under forced backpressure; it
+does not establish a throughput improvement.

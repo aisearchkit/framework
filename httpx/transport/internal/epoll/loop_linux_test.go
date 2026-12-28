@@ -1114,6 +1114,92 @@ func TestWorkerOwnedIOHandlesFragmentedRequestAndResponse(t *testing.T) {
 	}
 }
 
+func TestWorkerPollerStreamedWritesResumeAfterBackpressureAndClose(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	t.Setenv("FRAMEWORK_EPOLL_STATS", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := bytes.Repeat([]byte("stream-chunk-"), (4<<20)/len("stream-chunk-"))
+	middle := []byte("-helper-write-")
+	last := []byte("-final-flush-")
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, func(c *Conn) error {
+			return unix.SetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+		}, nil, func(c *Conn) error {
+			request := make([]byte, 4)
+			if n := c.ReadAvailable(request); n != 4 {
+				return ErrWouldBlock
+			}
+			if !bytes.Equal(request, []byte("send")) {
+				return fmt.Errorf("unexpected request %q", request)
+			}
+			if n, err := c.WriteOwned(large); err != nil || n != len(large) {
+				return fmt.Errorf("first streamed write = (%d, %v)", n, err)
+			}
+			// A helper write must queue behind the first chunk; the following
+			// owner write must in turn remain behind that queued helper write.
+			helperDone := make(chan error, 1)
+			go func() { _, err := c.Write(middle); helperDone <- err }()
+			select {
+			case err := <-helperDone:
+				if err != nil {
+					return err
+				}
+			case <-time.After(2 * time.Second):
+				return errors.New("helper write did not enqueue")
+			}
+			if n, err := c.WriteOwned(last); err != nil || n != len(last) {
+				return fmt.Errorf("final streamed write = (%d, %v)", n, err)
+			}
+			return c.CloseAfterWrite()
+		})
+	}()
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "send"); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the receive window closed long enough to force a partial direct
+	// write and owner-poller EPOLLOUT retry before consuming any response.
+	time.Sleep(80 * time.Millisecond)
+	_ = client.SetReadDeadline(time.Now().Add(12 * time.Second))
+	got, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("read streamed response: %v", err)
+	}
+	want := make([]byte, 0, len(large)+len(middle)+len(last))
+	want = append(want, large...)
+	want = append(want, middle...)
+	want = append(want, last...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("streamed output mismatch: got %d bytes, want %d", len(got), len(want))
+	}
+	if loop.directWriteEAGAIN.Load()+loop.directWriteShort.Load() == 0 {
+		t.Fatal("streaming did not exercise direct-write short/EAGAIN fallback")
+	}
+	if loop.writeEAGAIN.Load() == 0 {
+		t.Fatal("owner poller did not resume output through EPOLLOUT after EAGAIN")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWorkerPollerHandlesFragmentedRequestAndResponse(t *testing.T) {
 	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

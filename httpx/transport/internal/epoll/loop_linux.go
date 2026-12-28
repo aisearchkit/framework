@@ -152,6 +152,7 @@ type Loop struct {
 	workerOwnedIO           bool
 	workerDirectWriteBodies bool
 	workerPollerMode        bool
+	runtimeHandoff          bool
 	workerPollers           []*workerPoller
 	workerPollerLimit       atomic.Int32
 	workerPollerStart       func(*workerPoller)
@@ -331,6 +332,11 @@ type Conn struct {
 	loop                         *Loop
 	poller                       *workerPoller
 	netConn                      net.Conn
+	runtimeHandoffState          atomic.Uint32 // 0=poller, 1=runtime read, 2=return queued, 3=closed
+	runtimeHandoffGeneration     atomic.Uint64
+	runtimeHandoffMu             sync.Mutex
+	runtimeHandoffData           []byte
+	runtimeHandoffErr            error
 	localAddr                    net.Addr
 	remoteAddr                   net.Addr
 	pollKey                      int32
@@ -463,6 +469,7 @@ func newLoop(workers int, workerPollerMode bool) (*Loop, error) {
 		writeBatchLimit:         configuredWriteBatchLimit(),
 		workerSubmitBatchSize:   configuredWorkerSubmitBatchSize(),
 		workerPollerMode:        workerPollerMode,
+		runtimeHandoff:          workerPollerMode && os.Getenv("FRAMEWORK_EPOLL_RUNTIME_HANDOFF") == "1",
 		statsEnabled:            os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		lockStatsEnabled:        os.Getenv("FRAMEWORK_EPOLL_LOCK_STATS") == "1",
 		accepted:                make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
@@ -1587,6 +1594,13 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 			} else if c.ReadError() != nil && !c.closePendingOutput() {
 				_ = c.Close()
 				return
+			} else if singlePoller && l.runtimeHandoff && c.Buffered() > 0 {
+				// The HTTP readiness callback has confirmed an incomplete frame.
+				// Move only the blocking wait to Runtime netpoll; the owner remains
+				// responsible for ring mutation and all subsequent protocol work.
+				if c.startRuntimeHandoff() {
+					return
+				}
 			}
 		}
 		if !c.closed.Load() && c.writePending.Load() {
@@ -2714,6 +2728,7 @@ func (c *Conn) closeNow() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	c.runtimeHandoffState.Store(3)
 	c.loop.remove(c)
 	c.mu.Lock()
 	if c.readErr == nil {
@@ -2740,7 +2755,12 @@ func (c *Conn) closeNow() error {
 	c.mu.Unlock()
 	var err error
 	if c.netConn != nil {
-		err = c.netConn.Close()
+		err = c.netConn.Close() // also interrupts an in-flight Runtime netpoll read
+		if c.poller != nil {
+			if closeErr := unix.Close(c.fd); err == nil && closeErr != nil && !errors.Is(closeErr, unix.EBADF) {
+				err = closeErr
+			}
+		}
 	} else {
 		err = unix.Close(c.fd)
 	}

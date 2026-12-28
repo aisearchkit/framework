@@ -633,11 +633,26 @@ func (w *reactorConnWriterAdapter) Write(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	n, err := writer.WriteBinary(p)
-	if err != nil || !w.flushOnWrite {
-		return n, err
+	if w.flushOnWrite {
+		// A streamed response can deliberately block between chunks. In the
+		// owner-poller path, queueing this write until the handler returns
+		// defeats Flush semantics (the handler may be waiting for the peer).
+		// Use the serialized owner's direct-write entry point so each flushed
+		// chunk reaches the socket before the handler continues.
+		if owned, ok := w.conn.(interface{ WriteOwned([]byte) (int, error) }); ok {
+			n, err := owned.WriteOwned(p)
+			if err != nil {
+				return n, err
+			}
+			return n, writer.Flush()
+		}
+		n, err := writer.WriteBinary(p)
+		if err != nil {
+			return n, err
+		}
+		return n, writer.Flush()
 	}
-	return n, writer.Flush()
+	return writer.WriteBinary(p)
 }
 
 func writeBadRequest(conn reactorConn) error {
