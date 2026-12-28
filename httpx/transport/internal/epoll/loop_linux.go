@@ -347,7 +347,7 @@ func newLoop(workers int, workerPollerMode bool) (*Loop, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("epoll register eventfd: %w", err)
 	}
-	queueDepth := 8
+	queueDepth := 16
 	if configured := os.Getenv("FRAMEWORK_EPOLL_QUEUE_DEPTH"); configured != "" {
 		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 1024 {
 			queueDepth = parsed

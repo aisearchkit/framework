@@ -8,8 +8,8 @@ func TestDefaultReactorWorkersUsesBoundedConcurrencyPool(t *testing.T) {
 	tests := []struct{ procs, want int }{
 		{procs: 0, want: 1},
 		{procs: 1, want: 1},
-		{procs: 2, want: 2},
-		{procs: 3, want: 3},
+		{procs: 2, want: 4},
+		{procs: 3, want: 4},
 		{procs: 4, want: 4},
 		{procs: 10, want: 4},
 		{procs: 11, want: 4},

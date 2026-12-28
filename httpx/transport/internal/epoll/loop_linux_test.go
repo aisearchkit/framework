@@ -614,6 +614,19 @@ func TestWorkerQueueDispatchAndPromoteOverflowFIFO(t *testing.T) {
 	}
 }
 
+func TestSharedWorkerQueueDefaultDepth(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_QUEUE_DEPTH", "")
+	loop, err := New(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(loop.epfd)
+	defer unix.Close(loop.wakefd)
+	if loop.queueDepth != 16 {
+		t.Fatalf("default worker queue depth = %d, want 16", loop.queueDepth)
+	}
+}
+
 func TestSharedWorkerQueueDispatchesConcurrentConnections(t *testing.T) {
 	t.Setenv("FRAMEWORK_EPOLL_QUEUE_DEPTH", "8")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

@@ -18,17 +18,15 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// defaultReactorWorkers caps the shared handler pool at four workers. Larger
-// pools increased scheduler contention in the sustained request/upload tests;
-// the loop can temporarily park two workers at high idle-connection counts.
+// defaultReactorWorkers uses four workers when at least two Ps are available.
+// The paired 4,096-connection acceptance workload showed that two workers
+// leave throughput on the table; four workers improve request and upload
+// throughput without the scheduler contention seen with larger pools.
 func defaultReactorWorkers(procs int) int {
-	if procs < 1 {
+	if procs < 2 {
 		return 1
 	}
-	if procs > 4 {
-		return 4
-	}
-	return procs
+	return 4
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {

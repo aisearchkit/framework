@@ -2200,3 +2200,41 @@ The current default remains the shared dispatcher with its existing settings;
 worker-poller remains opt-in. No Reactor performance acceptance claim is made
 until all throughput and p95/p99 gates pass consistently across the complete
 512 / 1,024 / 4,096 connection matrix.
+
+### Current shared-dispatcher defaults (2026-12-28)
+
+The default shared-dispatcher configuration now uses four Workers when
+`GOMAXPROCS >= 2` (one Worker on a single-P process) and a per-Worker queue
+depth of 16. Explicit `FRAMEWORK_EPOLL_WORKERS` and
+`FRAMEWORK_EPOLL_QUEUE_DEPTH` values still override these defaults.
+
+This selects the best balanced configuration from the five-pair, isolated
+4,096-idle-connection comparison already recorded above (server GOMAXPROCS=2,
+client GOMAXPROCS=2, four Workers, queue depth 16, 64 concurrent clients,
+400,000 small requests and 500 buffered 64 KiB uploads per client):
+
+| Metric | Standard median | Reactor median | Reactor vs Standard |
+|---|---:|---:|---:|
+| Small-request throughput | 75,146 req/s | 76,529 req/s | +1.8% |
+| Small-request p95 | 2,133 us | 1,951 us | 8.5% lower |
+| Small-request p99 | 3,742 us | 3,984 us | 6.5% higher |
+| Buffered-upload throughput | 23,710 req/s | 26,560 req/s | +12.0% |
+| Buffered-upload p95 | 6,118 us | 5,439 us | 11.1% lower |
+| Buffered-upload p99 | 8,469 us | 7,579 us | 10.5% lower |
+
+This is the first measured shared-dispatcher configuration in this workstream
+to bring request throughput and all upload metrics to or above the Standard
+baseline. Small-request p99 remains 6.5% higher; it is retained as a bounded
+tail trade-off rather than claiming exact parity. The 64/128 write-batch
+experiments did not materially change this result and remain independent of
+the worker-count/queue-depth defaults.
+
+`ready_queue_wait` is not the normal HTTP request-dispatch wait. The Reactor's
+`ReadyHandler` checks complete frames directly on the epoll dispatcher and
+calls `schedule`; the HTTP worker transfers bytes into protocol-owned
+`reactorConnState.pending` and consumes pipelined frames in the same worker
+turn. `readyPending` is only used when bytes remain in the epoll connection
+input ring after a worker turn, which is uncommon for this HTTP path. Therefore
+its low sample count is expected and must not be used as the performance gate.
+Use `read_ready_wait` (schedule-to-worker-start), worker channel residence,
+end-to-end request p95/p99, and upload p95/p99 for the acceptance decision.
