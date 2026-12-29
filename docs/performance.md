@@ -2996,9 +2996,10 @@ default was changed. The available measurements therefore point away from
 blind poller-count tuning and toward reducing per-fragment readiness/owner-turn
 work while preserving edge-triggered read correctness.
 
-The diagnostic results do not change the formal performance verdict: the
-current full acceptance matrix still fails the 64 KiB upload throughput and
-p95/p99 gates. No performance-success claim is made from the profiling runs.
+The diagnostic results do not change the formal performance verdict: the full
+acceptance matrix passes 64 KiB upload throughput and p95 at all three
+connection counts, but still fails upload p99 at 4,096 and small-request tail
+latency at 4,096. No performance-success claim is made from profiling runs.
 
 ### Defer owner readiness callbacks until a known body frame is complete (2026-12-29)
 
@@ -3039,3 +3040,59 @@ limit is 5%). The diagnostic-only five-run 4,096 upload profile also showed
 substantial runner variance, so the formal three-run matrix remains the
 acceptance evidence. Keep the Reactor experimental; do not claim full
 performance acceptance yet.
+
+### 4,096-connection mixed-workload fairness investigation (2026-12-29)
+
+Added opt-in per-poller diagnostics to the Worker-Poller path. With
+`FRAMEWORK_EPOLL_STATS=1`, shutdown reports each poller's assigned connections,
+epoll wait/event counts, socket/wake/stale events, read calls/bytes/EAGAIN,
+owner-turn duration histogram and maximum, and event-batch processing metrics.
+`batch_queue_*` is specifically the userspace delay from the beginning of the
+returned epoll batch to the start of processing an event; it is not a kernel
+readiness timestamp. The fixed-size histograms add no per-event allocation.
+
+The initial 4,096-connection mixed profile showed that counting only registered
+connections in `leastLoadedWorkerPoller` ignored connections waiting in each
+poller's `accepted` channel. During a burst of new connections, a poller whose
+owner had not yet registered its queued sockets could be selected repeatedly.
+The selection now considers both `len(p.conns)` and `len(p.accepted)`. A focused
+test verifies pending accepts contribute to effective load. In the mixed profile,
+this changed read-byte distribution from one poller handling about 5.9 GiB while
+others handled roughly 41–392 MiB, to all four pollers handling roughly 1.3–1.8
+GiB each. This fixes a real load-placement imbalance, but did not by itself
+close the Standard performance gap.
+
+The repeatable mixed scenario is available through
+`scripts/transport-mixed-fairness.sh`. The 2026-12-29 comparison used 4,096 idle
+connections, 64 small-response readers, 16 concurrent 64 KiB uploaders, 16
+pipelined readers (32 requests per batch), 256 incomplete-header clients, a
+15-second measured interval, server GOMAXPROCS=4 and client GOMAXPROCS=2. All
+measured requests completed without errors. The repeatable script was run three times per backend, alternating backend
+order, with stats disabled during the measured interval. Medians were:
+
+| Workload | Backend | Throughput | p95 | p99 |
+|---|---|---:|---:|---:|
+| Small requests | Standard | 34,827 req/s | 3,891 us | 5,354 us |
+| Small requests | Worker-Poller | 24,769 req/s | 6,612 us | 9,903 us |
+| 64 KiB uploads | Standard | 8,672 req/s | 3,844 us | 5,298 us |
+| 64 KiB uploads | Worker-Poller | 6,162 req/s | 6,585 us | 9,871 us |
+| Pipelined requests | Standard | 286,748 req/s | 3,789 us | 5,227 us |
+| Pipelined requests | Worker-Poller | 185,596 req/s | 6,499 us | 9,679 us |
+
+This is a separate mixed-load diagnostic, not the formal transport acceptance
+matrix. It demonstrates that the isolated-upload win does not carry over to a
+mixed workload: Worker-Poller is about 29–35% lower in throughput, with roughly
+1.7–1.9x the p95/p99 latency. The per-poller histograms from an instrumented
+run show owner-turn p95 mostly around 131–262 us and p99 around 262 us–1 ms,
+while userspace batch-queue p95 can reach 1–2 ms and p99 2–4 ms. Maximum
+individual turns were roughly 10–20 ms. The batch-queue measurement is the
+positioning delay within one userspace epoll result batch, not kernel readiness
+age.
+
+Event-array caps of 8, 16 and 32 were also compared with the original 256-event
+batch. Three-run samples showed only small and noisy end-to-end changes; 32 was
+marginally better in that sample, but not enough to establish a stable gain.
+The production batch size therefore remains 256. The next optimization should
+address the serialized owner-turn cost and scheduling between ready connections,
+not blindly tune the epoll event-array size or add pollers. Keep the Worker-Poller
+experimental; mixed-workload performance acceptance remains unmet.

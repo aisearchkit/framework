@@ -20,29 +20,45 @@ import (
 // lifecycle for its connections. It handles readiness, protocol callbacks
 // and deferred writes without handing a connection to another goroutine.
 type workerPoller struct {
-	loop            *Loop
-	epfd            int
-	started         atomic.Bool
-	running         atomic.Bool
-	assigned        atomic.Uint64
-	wakefd          int
-	accepted        chan net.Conn
-	nextKey         atomic.Uint32
-	connsMu         sync.RWMutex
-	conns           map[int32]*Conn
-	connsFast       []atomic.Pointer[Conn]
-	writeMu         sync.Mutex
-	writeQueue      []*Conn
-	writeQueueLimit int
-	writeBatch      []*Conn
-	wakeQueued      bool
-	writeQueueScan  bool
-	commandMu       sync.Mutex
-	commandQueue    []*Conn
-	commandLimit    int
-	commandBatch    []*Conn
-	commandWake     bool
-	commandScan     bool
+	loop                 *Loop
+	epfd                 int
+	started              atomic.Bool
+	running              atomic.Bool
+	assigned             atomic.Uint64
+	wakefd               int
+	accepted             chan net.Conn
+	nextKey              atomic.Uint32
+	connsMu              sync.RWMutex
+	conns                map[int32]*Conn
+	connsFast            []atomic.Pointer[Conn]
+	writeMu              sync.Mutex
+	writeQueue           []*Conn
+	writeQueueLimit      int
+	writeBatch           []*Conn
+	wakeQueued           bool
+	writeQueueScan       bool
+	commandMu            sync.Mutex
+	commandQueue         []*Conn
+	commandLimit         int
+	commandBatch         []*Conn
+	commandWake          bool
+	commandScan          bool
+	statsSocketEvents    atomic.Uint64
+	statsWakeEvents      atomic.Uint64
+	statsStaleEvents     atomic.Uint64
+	statsConnTurns       atomic.Uint64
+	statsReadCalls       atomic.Uint64
+	statsReadBytes       atomic.Uint64
+	statsReadEAGAIN      atomic.Uint64
+	statsWaitCalls       atomic.Uint64
+	statsWaitEvents      atomic.Uint64
+	statsBatchMax        atomic.Uint64
+	statsBatchSize       [workerLatencyBuckets]atomic.Uint64
+	statsTurnNs          atomic.Uint64
+	statsTurnMaxNs       atomic.Uint64
+	statsTurnLatency     [workerLatencyBuckets]atomic.Uint64
+	statsBatchQueueDelay [workerLatencyBuckets]atomic.Uint64
+	statsBatchLatency    [workerLatencyBuckets]atomic.Uint64
 }
 
 func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
@@ -100,8 +116,10 @@ func (l *Loop) updateWorkerPollerLimit() int {
 	}
 }
 
-// leastLoadedWorkerPoller keeps the accepted socket population balanced when
-// the active poller set expands. Ties rotate so the initial population is even.
+// leastLoadedWorkerPoller balances registered and not-yet-registered sockets.
+// Counting the accepted channel is important: otherwise a busy poller can look
+// artificially empty while its owner is still draining the accept backlog.
+// Ties rotate so the initial population is even.
 func leastLoadedWorkerPoller(pollers []*workerPoller, limit int, sequence uint64) *workerPoller {
 	if limit < 1 {
 		return nil
@@ -115,7 +133,7 @@ func leastLoadedWorkerPoller(pollers []*workerPoller, limit int, sequence uint64
 		index := (start + offset) % limit
 		p := pollers[index]
 		p.connsMu.RLock()
-		count := len(p.conns)
+		count := len(p.conns) + len(p.accepted)
 		p.connsMu.RUnlock()
 		if count < minimum {
 			selected, minimum = index, count
@@ -201,12 +219,14 @@ func (l *Loop) serveWorkerPollers() error {
 	return serveErr
 }
 
+const workerPollerEventBatch = 256
+
 func (p *workerPoller) run() error {
 	p.running.Store(true)
 	defer p.running.Store(false)
 	defer unix.Close(p.wakefd)
 	defer unix.Close(p.epfd)
-	events := make([]unix.EpollEvent, 256)
+	events := make([]unix.EpollEvent, workerPollerEventBatch)
 	for {
 		if p.loop.closed.Load() {
 			p.closeAllOwned()
@@ -222,6 +242,14 @@ func (p *workerPoller) run() error {
 			p.loop.pollerWaitNs.Add(uint64(time.Since(waitStarted)))
 		}
 		p.loop.recordEpollWait(n)
+		if p.loop.statsEnabled {
+			p.statsWaitCalls.Add(1)
+			if n > 0 {
+				p.statsWaitEvents.Add(uint64(n))
+				recordLatencyBucket(&p.statsBatchSize, uint64(n))
+				recordAtomicMax(&p.statsBatchMax, uint64(n))
+			}
+		}
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
@@ -241,6 +269,7 @@ func (p *workerPoller) run() error {
 			if int(key) == p.wakefd {
 				if p.loop.statsEnabled {
 					p.loop.pollerWakeEvents.Add(1)
+					p.statsWakeEvents.Add(1)
 				}
 				p.drainWake()
 				p.registerAccepted()
@@ -248,8 +277,14 @@ func (p *workerPoller) run() error {
 				p.drainPendingWrites()
 				continue
 			}
+			// This measures queueing within the userspace epoll batch, not the
+			// time since the kernel first observed socket readiness.
+			var batchQueueDelay uint64
 			if p.loop.statsEnabled {
 				p.loop.pollerSocketEvents.Add(1)
+				p.statsSocketEvents.Add(1)
+				batchQueueDelay = uint64(time.Since(batchStarted))
+				recordLatencyBucket(&p.statsBatchQueueDelay, batchQueueDelay)
 			}
 			var lookupStarted time.Time
 			if p.loop.statsEnabled {
@@ -277,6 +312,7 @@ func (p *workerPoller) run() error {
 			if conn == nil || conn.closed.Load() {
 				if p.loop.statsEnabled {
 					p.loop.pollerStaleEvents.Add(1)
+					p.statsStaleEvents.Add(1)
 				}
 				continue
 			}
@@ -289,12 +325,19 @@ func (p *workerPoller) run() error {
 			}
 			p.loop.processWorkerPollerConn(conn)
 			if p.loop.statsEnabled {
-				p.loop.pollerConnTurnNs.Add(uint64(time.Since(turnStarted)))
+				duration := uint64(time.Since(turnStarted))
+				p.loop.pollerConnTurnNs.Add(duration)
 				p.loop.pollerConnTurns.Add(1)
+				p.statsConnTurns.Add(1)
+				p.statsTurnNs.Add(duration)
+				recordAtomicMax(&p.statsTurnMaxNs, duration)
+				recordLatencyBucket(&p.statsTurnLatency, duration)
 			}
 		}
 		if p.loop.statsEnabled {
-			p.loop.pollerEventLoopNs.Add(uint64(time.Since(batchStarted)))
+			batchDuration := uint64(time.Since(batchStarted))
+			p.loop.pollerEventLoopNs.Add(batchDuration)
+			recordLatencyBucket(&p.statsBatchLatency, batchDuration)
 		}
 	}
 }

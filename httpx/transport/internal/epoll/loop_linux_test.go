@@ -1607,6 +1607,20 @@ func TestLeastLoadedWorkerPollerBalancesExpandedSet(t *testing.T) {
 	}
 }
 
+func TestLeastLoadedWorkerPollerCountsPendingAccepts(t *testing.T) {
+	pollers := []*workerPoller{
+		{conns: map[int32]*Conn{}, accepted: make(chan net.Conn, 4)},
+		{conns: map[int32]*Conn{}, accepted: make(chan net.Conn, 4)},
+	}
+	// Simulate connections assigned to poller 0 but not yet registered in its
+	// owner map. They must still contribute to its effective load.
+	pollers[0].accepted <- nil
+	pollers[0].accepted <- nil
+	if got := leastLoadedWorkerPoller(pollers, 2, 0); got != pollers[1] {
+		t.Fatalf("selected poller with pending accepts, want the empty poller")
+	}
+}
+
 func TestWorkerPollerLimitUsesConnectionHysteresis(t *testing.T) {
 	loop := &Loop{workerPollers: make([]*workerPoller, 4), conns: make(map[int]*Conn)}
 	loop.workerPollerLimit.Store(2)

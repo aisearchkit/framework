@@ -909,6 +909,9 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
 		if l.statsEnabled {
 			l.readCalls.Add(1)
+			if c.poller != nil {
+				c.poller.statsReadCalls.Add(1)
+			}
 		}
 		var syscallStarted time.Time
 		if l.statsEnabled {
@@ -924,6 +927,9 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 		if n > 0 {
 			if l.statsEnabled {
 				l.readBytes.Add(uint64(n))
+				if c.poller != nil {
+					c.poller.statsReadBytes.Add(uint64(n))
+				}
 			}
 			c.input.commitWrite(n)
 			readAny = true
@@ -935,6 +941,9 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
 				if l.statsEnabled {
 					l.workerReadEAGAINReturns.Add(1)
+					if c.poller != nil {
+						c.poller.statsReadEAGAIN.Add(1)
+					}
 				}
 				c.readHangupPending.Store(false)
 				if readAny && c.readWaiters.Load() > 0 {
@@ -1005,6 +1014,10 @@ func (l *Loop) reportStats() {
 	if l.statsEnabled && l.workerPollerMode {
 		fmt.Fprintf(os.Stderr, "epoll-poller-attribution wait_ns=%d event_loop_ns=%d lookup_ns=%d conn_turn_ns=%d read_ns=%d read_phases=%d ready_ns=%d ready_phases=%d handler_ns=%d handler_phases=%d write_ns=%d write_phases=%d release_ns=%d socket_events=%d wake_events=%d stale_events=%d conn_turns=%d\n",
 			l.pollerWaitNs.Load(), l.pollerEventLoopNs.Load(), l.pollerLookupNs.Load(), l.pollerConnTurnNs.Load(), l.pollerReadPhaseNs.Load(), l.pollerReadPhases.Load(), l.pollerReadyPhaseNs.Load(), l.pollerReadyPhases.Load(), l.pollerHandlerPhaseNs.Load(), l.pollerHandlerPhases.Load(), l.pollerWritePhaseNs.Load(), l.pollerWritePhases.Load(), l.pollerReleasePhaseNs.Load(), l.pollerSocketEvents.Load(), l.pollerWakeEvents.Load(), l.pollerStaleEvents.Load(), l.pollerConnTurns.Load())
+		for i, poller := range l.workerPollers {
+			fmt.Fprintf(os.Stderr, "epoll-poller-detail id=%d assigned=%d wait_calls=%d wait_events=%d batch_max=%d batch_size_p95_upper=%d socket_events=%d wake_events=%d stale_events=%d conn_turns=%d read_calls=%d read_bytes=%d read_eagain=%d turn_ns=%d turn_max_ns=%d turn_p50_upper_ns=%d turn_p95_upper_ns=%d turn_p99_upper_ns=%d batch_queue_p50_upper_ns=%d batch_queue_p95_upper_ns=%d batch_queue_p99_upper_ns=%d batch_p50_upper_ns=%d batch_p95_upper_ns=%d batch_p99_upper_ns=%d\n",
+				i, poller.assigned.Load(), poller.statsWaitCalls.Load(), poller.statsWaitEvents.Load(), poller.statsBatchMax.Load(), latencyHistogramPercentile(&poller.statsBatchSize, .95), poller.statsSocketEvents.Load(), poller.statsWakeEvents.Load(), poller.statsStaleEvents.Load(), poller.statsConnTurns.Load(), poller.statsReadCalls.Load(), poller.statsReadBytes.Load(), poller.statsReadEAGAIN.Load(), poller.statsTurnNs.Load(), poller.statsTurnMaxNs.Load(), latencyHistogramPercentile(&poller.statsTurnLatency, .50), latencyHistogramPercentile(&poller.statsTurnLatency, .95), latencyHistogramPercentile(&poller.statsTurnLatency, .99), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .50), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .95), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .99), latencyHistogramPercentile(&poller.statsBatchLatency, .50), latencyHistogramPercentile(&poller.statsBatchLatency, .95), latencyHistogramPercentile(&poller.statsBatchLatency, .99))
+		}
 	}
 	if l.lockStatsEnabled {
 		for kind, name := range writeMuKindNames {
