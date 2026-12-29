@@ -19,6 +19,48 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestWorkerPollerReadinessDefersUntilKnownFrameIsComplete(t *testing.T) {
+	conn := &Conn{loop: &Loop{}, input: newByteRing(make([]byte, 128))}
+	conn.GrowInput(64)
+	if !conn.deferReadinessUntilFrameComplete() {
+		t.Fatal("readiness was not deferred for an incomplete known frame")
+	}
+
+	conn.mu.Lock()
+	conn.input.commitWrite(32)
+	conn.mu.Unlock()
+	if !conn.deferReadinessUntilFrameComplete() {
+		t.Fatal("readiness was not deferred while the frame remained incomplete")
+	}
+
+	conn.mu.Lock()
+	conn.input.commitWrite(32)
+	conn.mu.Unlock()
+	if conn.deferReadinessUntilFrameComplete() {
+		t.Fatal("readiness remained deferred after the complete frame arrived")
+	}
+	if target := conn.readTarget.Load(); target != 0 {
+		t.Fatalf("completed frame retained read target %d", target)
+	}
+	if got := len(conn.TakeBuffered()); got != 64 {
+		t.Fatalf("TakeBuffered returned %d bytes, want 64", got)
+	}
+}
+
+func TestWorkerPollerReadinessDoesNotDeferAfterReadError(t *testing.T) {
+	conn := &Conn{loop: &Loop{}, input: newByteRing(make([]byte, 128))}
+	conn.GrowInput(64)
+	conn.mu.Lock()
+	conn.readErr = io.EOF
+	conn.mu.Unlock()
+	if conn.deferReadinessUntilFrameComplete() {
+		t.Fatal("readiness was deferred after the connection reached EOF")
+	}
+	if target := conn.readTarget.Load(); target != 0 {
+		t.Fatalf("EOF retained read target %d", target)
+	}
+}
+
 func TestWorkerPollerReadDeadlineTimerUsesOwner(t *testing.T) {
 	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

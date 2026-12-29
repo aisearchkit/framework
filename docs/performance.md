@@ -2999,3 +2999,43 @@ work while preserving edge-triggered read correctness.
 The diagnostic results do not change the formal performance verdict: the
 current full acceptance matrix still fails the 64 KiB upload throughput and
 p95/p99 gates. No performance-success claim is made from the profiling runs.
+
+### Defer owner readiness callbacks until a known body frame is complete (2026-12-29)
+
+The upload attribution showed that the Worker-Poller was invoking the protocol
+readiness callback for many intermediate fragments even after the HTTP header
+had established the complete Content-Length frame size. Added a connection-local
+read target: `GrowInput(frame)` publishes the known frame length, and the
+single-poller owner skips repeated readiness callbacks while the input ring is
+still below that target. Socket reads remain owner-driven on every readiness
+event; the parser is re-entered as soon as the frame is complete or an error /
+close must be handled. `TakeBuffered` clears the target and restoring an
+incomplete frame reinstates it. Shared-dispatcher and non-poller modes are
+unchanged.
+
+The new tests cover partial-frame deferral, readiness resumption at the exact
+frame boundary, target clearing, and EOF bypass. The 1,024-connection profile
+reduced cumulative frame-readiness callback invocations from about 44.7k to
+35.2k in a comparable 300-upload diagnostic sample, with roughly 9.3k callbacks
+deferred. Socket-read syscall counts and ring-growth copies remained in the
+same range; this change removes repeated protocol readiness work rather than
+changing the socket read strategy.
+
+The subsequent full process-isolated matrix (three runs per backend and
+connection count, 400,000 small requests plus 100 x 64 KiB uploads per client)
+showed the following Reactor/Standard ratios:
+
+| Idle connections | Upload throughput | Upload p95 | Upload p99 | Small-request p95 | Small-request p99 |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 1.053x | 0.963x | 0.922x | 0.982x | 1.033x |
+| 1,024 | 1.204x | 0.883x | 0.877x | 0.980x | 0.974x |
+| 4,096 | 1.102x | 1.012x | 1.058x | 1.115x | 1.139x |
+
+This is a meaningful improvement to the 64 KiB upload path: upload throughput
+and p95 now pass all three connection-count gates, and upload p99 passes at 512
+and 1,024. The full acceptance gate still fails at 4,096 connections: small
+request p95/p99 remain 11.5%/13.9% higher, and upload p99 is 5.8% higher (the
+limit is 5%). The diagnostic-only five-run 4,096 upload profile also showed
+substantial runner variance, so the formal three-run matrix remains the
+acceptance evidence. Keep the Reactor experimental; do not claim full
+performance acceptance yet.
