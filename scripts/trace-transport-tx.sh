@@ -15,6 +15,11 @@ CLIENT_GOMAXPROCS="${CLIENT_GOMAXPROCS:-2}"
 WORKERS="${FRAMEWORK_EPOLL_WORKERS:-4}"
 SERVER_BACKEND="${SERVER_BACKEND:-reactor}"
 SCHEDULER_LOAD="${SCHEDULER_LOAD:-0}"
+KERNEL_SCHED_TRACE="${KERNEL_SCHED_TRACE:-0}"
+if [[ "$KERNEL_SCHED_TRACE" == "1" ]]; then
+  command -v perf >/dev/null || { echo "KERNEL_SCHED_TRACE=1 requires Linux perf" >&2; exit 1; }
+  [[ "$CLIENT_TRACE_PROFILE" == "1" ]] || { echo "KERNEL_SCHED_TRACE=1 requires CLIENT_TRACE_PROFILE=1" >&2; exit 1; }
+fi
 mkdir -p "$OUT_DIR"
 BIN="$OUT_DIR/transportstress"
 (cd "$ROOT" && go build -o "$BIN" ./cmd/transportstress)
@@ -33,7 +38,21 @@ GOMAXPROCS="$SERVER_GOMAXPROCS" FRAMEWORK_EPOLL_WORKERS="$WORKERS" \
   "$BIN" -backend "$SERVER_BACKEND" -server-only -listen "$ADDR" "${server_trace_args[@]}" \
   >"$OUT_DIR/server.log" 2>&1 &
 SERVER_PID=$!
+PERF_PID=""
+CLIENT_PID=""
+stop_perf() {
+  if [[ -n "$PERF_PID" ]]; then
+    kill -INT "$PERF_PID" 2>/dev/null || true
+    wait "$PERF_PID" 2>/dev/null || true
+    PERF_PID=""
+  fi
+}
 cleanup() {
+  if [[ -n "$CLIENT_PID" ]]; then
+    kill -TERM "$CLIENT_PID" 2>/dev/null || true
+    wait "$CLIENT_PID" 2>/dev/null || true
+  fi
+  stop_perf
   kill -TERM "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
 }
@@ -45,19 +64,44 @@ for _ in $(seq 1 100); do
   sleep .1
 done
 [[ "$ready" == 1 ]] || { cat "$OUT_DIR/server.log" >&2; exit 1; }
+if [[ "$KERNEL_SCHED_TRACE" == "1" ]]; then
+  perf record -a --clockid mono -o "$OUT_DIR/client-sched.data" \
+    -e sched:sched_wakeup -e sched:sched_switch -- sleep 3600 \
+    >"$OUT_DIR/perf-record.log" 2>&1 &
+  PERF_PID=$!
+  sleep .25
+  if ! kill -0 "$PERF_PID" 2>/dev/null; then
+    wait "$PERF_PID" || true
+    PERF_PID=""
+    cat "$OUT_DIR/perf-record.log" >&2
+    exit 1
+  fi
+fi
 GOMAXPROCS="$CLIENT_GOMAXPROCS" FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP=1 \
   FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP_LOG=1 \
   "$BIN" -backend "$SERVER_BACKEND" -client-url "http://$ADDR" \
   -connections "$IDLE_CONNECTIONS" -hold "$HOLD" -churn 0 \
   -requests "$REQUESTS" -concurrency "$CONCURRENCY" -scheduler-load "$SCHEDULER_LOAD" \
   -latency-only -tls=false "${client_trace_args[@]}" \
-  >"$OUT_DIR/client.json" 2>"$OUT_DIR/client.log"
+  >"$OUT_DIR/client.json" 2>"$OUT_DIR/client.log" &
+CLIENT_PID=$!
+CLIENT_STATUS=0
+wait "$CLIENT_PID" || CLIENT_STATUS=$?
+CLIENT_PID=""
+stop_perf
+[[ "$CLIENT_STATUS" == "0" ]] || exit "$CLIENT_STATUS"
+if [[ "$KERNEL_SCHED_TRACE" == "1" ]]; then
+  perf script -i "$OUT_DIR/client-sched.data" -F comm,pid,tid,cpu,time,event,trace >"$OUT_DIR/client-sched.txt"
+fi
 cleanup
 trap - EXIT
 if [[ "$CLIENT_TRACE_PROFILE" == "1" ]]; then
   export PATH="/usr/local/go/bin:$PATH"
   go tool trace -d=parsed "$OUT_DIR/client.trace" >"$OUT_DIR/client.trace.txt"
   python3 "$(dirname "$0")/summarize-client-netpoll-trace.py" "$OUT_DIR/client.trace.txt"
+  if [[ "$KERNEL_SCHED_TRACE" == "1" ]]; then
+    python3 "$(dirname "$0")/summarize-client-kernel-sched.py" "$OUT_DIR/client.trace.txt" "$OUT_DIR/client-sched.txt"
+  fi
   first_byte_file="$OUT_DIR/client.trace.txt"
   first_byte_pattern='transportstress.first-byte'
 else

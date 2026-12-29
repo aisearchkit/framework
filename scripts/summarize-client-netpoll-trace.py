@@ -96,3 +96,4 @@ if samples:
     no_p = sum(p < 0 for p in wake_ps)
     print(f"Netpoll wake context: M={len(set(wake_ms))} unique; P={len(set(wake_ps))} unique; P=-1(no P)={no_p}/{len(wake_ps)} ({100*no_p/len(wake_ps):.1f}%)")
     print(f"Runnable execution context: M={len(set(run_ms))} unique; P={len(set(run_ps))} unique")
+    print("Linux M/TID mapping: direct (Go 1.27.5 Linux runtime trace ThreadID uses m.procid/gettid)")

@@ -3599,3 +3599,67 @@ cannot tell how long that M sat runnable in the host kernel before executing.
 A future host-level `sched_wakeup`/`sched_switch` trace is required to isolate
 that last piece. No server Reactor architecture, TCP policy, poller count, or
 queue depth was changed. Formal performance acceptance remains not passed.
+
+
+### Linux kernel scheduler trace correlation (2026-12-29)
+
+The next-stage collector is now prepared, but this Box cannot execute the
+kernel trace: `perf` is not installed, `perf_event_paranoid=4`, the process has
+no effective capabilities, and tracefs is mounted but inaccessible to the
+unprivileged user. No `sched_wakeup`/`sched_switch` measurements are claimed
+from this environment.
+
+The Go 1.27.5 Linux runtime does provide a direct M-to-TID mapping, avoiding a
+heuristic thread census. `runtime/os_linux.go:minit` assigns `m.procid` from
+`gettid()`, and the runtime trace writer stores `w.mp.procid` as the trace
+ThreadID (`runtime/tracebuf.go`). Thus the `M=` value on a Go runtime trace
+state-transition line is the Linux OS TID for this build. This is version and
+platform specific; re-check the runtime source when changing Go versions or
+operating systems. The existing `P=` value remains the runtime P ID, not a Linux
+CPU number.
+
+On a Linux host with `perf` and permission to record scheduler tracepoints, run
+the same diagnostic collector with:
+
+```sh
+KERNEL_SCHED_TRACE=1 \
+TRACE_PROFILE=0 CLIENT_TRACE_PROFILE=1 SERVER_TRACE_PROFILE=0 \
+SERVER_BACKEND=reactor \
+REQUESTS=10000 CONCURRENCY=64 IDLE_CONNECTIONS=4096 \
+CLIENT_GOMAXPROCS=2 SERVER_GOMAXPROCS=4 \
+scripts/trace-transport-tx.sh
+```
+
+`KERNEL_SCHED_TRACE=1` records system-wide `sched:sched_wakeup` and
+`sched:sched_switch` events using `perf record --clockid mono`. Recording starts
+after the server is ready and before the client starts; the parser filters the
+kernel trace to client M/TIDs observed in the Go trace. The Go trace uses the
+runtime monotonic clock, and the perf capture explicitly selects
+`CLOCK_MONOTONIC`; both are converted to nanoseconds for correlation. The
+system-wide capture is intentionally opt-in because it requires elevated
+performance-monitoring permissions and can add overhead or generate large
+files. Keep the run short and check available disk space first.
+
+`scripts/summarize-client-kernel-sched.py` separates these observations:
+
+- `sched_wakeup → sched_switch-in` for the M that performs the
+  `Waiting→Runnable` transition: kernel wake-to-OS-thread dispatch delay.
+- `sched_switch-in → Waiting→Runnable`: time from that M resuming on CPU until
+  the runtime makes the network-waiting G Runnable. This includes runtime
+  netpoll processing and any intervening work; it is not a pure syscall cost.
+- `sched_switch-out(prev_state=R) → sched_switch-in`: OS scheduling delay for
+  an M that was preempted while still runnable.
+- For the M that performs `Runnable→Running`, whether it was already on-CPU
+  when the G became Runnable, or whether it had to be dispatched first. The
+  latter can be compared with the Go-level Runnable→Running interval.
+- `P=-1` at `Waiting→Runnable` remains the runtime-level indication that the
+  wake transition did not hold a P. Comparing wake M and run M identifies
+  whether another M ultimately ran the read-loop G.
+
+The kernel summarizer was checked against synthetic `perf script` records and
+its expected wake-to-switch and preemption intervals. A small live Go trace
+smoke test confirmed the trace M IDs and Linux TIDs agree on this Go/Linux
+build. A privileged host capture is still required to validate the real
+`sched_wakeup`/`sched_switch` output format and measure the four intervals.
+No server Reactor architecture, TCP policy, or production scheduling setting
+was changed. Formal performance acceptance remains not passed.
