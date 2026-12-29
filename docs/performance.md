@@ -3212,3 +3212,119 @@ on the remaining 4,096 small-request tail and the rare 512/1,024 outliers, using
 CPU-time and Go scheduler tracing to distinguish actual owner CPU work from
 wall-clock preemption. Do not increase poller count or relax acceptance limits
 based on these results.
+
+### Small-request CPU attribution (2026-12-29, diagnostic only)
+
+Added `scripts/profile-transport-latency.sh` and extended `transportstress -cpu-profile`
+to capture the server CPU profile around the isolated small-request latency phase.
+The script keeps 4,096 idle connections open, profiles Standard and Worker-Poller
+in separate server processes, and excludes upload work from the profile window.
+The trace script was also run with Worker-Poller enabled; traced results are
+attribution only and must not be compared as performance gates.
+
+One 200,000-request / 64-client diagnostic sample at GOMAXPROCS=4 reported:
+
+| Metric | Standard | Worker-Poller |
+|---|---:|---:|
+| Throughput | 81,450 req/s | 80,682 req/s |
+| p50 | 619 us | 418 us |
+| p95 | 2,113 us | 2,867 us |
+| p99 | 3,655 us | 4,856 us |
+
+The profile's largest flat sample bucket was `internal/runtime/syscall/linux.Syscall6`
+(78.6% Standard, 81.0% Worker-Poller). This symbol is a generic syscall wrapper;
+it does not identify which kernel operation consumed the time, and must not be
+interpreted as protocol CPU cost. Reactor call stacks attribute about 56.8%
+cumulative samples to `WriteOwned -> Conn.write -> unix.Write`, and about 12.8%
+to `EpollWait`; `readReadyWorkerOwned` accounts for about 13.5% cumulative.
+These are profile samples/cumulative attribution, not mutually exclusive CPU
+percentages.
+
+Runtime trace regions show `epoll.output.direct-write` averaging about 10.1 us
+(p95 18.2 us), while its enclosing connection mutex hold averages about 11.0 us;
+mutex wait averages only 0.15 us. This makes the direct socket write path and
+its syscall duration the strongest next target to isolate, rather than mutex
+contention. `reactor.processBytes` averages 14.8 us wall time, but its nested
+middleware-handler region averages only 0.25 us; trace-region wall time may
+include preemption and is not CPU time. Request-context acquire/release regions
+are each below 0.5 us on average. The trace's occasional multi-millisecond
+maxima are likewise not proof of multi-millisecond CPU work.
+
+The first scheduler-delay profile did not resolve owner-poller goroutine delay
+cleanly (most delay samples were attributed to an unknown binary node), so it
+is not sufficient to conclude that Go scheduler latency is the cause. Next,
+add owner-turn goroutine identity to the trace and correlate runnable-to-running
+waits with direct-write syscall duration and request completion. Also compare
+write syscall count, bytes per write, short writes and EAGAIN under the same
+small-request workload. No transport behavior or scheduling parameters were
+changed as part of this diagnostic pass.
+
+
+### Small-request end-to-end attribution (2026-12-29)
+
+The next diagnostic pass separated the client request write, server handler
+entry, first response byte, and completion of the response. The new
+`scripts/diagnose-transport-latency.sh` runs the server and client in separate
+processes, keeps 4,096 idle connections open during the 64-client latency phase,
+and enables request timestamps plus `httptrace` only for this diagnostic. Its
+measurements are not formal acceptance samples because the additional headers
+and callbacks perturb the request path.
+
+Five alternating-order 100,000-request samples produced these medians:
+
+| Metric | Standard | Worker-Poller | Difference |
+|---|---:|---:|---:|
+| Throughput | 61,211 req/s | 66,988 req/s | +9.4% |
+| Total p50 | 939 us | 733 us | -206 us |
+| Total p95 | 2,315 us | 2,501 us | +186 us |
+| Total p99 | 3,524 us | 3,712 us | +188 us |
+| Client write p95 | 15 us | 16 us | +1 us |
+| Client write → server handler p95 | 921 us | 305 us | -616 us |
+| Server handler → first response byte p95 | 1,906 us | 2,059 us | +153 us |
+| First response byte → completion p95 | 16 us | 18 us | +2 us |
+
+This changes the diagnosis materially: the Reactor reaches the request handler
+faster, and client write time is essentially equal. The remaining p95 difference
+appears after handler entry and before the first response byte reaches the
+client. It is not caused by a slow application handler or a slow client body
+read. The server-side phase counters narrow this further: handler p95 is about
+2 us, response serialization p95 about 0.5 us, response flush p95 about 32 us,
+and the socket write syscall p95 about 8 us (p99 about 32 us). Direct writes
+account for all 208,260 measured writes in the separate 200,000-request sample;
+there were no short writes or EAGAIN returns. Thus the remaining roughly
+150–200 us p95 delta is not explained by handler CPU, serialization, or the
+socket write syscall itself. It is in the response-delivery interval between
+flush completion and the client's first-byte observation, including TCP/kernel
+and client wake-up effects.
+
+Go trace attribution was also split between server and client processes. In the
+latency window, server owner Runnable→Running waits were generally in the
+single-digit to low-tens-of-microseconds p95 range, while the Standard server's
+handler-worker goroutines showed higher aggregate scheduler waits. Client
+worker p95 scheduler wait was only a few microseconds for both backends; p99
+outliers were larger and somewhat higher for Reactor. This does not support
+server owner scheduler starvation as the primary p95 cause. Trace-enabled
+runs are attribution-only and are not compared against the no-trace benchmark.
+
+A targeted 8-poller experiment did not improve the tail: throughput was similar,
+while p95/p99 remained above Standard. The default poller count was not changed.
+The diagnostics now distinguish these dimensions without turning on CPU-clock
+sampling in ordinary profiles:
+
+- `FRAMEWORK_EPOLL_STATS=1` enables syscall, event-batch, owner-turn, and
+  response-phase histograms.
+- `FRAMEWORK_EPOLL_CPU_STATS=1` additionally samples current-thread CPU time;
+  set it together with `FRAMEWORK_EPOLL_STATS=1`. These samples are discarded
+  when the goroutine migrates between OS threads and are attribution-only.
+- `scripts/trace-transport-phases.sh` traces the external server and client
+  separately, with request-phase markers and per-goroutine scheduler waits.
+- `scripts/profile-transport-latency.sh` captures a server CPU profile around
+  the isolated latency phase without enabling the instrumentation counters.
+
+The full formal acceptance matrix remains **not accepted**. No write policy,
+TCP option, poller count, or buffer size was changed in this pass: the remaining
+p95 delta is now localized to response delivery after the server has flushed,
+but the evidence does not yet justify a speculative socket-option or scheduling
+change. The next safe experiment is to correlate server flush completion with
+kernel TCP transmit/ACK timing and client first-byte wake-up, then change only
+the mechanism shown to account for the residual delay.

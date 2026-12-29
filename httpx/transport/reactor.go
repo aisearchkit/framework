@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"os"
 	"runtime/trace"
@@ -85,6 +86,45 @@ type Reactor struct {
 	requestBodyParsedBytes    atomic.Uint64
 	requestBodyParsedRequests atomic.Uint64
 	pipelineCopyBytes         atomic.Uint64
+	responseHandlerLatency    [32]atomic.Uint64
+	responseSerializeLatency  [32]atomic.Uint64
+	responseFlushLatency      [32]atomic.Uint64
+}
+
+func recordReactorPhase(hist *[32]atomic.Uint64, duration uint64) {
+	bucket := bits.Len64(duration)
+	if bucket >= len(hist) {
+		bucket = len(hist) - 1
+	}
+	hist[bucket].Add(1)
+}
+
+func reportReactorPhase(name string, hist *[32]atomic.Uint64) {
+	var total uint64
+	for i := range hist {
+		total += hist[i].Load()
+	}
+	if total == 0 {
+		return
+	}
+	percentile := func(q float64) uint64 {
+		target := uint64(float64(total) * q)
+		if target == 0 {
+			target = 1
+		}
+		var seen uint64
+		for i := range hist {
+			seen += hist[i].Load()
+			if seen >= target {
+				if i >= 63 {
+					return ^uint64(0)
+				}
+				return uint64(1) << i
+			}
+		}
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "reactor-response-phase name=%s samples=%d p50_upper_ns=%d p95_upper_ns=%d p99_upper_ns=%d\n", name, total, percentile(.50), percentile(.95), percentile(.99))
 }
 
 func NewReactor() *Reactor    { return &Reactor{statsEnabled: os.Getenv("FRAMEWORK_EPOLL_STATS") == "1"} }
@@ -554,9 +594,16 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn reactorConn, 
 	defer endTraceRegion(phase)
 	ctx.Response.Header.SetProtocol(ctx.Request.Header.Protocol())
 	if server.Handler != nil {
+		var handlerStarted time.Time
+		if r.statsEnabled {
+			handlerStarted = time.Now()
+		}
 		handlerRegion := startTraceRegion("reactor.middleware-handler")
 		server.Handler(ctx)
 		endTraceRegion(handlerRegion)
+		if r.statsEnabled {
+			recordReactorPhase(&r.responseHandlerLatency, uint64(time.Since(handlerStarted)))
+		}
 	} else {
 		ctx.Error("Not Found", fasthttp.StatusNotFound)
 	}
@@ -604,13 +651,27 @@ func (r *Reactor) serveNativeRequest(server *fasthttp.Server, conn reactorConn, 
 		adapter.directAllowed = !ctx.Response.IsBodyStream() &&
 			len(ctx.Response.Body())+ctx.Response.Header.Len()+128 <= writer.Size()
 	}
+	var serializeStarted time.Time
+	if r.statsEnabled {
+		serializeStarted = time.Now()
+	}
 	serializeRegion := startTraceRegion("reactor.response.serialize")
 	writeErr := ctx.Response.Write(writer)
 	endTraceRegion(serializeRegion)
+	if r.statsEnabled {
+		recordReactorPhase(&r.responseSerializeLatency, uint64(time.Since(serializeStarted)))
+	}
 	if writeErr == nil {
+		var flushStarted time.Time
+		if r.statsEnabled {
+			flushStarted = time.Now()
+		}
 		outputRegion := startTraceRegion("reactor.response.output-queue")
 		writeErr = writer.Flush()
 		endTraceRegion(outputRegion)
+		if r.statsEnabled {
+			recordReactorPhase(&r.responseFlushLatency, uint64(time.Since(flushStarted)))
+		}
 	}
 	if writeErr == nil {
 		// A short response may have gone through Conn.Write directly. The
@@ -724,6 +785,9 @@ func (r *Reactor) Shutdown(ctx context.Context, server *fasthttp.Server) error {
 		if err == nil {
 			if r.statsEnabled {
 				fmt.Fprintf(os.Stderr, "reactor-upload-path frames=%d frame_bytes=%d frame_ready_calls=%d frame_ready_bytes=%d body_raw_attach_bytes=%d body_parser_bytes=%d body_parser_requests=%d pipeline_copy_bytes=%d\n", r.requestFrames.Load(), r.requestFrameBytes.Load(), r.frameReadyCalls.Load(), r.frameReadyBytes.Load(), r.requestBodyRawBytes.Load(), r.requestBodyParsedBytes.Load(), r.requestBodyParsedRequests.Load(), r.pipelineCopyBytes.Load())
+				reportReactorPhase("handler", &r.responseHandlerLatency)
+				reportReactorPhase("serialize", &r.responseSerializeLatency)
+				reportReactorPhase("flush", &r.responseFlushLatency)
 			}
 			r.mu.Lock()
 			if r.nativeLoop == nativeLoop {

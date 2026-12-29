@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/signal"
@@ -52,6 +53,7 @@ type config struct {
 	traceProfile          string
 	serverOnly            bool
 	uploadOnly            bool
+	latencyOnly           bool
 	listenAddr            string
 	clientURL             string
 	cpuProfile            string
@@ -87,16 +89,40 @@ type remoteProcessMetrics struct {
 }
 
 type latencyResult struct {
-	Requests       int     `json:"requests"`
-	Attempted      int     `json:"attempted"`
-	WarmupRequests int     `json:"warmup_requests"`
-	Duration       float64 `json:"duration_seconds"`
-	RPS            float64 `json:"requests_per_second"`
-	P50US          int64   `json:"p50_us"`
-	P95US          int64   `json:"p95_us"`
-	P99US          int64   `json:"p99_us"`
-	Errors         int64   `json:"errors"`
-	ErrorSample    string  `json:"error_sample,omitempty"`
+	Requests                int     `json:"requests"`
+	Attempted               int     `json:"attempted"`
+	WarmupRequests          int     `json:"warmup_requests"`
+	Duration                float64 `json:"duration_seconds"`
+	RPS                     float64 `json:"requests_per_second"`
+	P50US                   int64   `json:"p50_us"`
+	P95US                   int64   `json:"p95_us"`
+	P99US                   int64   `json:"p99_us"`
+	Errors                  int64   `json:"errors"`
+	ErrorSample             string  `json:"error_sample,omitempty"`
+	ServerStartP50US        int64   `json:"server_start_p50_us,omitempty"`
+	ServerStartP95US        int64   `json:"server_start_p95_us,omitempty"`
+	ServerStartP99US        int64   `json:"server_start_p99_us,omitempty"`
+	ServerResidualP50US     int64   `json:"server_residual_p50_us,omitempty"`
+	ServerResidualP95US     int64   `json:"server_residual_p95_us,omitempty"`
+	ServerResidualP99US     int64   `json:"server_residual_p99_us,omitempty"`
+	ClientWriteP50US        int64   `json:"client_write_p50_us,omitempty"`
+	ClientWriteP95US        int64   `json:"client_write_p95_us,omitempty"`
+	ClientWriteP99US        int64   `json:"client_write_p99_us,omitempty"`
+	WriteToFirstByteP50US   int64   `json:"write_to_first_byte_p50_us,omitempty"`
+	WriteToFirstByteP95US   int64   `json:"write_to_first_byte_p95_us,omitempty"`
+	WriteToFirstByteP99US   int64   `json:"write_to_first_byte_p99_us,omitempty"`
+	WriteToHandlerP50US     int64   `json:"write_to_handler_p50_us,omitempty"`
+	WriteToHandlerP95US     int64   `json:"write_to_handler_p95_us,omitempty"`
+	WriteToHandlerP99US     int64   `json:"write_to_handler_p99_us,omitempty"`
+	HandlerToFirstByteP50US int64   `json:"handler_to_first_byte_p50_us,omitempty"`
+	HandlerToFirstByteP95US int64   `json:"handler_to_first_byte_p95_us,omitempty"`
+	HandlerToFirstByteP99US int64   `json:"handler_to_first_byte_p99_us,omitempty"`
+	FirstByteP50US          int64   `json:"first_byte_p50_us,omitempty"`
+	FirstByteP95US          int64   `json:"first_byte_p95_us,omitempty"`
+	FirstByteP99US          int64   `json:"first_byte_p99_us,omitempty"`
+	AfterFirstByteP50US     int64   `json:"after_first_byte_p50_us,omitempty"`
+	AfterFirstByteP95US     int64   `json:"after_first_byte_p95_us,omitempty"`
+	AfterFirstByteP99US     int64   `json:"after_first_byte_p99_us,omitempty"`
 }
 
 type report struct {
@@ -146,6 +172,7 @@ func main() {
 	flag.StringVar(&cfg.traceProfile, "trace-profile", "", "write a Go execution trace with Reactor request phase regions")
 	flag.BoolVar(&cfg.serverOnly, "server-only", false, "run only the HTTP server until SIGINT/SIGTERM")
 	flag.BoolVar(&cfg.uploadOnly, "upload-only", false, "run only buffered uploads after establishing the idle connection population")
+	flag.BoolVar(&cfg.latencyOnly, "latency-only", false, "run only the small-request latency phase after establishing and holding idle connections")
 	flag.StringVar(&cfg.listenAddr, "listen", "127.0.0.1:0", "server-only listen address")
 	flag.StringVar(&cfg.clientURL, "client-url", "", "run the workload against an already-running external server")
 	flag.DurationVar(&cfg.mixedDuration, "mixed-duration", 0, "run concurrent mixed read/upload/slow-client workload for this duration")
@@ -175,6 +202,18 @@ func main() {
 		}
 		return
 	}
+	var traceFile *os.File
+	if cfg.traceProfile != "" {
+		var err error
+		traceFile, err = os.Create(cfg.traceProfile)
+		if err != nil {
+			fatalf("create trace profile: %v", err)
+		}
+		if err := trace.Start(traceFile); err != nil {
+			fatalf("start runtime trace: %v", err)
+		}
+		defer func() { trace.Stop(); _ = traceFile.Close() }()
+	}
 	if cfg.clientURL != "" {
 		r, err := runExternal(cfg, cfg.clientURL)
 		if err != nil {
@@ -197,24 +236,7 @@ func main() {
 		fatalf("invalid mixed workload parameters")
 	}
 
-	var traceFile *os.File
-	if cfg.traceProfile != "" {
-		var err error
-		traceFile, err = os.Create(cfg.traceProfile)
-		if err != nil {
-			fatalf("create trace profile: %v", err)
-		}
-		if err := trace.Start(traceFile); err != nil {
-			fatalf("start runtime trace: %v", err)
-		}
-	}
 	r, err := run(cfg)
-	if traceFile != nil {
-		trace.Stop()
-		if closeErr := traceFile.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}
 	if err != nil {
 		// Preserve partial measurements even when a workload fails. The CI
 		// aggregator can then distinguish a failed sample from a missing run.
@@ -333,6 +355,21 @@ func (s *standardReadStats) report() {
 }
 
 func serveOnly(cfg config) error {
+	var traceFile *os.File
+	if cfg.traceProfile != "" {
+		var err error
+		traceFile, err = os.Create(cfg.traceProfile)
+		if err != nil {
+			return fmt.Errorf("create trace profile: %w", err)
+		}
+		if err := trace.Start(traceFile); err != nil {
+			_ = traceFile.Close()
+			return fmt.Errorf("start runtime trace: %w", err)
+		}
+	}
+	if traceFile != nil {
+		defer func() { trace.Stop(); _ = traceFile.Close() }()
+	}
 	if cfg.cpuProfile != "" {
 		transportProfileMu.Lock()
 		transportProfilePath = cfg.cpuProfile
@@ -461,6 +498,40 @@ func runExternal(cfg config, rawURL string) (report, error) {
 		heldConns = conns
 	}
 	phase("idle-connections-complete")
+	if cfg.latencyOnly {
+		if trace.IsEnabled() {
+			trace.Log(context.Background(), "transportstress.phase", "latency-start")
+		}
+		if cfg.cpuProfile != "" {
+			if err := controlRemoteCPUProfile(addr, "start"); err != nil {
+				return out, fmt.Errorf("start server CPU profile: %w", err)
+			}
+		}
+		if trace.IsEnabled() {
+			if err := markRemoteTrace(addr, "latency-start"); err != nil {
+				return out, err
+			}
+		}
+		phase("latency-start", cfg.requests, cfg.concurrency)
+		out.Latency = runLatency(addr, false, cfg.requests, cfg.concurrency)
+		if cfg.cpuProfile != "" {
+			if err := controlRemoteCPUProfile(addr, "stop"); err != nil {
+				return out, fmt.Errorf("stop server CPU profile: %w", err)
+			}
+		}
+		if trace.IsEnabled() {
+			if err := markRemoteTrace(addr, "latency-complete"); err != nil {
+				return out, err
+			}
+		}
+		phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
+		if trace.IsEnabled() {
+			trace.Log(context.Background(), "transportstress.phase", "latency-complete")
+		}
+		closeAll(heldConns)
+		heldConns = nil
+		return out, nil
+	}
 	if cfg.uploadOnly {
 		phase("isolated-buffered-upload-start", cfg.uploadSize, cfg.concurrency, cfg.uploadRounds)
 		if cfg.cpuProfile != "" {
@@ -517,7 +588,17 @@ func runExternal(cfg config, rawURL string) (report, error) {
 	out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
 	phase("connection-churn-complete", out.ChurnDuration)
 	phase("latency-start", cfg.requests, cfg.concurrency)
+	if cfg.cpuProfile != "" {
+		if err := controlRemoteCPUProfile(addr, "start"); err != nil {
+			return out, fmt.Errorf("start server CPU profile: %w", err)
+		}
+	}
 	out.Latency = runLatency(addr, false, cfg.requests, cfg.concurrency)
+	if cfg.cpuProfile != "" {
+		if err := controlRemoteCPUProfile(addr, "stop"); err != nil {
+			return out, fmt.Errorf("stop server CPU profile: %w", err)
+		}
+	}
 	phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
 	phase("buffered-upload-start", cfg.uploadSize, cfg.concurrency)
 	out.BufferedUpload = runBufferedUploadAt(cfg, addr)
@@ -711,6 +792,22 @@ func controlRemoteCPUProfile(addr, action string) error {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		return fmt.Errorf("server profile control returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func markRemoteTrace(addr, name string) error {
+	request, err := http.NewRequest(http.MethodPost, "http://"+addr+"/__transportstress/trace/mark?name="+url.QueryEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("trace marker returned %s", response.Status)
 	}
 	return nil
 }
@@ -913,7 +1010,22 @@ func startServerOn(backend, listenAddr string, useTLS, streamBody bool) (string,
 		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
 	}
 	server := &fasthttp.Server{StreamRequestBody: streamBody, Handler: func(ctx *fasthttp.RequestCtx) {
+		measureRequestStages := os.Getenv("FRAMEWORK_TRANSPORTSTRESS_REQUEST_TIMESTAMPS") == "1"
+		if measureRequestStages {
+			if started, err := strconv.ParseInt(string(ctx.Request.Header.Peek("X-Transportstress-Start-Ns")), 10, 64); err == nil {
+				ctx.Response.Header.Set("X-Transportstress-Server-Start-Delay-Ns", strconv.FormatInt(time.Now().UnixNano()-started, 10))
+			}
+		}
+		if trace.IsEnabled() {
+			trace.Log(context.Background(), "transportstress.handler", "request")
+		}
 		switch string(ctx.Path()) {
+		case "/__transportstress/trace/mark":
+			name := string(ctx.QueryArgs().Peek("name"))
+			if name != "" && trace.IsEnabled() {
+				trace.Logf(context.Background(), "transportstress.phase", "%s", name)
+			}
+			ctx.SetStatusCode(fasthttp.StatusNoContent)
 		case "/__transportstress/profile/start":
 			if err := startTransportCPUProfile(); err != nil {
 				ctx.SetStatusCode(fasthttp.StatusInternalServerError)
@@ -1097,6 +1209,15 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 	fmt.Fprintln(os.Stderr, "transportstress phase=latency-warmup-complete workers=", concurrency)
 
 	latencies := make([]int64, requests)
+	serverStartDelays := make([]int64, requests)
+	serverResiduals := make([]int64, requests)
+	clientWrite := make([]int64, requests)
+	writeToFirstByte := make([]int64, requests)
+	writeToHandler := make([]int64, requests)
+	handlerToFirstByte := make([]int64, requests)
+	firstByte := make([]int64, requests)
+	afterFirstByte := make([]int64, requests)
+	measureServerStart := os.Getenv("FRAMEWORK_TRANSPORTSTRESS_REQUEST_TIMESTAMPS") == "1"
 	var next, attempted, succeeded atomic.Int64
 	var stop atomic.Bool
 	var errs atomic.Int64
@@ -1108,6 +1229,9 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if trace.IsEnabled() {
+				trace.Log(context.Background(), "transportstress.client-worker", "start")
+			}
 			for {
 				if stop.Load() {
 					return
@@ -1118,8 +1242,34 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 				}
 				attempted.Add(1)
 				beg := time.Now()
-				resp, err := client.Get(url)
+				var resp *http.Response
+				var err error
+				if measureServerStart {
+					req, requestErr := http.NewRequest(http.MethodGet, url, nil)
+					if requestErr != nil {
+						err = requestErr
+					} else {
+						req.Header.Set("X-Transportstress-Start-Ns", strconv.FormatInt(beg.UnixNano(), 10))
+						clientTrace := &httptrace.ClientTrace{
+							WroteRequest: func(info httptrace.WroteRequestInfo) {
+								if info.Err == nil {
+									clientWrite[idx] = time.Since(beg).Microseconds()
+								}
+							},
+							GotFirstResponseByte: func() { firstByte[idx] = time.Since(beg).Microseconds() },
+						}
+						req = req.WithContext(httptrace.WithClientTrace(req.Context(), clientTrace))
+						resp, err = client.Do(req)
+					}
+				} else {
+					resp, err = client.Get(url)
+				}
 				if err == nil {
+					if measureServerStart {
+						if value, parseErr := strconv.ParseInt(resp.Header.Get("X-Transportstress-Server-Start-Delay-Ns"), 10, 64); parseErr == nil && value >= 0 {
+							serverStartDelays[idx] = value / int64(time.Microsecond)
+						}
+					}
 					_, err = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 					if resp.StatusCode != http.StatusNoContent {
@@ -1127,6 +1277,17 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 					}
 				}
 				latencies[idx] = time.Since(beg).Microseconds()
+				if measureServerStart {
+					if serverStartDelays[idx] > 0 {
+						serverResiduals[idx] = latencies[idx] - serverStartDelays[idx]
+					}
+					if firstByte[idx] > 0 {
+						writeToFirstByte[idx] = firstByte[idx] - clientWrite[idx]
+						writeToHandler[idx] = serverStartDelays[idx] - clientWrite[idx]
+						handlerToFirstByte[idx] = firstByte[idx] - serverStartDelays[idx]
+						afterFirstByte[idx] = latencies[idx] - firstByte[idx]
+					}
+				}
 				if err != nil {
 					errs.Add(1)
 					stop.Store(true)
@@ -1146,7 +1307,32 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 	sampleCount := int(attempted.Load())
 	sort.Slice(latencies[:sampleCount], func(i, j int) bool { return latencies[i] < latencies[j] })
 	successCount := int(succeeded.Load())
-	return latencyResult{Requests: successCount, Attempted: sampleCount, WarmupRequests: concurrency, Duration: elapsed.Seconds(), RPS: float64(successCount) / elapsed.Seconds(), P50US: percentile(latencies[:sampleCount], .50), P95US: percentile(latencies[:sampleCount], .95), P99US: percentile(latencies[:sampleCount], .99), Errors: errs.Load(), ErrorSample: firstErr}
+	result := latencyResult{Requests: successCount, Attempted: sampleCount, WarmupRequests: concurrency, Duration: elapsed.Seconds(), RPS: float64(successCount) / elapsed.Seconds(), P50US: percentile(latencies[:sampleCount], .50), P95US: percentile(latencies[:sampleCount], .95), P99US: percentile(latencies[:sampleCount], .99), Errors: errs.Load(), ErrorSample: firstErr}
+	if measureServerStart {
+		valid := serverStartDelays[:successCount]
+		sort.Slice(valid, func(i, j int) bool { return valid[i] < valid[j] })
+		result.ServerStartP50US = percentile(valid, .50)
+		result.ServerStartP95US = percentile(valid, .95)
+		result.ServerStartP99US = percentile(valid, .99)
+		residual := serverResiduals[:successCount]
+		residual = append([]int64(nil), residual...)
+		sort.Slice(residual, func(i, j int) bool { return residual[i] < residual[j] })
+		result.ServerResidualP50US = percentile(residual, .50)
+		result.ServerResidualP95US = percentile(residual, .95)
+		result.ServerResidualP99US = percentile(residual, .99)
+		percentiles := func(values []int64) (int64, int64, int64) {
+			v := append([]int64(nil), values[:successCount]...)
+			sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
+			return percentile(v, .50), percentile(v, .95), percentile(v, .99)
+		}
+		result.ClientWriteP50US, result.ClientWriteP95US, result.ClientWriteP99US = percentiles(clientWrite)
+		result.WriteToFirstByteP50US, result.WriteToFirstByteP95US, result.WriteToFirstByteP99US = percentiles(writeToFirstByte)
+		result.WriteToHandlerP50US, result.WriteToHandlerP95US, result.WriteToHandlerP99US = percentiles(writeToHandler)
+		result.HandlerToFirstByteP50US, result.HandlerToFirstByteP95US, result.HandlerToFirstByteP99US = percentiles(handlerToFirstByte)
+		result.FirstByteP50US, result.FirstByteP95US, result.FirstByteP99US = percentiles(firstByte)
+		result.AfterFirstByteP50US, result.AfterFirstByteP95US, result.AfterFirstByteP99US = percentiles(afterFirstByte)
+	}
+	return result
 }
 
 func runBufferedUpload(cfg config) latencyResult {

@@ -3,11 +3,13 @@
 package epoll
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"runtime/trace"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +23,7 @@ import (
 // and deferred writes without handing a connection to another goroutine.
 type workerPoller struct {
 	loop                       *Loop
+	id                         int
 	epfd                       int
 	started                    atomic.Bool
 	running                    atomic.Bool
@@ -55,6 +58,12 @@ type workerPoller struct {
 	statsBatchMax              atomic.Uint64
 	statsBatchSize             [workerLatencyBuckets]atomic.Uint64
 	statsTurnNs                atomic.Uint64
+	statsTurnCPUNs             atomic.Uint64
+	statsTurnOffCPUNs          atomic.Uint64
+	statsTurnOffCPULatency     [workerLatencyBuckets]atomic.Uint64
+	statsTurnCPUSamples        atomic.Uint64
+	statsTurnCPUMigrations     atomic.Uint64
+	statsTurnCPULatency        [workerLatencyBuckets]atomic.Uint64
 	statsTurnMaxNs             atomic.Uint64
 	statsTurnLatency           [workerLatencyBuckets]atomic.Uint64
 	statsReadLatency           [workerLatencyBuckets]atomic.Uint64
@@ -176,6 +185,7 @@ func (l *Loop) serveWorkerPollers() error {
 			close(l.serveDone)
 			return err
 		}
+		poller.id = i
 		pollers = append(pollers, poller)
 	}
 	l.workerPollers = pollers
@@ -239,6 +249,9 @@ func (l *Loop) serveWorkerPollers() error {
 const workerPollerEventBatch = 256
 
 func (p *workerPoller) run() error {
+	if trace.IsEnabled() {
+		trace.Logf(context.Background(), "epoll.owner", "poller-start id=%d", p.id)
+	}
 	p.running.Store(true)
 	defer p.running.Store(false)
 	defer unix.Close(p.wakefd)
@@ -345,12 +358,36 @@ func (p *workerPoller) run() error {
 				continue
 			}
 			var turnStarted time.Time
+			var turnTID int
+			var turnCPUStart uint64
+			var turnCPUOK bool
 			if p.loop.statsEnabled {
 				turnStarted = time.Now()
 			}
+			if p.loop.cpuStatsEnabled {
+				turnTID, turnCPUStart, turnCPUOK = threadCPUTime()
+			}
+			turnRegion := startTraceRegion("epoll.owner.turn")
 			p.loop.processWorkerPollerConn(conn)
+			endTraceRegion(turnRegion)
 			if p.loop.statsEnabled {
 				duration := uint64(time.Since(turnStarted))
+				if turnCPUOK {
+					endTID, cpuEnd, ok := threadCPUTime()
+					if ok && endTID == turnTID && cpuEnd >= turnCPUStart {
+						cpu := cpuEnd - turnCPUStart
+						p.statsTurnCPUNs.Add(cpu)
+						p.statsTurnCPUSamples.Add(1)
+						recordLatencyBucket(&p.statsTurnCPULatency, cpu)
+						if duration > cpu {
+							offCPU := duration - cpu
+							p.statsTurnOffCPUNs.Add(offCPU)
+							recordLatencyBucket(&p.statsTurnOffCPULatency, offCPU)
+						}
+					} else {
+						p.statsTurnCPUMigrations.Add(1)
+					}
+				}
 				p.loop.pollerConnTurnNs.Add(duration)
 				p.loop.pollerConnTurns.Add(1)
 				p.statsConnTurns.Add(1)
