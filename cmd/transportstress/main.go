@@ -268,9 +268,13 @@ func stopTransportCPUProfile() error {
 }
 
 type standardReadStats struct {
-	calls   atomic.Uint64
-	bytes   atomic.Uint64
-	buckets [7]atomic.Uint64
+	calls      atomic.Uint64
+	bytes      atomic.Uint64
+	readNs     atomic.Uint64
+	writes     atomic.Uint64
+	writeBytes atomic.Uint64
+	writeNs    atomic.Uint64
+	buckets    [7]atomic.Uint64
 }
 
 type countingListener struct {
@@ -290,7 +294,9 @@ func (l countingListener) Accept() (net.Conn, error) {
 	return countingConn{Conn: c, stats: l.stats}, nil
 }
 func (c countingConn) Read(p []byte) (int, error) {
+	started := time.Now()
 	n, err := c.Conn.Read(p)
+	c.stats.readNs.Add(uint64(time.Since(started)))
 	c.stats.calls.Add(1)
 	c.stats.bytes.Add(uint64(n))
 	b := 6
@@ -313,8 +319,17 @@ func (c countingConn) Read(p []byte) (int, error) {
 	c.stats.buckets[b].Add(1)
 	return n, err
 }
+func (c countingConn) Write(p []byte) (int, error) {
+	started := time.Now()
+	n, err := c.Conn.Write(p)
+	c.stats.writeNs.Add(uint64(time.Since(started)))
+	c.stats.writes.Add(1)
+	c.stats.writeBytes.Add(uint64(n))
+	return n, err
+}
 func (s *standardReadStats) report() {
-	fmt.Fprintf(os.Stderr, "standard-netconn-read calls=%d bytes=%d size_zero=%d size_le_1k=%d size_le_4k=%d size_le_8k=%d size_le_16k=%d size_le_32k=%d size_gt_32k=%d\n", s.calls.Load(), s.bytes.Load(), s.buckets[0].Load(), s.buckets[1].Load(), s.buckets[2].Load(), s.buckets[3].Load(), s.buckets[4].Load(), s.buckets[5].Load(), s.buckets[6].Load())
+	fmt.Fprintf(os.Stderr, "standard-netconn-read calls=%d bytes=%d elapsed_ns=%d size_zero=%d size_le_1k=%d size_le_4k=%d size_le_8k=%d size_le_16k=%d size_le_32k=%d size_gt_32k=%d\n", s.calls.Load(), s.bytes.Load(), s.readNs.Load(), s.buckets[0].Load(), s.buckets[1].Load(), s.buckets[2].Load(), s.buckets[3].Load(), s.buckets[4].Load(), s.buckets[5].Load(), s.buckets[6].Load())
+	fmt.Fprintf(os.Stderr, "standard-netconn-write calls=%d bytes=%d elapsed_ns=%d\n", s.writes.Load(), s.writeBytes.Load(), s.writeNs.Load())
 }
 
 func serveOnly(cfg config) error {

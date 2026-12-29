@@ -225,6 +225,10 @@ type Loop struct {
 	readEAGAIN                    atomic.Uint64
 	readEINTR                     atomic.Uint64
 	readShort                     atomic.Uint64
+	readSyscallNs                 atomic.Uint64
+	readSyscallSamples            atomic.Uint64
+	workerReadShortReturns        atomic.Uint64
+	workerReadEAGAINReturns       atomic.Uint64
 	readSizeHistogram             [8]atomic.Uint64
 	readBufferGrowCalls           atomic.Uint64
 	readBufferGrowCopyBytes       atomic.Uint64
@@ -236,6 +240,8 @@ type Loop struct {
 	writeBytes                    atomic.Uint64
 	writeShort                    atomic.Uint64
 	writeEAGAIN                   atomic.Uint64
+	writeSyscallNs                atomic.Uint64
+	writeSyscallSamples           atomic.Uint64
 	directWriteCalls              atomic.Uint64
 	directWriteShort              atomic.Uint64
 	directWriteEAGAIN             atomic.Uint64
@@ -824,7 +830,15 @@ func (l *Loop) readReady(c *Conn) (bool, error) {
 		if l.statsEnabled {
 			l.readCalls.Add(1)
 		}
+		var syscallStarted time.Time
+		if l.statsEnabled {
+			syscallStarted = time.Now()
+		}
 		n, err := unix.Read(c.fd, free)
+		if l.statsEnabled {
+			l.readSyscallNs.Add(uint64(time.Since(syscallStarted)))
+			l.readSyscallSamples.Add(1)
+		}
 		l.recordReadResult(n, len(free), err)
 		endTraceRegion(readRegion)
 		if n > 0 {
@@ -894,7 +908,15 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 		if l.statsEnabled {
 			l.readCalls.Add(1)
 		}
+		var syscallStarted time.Time
+		if l.statsEnabled {
+			syscallStarted = time.Now()
+		}
 		n, err := unix.Read(c.fd, free)
+		if l.statsEnabled {
+			l.readSyscallNs.Add(uint64(time.Since(syscallStarted)))
+			l.readSyscallSamples.Add(1)
+		}
 		l.recordReadResult(n, len(free), err)
 		endTraceRegion(readRegion)
 		if n > 0 {
@@ -909,6 +931,9 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 				continue
 			}
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				if l.statsEnabled {
+					l.workerReadEAGAINReturns.Add(1)
+				}
 				c.readHangupPending.Store(false)
 				if readAny && c.readWaiters.Load() > 0 {
 					c.cond.Broadcast()
@@ -928,6 +953,9 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 			return io.EOF
 		}
 		if n < len(free) && !c.readHangupPending.Load() {
+			if l.statsEnabled {
+				l.workerReadShortReturns.Add(1)
+			}
 			if readAny && c.readWaiters.Load() > 0 {
 				c.cond.Broadcast()
 			}
@@ -967,9 +995,9 @@ func (l *Loop) reportStats() {
 		for i, poller := range l.workerPollers {
 			pollerAssigned[i] = poller.assigned.Load()
 		}
-		fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d write_batch_limit=%d worker_submit_batch_size=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d read_eagain=%d read_eintr=%d read_short=%d read_size_le_1k=%d read_size_le_4k=%d read_size_le_8k=%d read_size_le_16k=%d read_size_le_32k=%d read_size_le_64k=%d read_size_gt_64k=%d read_size_zero=%d read_buffer_grow_calls=%d read_buffer_grow_copy_bytes=%d read_buffer_peek_copy_calls=%d read_buffer_peek_copy_bytes=%d read_buffer_take_copy_calls=%d read_buffer_take_copy_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d worker_submit_batches=%d worker_submit_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
+		fmt.Fprintf(os.Stderr, "epoll-stats workers=%d active_workers=%d write_batch_limit=%d worker_submit_batch_size=%d worker_io=%t worker_poller=%t worker_poller_limit=%d worker_poller_assigned=%v wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d read_eagain=%d read_eintr=%d read_short=%d read_syscall_ns=%d read_syscall_samples=%d worker_read_short_returns=%d worker_read_eagain_returns=%d read_size_le_1k=%d read_size_le_4k=%d read_size_le_8k=%d read_size_le_16k=%d read_size_le_32k=%d read_size_le_64k=%d read_size_gt_64k=%d read_size_zero=%d read_buffer_grow_calls=%d read_buffer_grow_copy_bytes=%d read_buffer_peek_copy_calls=%d read_buffer_peek_copy_bytes=%d read_buffer_take_copy_calls=%d read_buffer_take_copy_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d write_syscall_ns=%d write_syscall_samples=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d worker_submit_batches=%d worker_submit_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d eventfd_write_eagain=%d eventfd_write_errors=%d ready_queue_enqueues=%d ready_queue_depth_max=%d ready_queue_wait_ns=%d write_queue_depth_max=%d write_batch_duration_ns=%d write_batch_duration_max_ns=%d\n",
 			l.workers, l.workers, l.writeBatchLimit, l.workerSubmitBatchSize, l.workerOwnedIO, l.workerPollerMode, l.workerPollerLimit.Load(), pollerAssigned, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
-			l.readCalls.Load(), l.readBytes.Load(), l.readEAGAIN.Load(), l.readEINTR.Load(), l.readShort.Load(), l.readSizeHistogram[0].Load(), l.readSizeHistogram[1].Load(), l.readSizeHistogram[2].Load(), l.readSizeHistogram[3].Load(), l.readSizeHistogram[4].Load(), l.readSizeHistogram[5].Load(), l.readSizeHistogram[6].Load(), l.readSizeHistogram[7].Load(), l.readBufferGrowCalls.Load(), l.readBufferGrowCopyBytes.Load(), l.readBufferPeekCopyCalls.Load(), l.readBufferPeekCopyBytes.Load(), l.readBufferTakeCopyCalls.Load(), l.readBufferTakeCopyBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
+			l.readCalls.Load(), l.readBytes.Load(), l.readEAGAIN.Load(), l.readEINTR.Load(), l.readShort.Load(), l.readSyscallNs.Load(), l.readSyscallSamples.Load(), l.workerReadShortReturns.Load(), l.workerReadEAGAINReturns.Load(), l.readSizeHistogram[0].Load(), l.readSizeHistogram[1].Load(), l.readSizeHistogram[2].Load(), l.readSizeHistogram[3].Load(), l.readSizeHistogram[4].Load(), l.readSizeHistogram[5].Load(), l.readSizeHistogram[6].Load(), l.readSizeHistogram[7].Load(), l.readBufferGrowCalls.Load(), l.readBufferGrowCopyBytes.Load(), l.readBufferPeekCopyCalls.Load(), l.readBufferPeekCopyBytes.Load(), l.readBufferTakeCopyCalls.Load(), l.readBufferTakeCopyBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.writeSyscallNs.Load(), l.writeSyscallSamples.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
 			l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.workerSubmitBatches.Load(), l.workerSubmitBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load(), l.eventfdWriteEAGAIN.Load(), l.eventfdWriteErrors.Load(), l.readyQueueEnqueues.Load(), l.readyQueueDepthMax.Load(), l.readyQueueWaitNs.Load(), l.writeQueueDepthMax.Load(), l.writeBatchDurationNs.Load(), l.writeBatchDurationMaxNs.Load())
 	}
 	if l.statsEnabled && l.workerPollerMode {
@@ -1996,7 +2024,15 @@ func (c *Conn) write(p []byte, ownerCallback bool) (int, error) {
 				c.loop.directWriteCalls.Add(1)
 				c.loop.writeCalls.Add(1)
 			}
+			var syscallStarted time.Time
+			if c.loop.statsEnabled {
+				syscallStarted = time.Now()
+			}
 			n, writeErr := unix.Write(c.fd, p)
+			if c.loop.statsEnabled {
+				c.loop.writeSyscallNs.Add(uint64(time.Since(syscallStarted)))
+				c.loop.writeSyscallSamples.Add(1)
+			}
 			endTraceRegion(writeRegion)
 			if n > 0 && c.loop.statsEnabled {
 				c.loop.writeBytes.Add(uint64(n))
@@ -2218,7 +2254,15 @@ func (c *Conn) writeReady() error {
 		if c.loop.statsEnabled {
 			c.loop.writeCalls.Add(1)
 		}
+		var syscallStarted time.Time
+		if c.loop.statsEnabled {
+			syscallStarted = time.Now()
+		}
 		n, err := unix.Write(c.fd, remaining)
+		if c.loop.statsEnabled {
+			c.loop.writeSyscallNs.Add(uint64(time.Since(syscallStarted)))
+			c.loop.writeSyscallSamples.Add(1)
+		}
 		endTraceRegion(writeRegion)
 
 		if n > 0 {

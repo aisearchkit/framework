@@ -2943,3 +2943,59 @@ passed five race runs, and `make check` passed (`go test ./...`, `go test -race
 
 This validates output correctness and lifecycle under forced backpressure; it
 does not establish a throughput improvement.
+
+### 64 KiB upload read-path attribution (2026-12-29)
+
+Added opt-in timing and byte attribution for the Worker-Poller upload path. With
+`FRAMEWORK_EPOLL_STATS=1`, the epoll loop now reports time spent inside socket
+`Read`/`Write` syscalls, syscall sample counts, and how often the owner read
+turn returns after a short read versus `EAGAIN`. The Reactor reports completed
+frame bytes, cumulative bytes presented to frame-readiness checks, raw body
+bytes attached to fasthttp without copying, parser-path body bytes, and
+pipelining-copy bytes. The Standard diagnostic listener reports `net.Conn.Read`
+and `Write` call/byte counts and their aggregate elapsed time. Standard Read
+elapsed time includes Runtime-Netpoll parking/waiting; it is not directly
+comparable to the nonblocking syscall-only duration reported by Reactor.
+
+The repeatable upload-only diagnostic is `scripts/profile-transport-upload.sh`.
+It runs Standard and Worker-Poller servers in separate processes, alternates
+backend order, profiles only the timed upload phase, and retains server logs,
+JSON samples, CPU profiles, and pprof summaries. Its default workload is 300
+64 KiB uploads per client across 64 clients, with 512/1,024/4,096 idle
+connections and three independent samples. These are diagnostic runs, not the
+formal acceptance matrix; profiling and opt-in counters add measurement
+overhead.
+
+A 1,024-idle-connection instrumented sample transferred 1,260,722,711 request
+bytes through both backends. Standard recorded 46,702 `net.Conn.Read` calls;
+Reactor recorded 46,008 socket-read syscalls, only 13 `EAGAIN` results, and
+44,638 owner turns ending on a short read. Reactor's 64 KiB Content-Length path
+attached 1,258,291,200 body bytes directly to the fasthttp request; no body
+bytes entered the parser/decoder path, no pipeline bytes were copied, and ring
+buffer growth copied only 53,248 bytes across 13 growths. The response path
+recorded 21,316 direct writes with no short writes or `EAGAIN`. This rules out
+ring growth, request-body decoding, pipeline compaction, and response
+backpressure as material costs for this specific fixed-length upload workload.
+
+CPU profiles show `internal/runtime/syscall/linux.Syscall6` as the largest flat
+sample in both implementations (about 74% Standard and 85% Reactor in the
+captured profile). Standard's profile additionally attributes cumulative time
+to fasthttp `Request.ReadBody` / `appendBodyFixedSize`; Reactor uses the raw-body
+attachment path instead. The syscall assembly symbol does not identify which
+individual syscall dominates, so these profiles alone do not justify a syscall
+replacement. The Reactor profile's `processWorkerOwnedConnMode` and
+`readReadyWorkerOwned` account for substantial cumulative time, consistent
+with per-read owner turns and frame-readiness callbacks being the next area to
+investigate.
+
+A controlled four-poller-at-1,024-connections diagnostic was also tried. It
+kept all four pollers active (balanced at roughly 272 connections each), but
+its three-run upload median and tail latency did not improve over the default
+two-poller configuration. The temporary override was removed; no poller-count
+default was changed. The available measurements therefore point away from
+blind poller-count tuning and toward reducing per-fragment readiness/owner-turn
+work while preserving edge-triggered read correctness.
+
+The diagnostic results do not change the formal performance verdict: the
+current full acceptance matrix still fails the 64 KiB upload throughput and
+p95/p99 gates. No performance-success claim is made from the profiling runs.

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime/trace"
 	"strconv"
 	"strings"
@@ -66,17 +68,26 @@ func releaseNativeWriter(bw *bufio.Writer, pooled bool) {
 // are when StreamRequestBody is false); streaming bodies and TLS listeners use
 // the standard transport.
 type Reactor struct {
-	mu         sync.Mutex
-	nativeLoop interface{ Shutdown(context.Context) error }
-	fallback   bool
-	serving    bool
-	active     atomic.Int64
-	ipMu       sync.Mutex
-	ipCounts   map[string]int
-	ctxPool    sync.Pool
+	mu                        sync.Mutex
+	nativeLoop                interface{ Shutdown(context.Context) error }
+	fallback                  bool
+	serving                   bool
+	active                    atomic.Int64
+	ipMu                      sync.Mutex
+	ipCounts                  map[string]int
+	ctxPool                   sync.Pool
+	statsEnabled              bool
+	frameReadyCalls           atomic.Uint64
+	frameReadyBytes           atomic.Uint64
+	requestFrames             atomic.Uint64
+	requestFrameBytes         atomic.Uint64
+	requestBodyRawBytes       atomic.Uint64
+	requestBodyParsedBytes    atomic.Uint64
+	requestBodyParsedRequests atomic.Uint64
+	pipelineCopyBytes         atomic.Uint64
 }
 
-func NewReactor() *Reactor    { return &Reactor{} }
+func NewReactor() *Reactor    { return &Reactor{statsEnabled: os.Getenv("FRAMEWORK_EPOLL_STATS") == "1"} }
 func (*Reactor) Name() string { return "reactor" }
 
 type reactorConnState struct {
@@ -354,6 +365,9 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 			isMultipart := len(ctx.Request.Header.MultipartFormBoundary()) > 0 &&
 				len(ctx.Request.Header.Peek("Content-Encoding")) == 0
 			if contentLength > 0 && !isMultipart {
+				if r.statsEnabled {
+					r.requestBodyRawBytes.Add(uint64(len(bodyPrefix)))
+				}
 				bodyRegion := startTraceRegion("reactor.request.body-attach-raw")
 				ctx.Request.SetBodyRaw(bodyPrefix)
 				endTraceRegion(bodyRegion)
@@ -363,6 +377,10 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 					state.pending = nil
 				}
 			} else {
+				if r.statsEnabled {
+					r.requestBodyParsedRequests.Add(1)
+					r.requestBodyParsedBytes.Add(uint64(len(bodyPrefix)))
+				}
 				// Chunked and multipart bodies require fasthttp's body decoder.
 				if cap(state.pending) <= 128<<10 {
 					state.pending = state.pending[:0]
@@ -698,6 +716,9 @@ func (r *Reactor) Shutdown(ctx context.Context, server *fasthttp.Server) error {
 	if nativeLoop != nil {
 		err := nativeLoop.Shutdown(ctx)
 		if err == nil {
+			if r.statsEnabled {
+				fmt.Fprintf(os.Stderr, "reactor-upload-path frames=%d frame_bytes=%d frame_ready_calls=%d frame_ready_bytes=%d body_raw_attach_bytes=%d body_parser_bytes=%d body_parser_requests=%d pipeline_copy_bytes=%d\n", r.requestFrames.Load(), r.requestFrameBytes.Load(), r.frameReadyCalls.Load(), r.frameReadyBytes.Load(), r.requestBodyRawBytes.Load(), r.requestBodyParsedBytes.Load(), r.requestBodyParsedRequests.Load(), r.pipelineCopyBytes.Load())
+			}
 			r.mu.Lock()
 			if r.nativeLoop == nativeLoop {
 				r.nativeLoop = nil

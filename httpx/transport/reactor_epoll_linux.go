@@ -146,6 +146,10 @@ func (r *Reactor) readyEpollRequest(server *fasthttp.Server, maxBody int, conn r
 	if len(data) == 0 {
 		return false
 	}
+	if r.statsEnabled {
+		r.frameReadyCalls.Add(1)
+		r.frameReadyBytes.Add(uint64(len(data)))
+	}
 	var frame, headerEnd int
 	var complete bool
 	var frameErr error
@@ -344,6 +348,11 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 			}
 			r.restorePendingInput(conn, state, frame)
 			return errReactorWouldBlock
+		}
+		if r.statsEnabled {
+			r.requestFrames.Add(1)
+			r.requestFrameBytes.Add(uint64(frame))
+			r.pipelineCopyBytes.Add(uint64(len(state.pending[frame:])))
 		}
 		pipelineRegion := startTraceRegion("reactor.request-buffer.pipeline-copy")
 		pipeline := append([]byte(nil), state.pending[frame:]...)
