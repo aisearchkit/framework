@@ -123,6 +123,128 @@ func TestReactorFallsBackForTLSListener(t *testing.T) {
 	}
 }
 
+func TestReactorYieldsLongPipelineAcrossOwnerTurns(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	t.Setenv("FRAMEWORK_EPOLL_WORKERS", "4")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBodyString(string(ctx.Path()) + ":" + string(ctx.PostBody()))
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var requests strings.Builder
+	for i := 0; i < 40; i++ {
+		requests.WriteString("POST /pipeline-")
+		requests.WriteString(strconv.Itoa(i))
+		requests.WriteString(" HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n")
+		if i == 39 {
+			requests.WriteString("Connection: close\r\n")
+		}
+		requests.WriteString("\r\nxyz")
+	}
+	if _, err := io.WriteString(conn, requests.String()); err != nil {
+		t.Fatal(err)
+	}
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(response), "HTTP/1.1 200"); got != 40 {
+		t.Fatalf("expected 40 pipelined responses across owner turns, got %d", got)
+	}
+	for i := 0; i < 40; i++ {
+		if !strings.Contains(string(response), "/pipeline-"+strconv.Itoa(i)+":xyz") {
+			t.Fatalf("missing pipelined response %d", i)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serve failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop")
+	}
+}
+
+func TestReactorYieldsLargeUploadAcrossOwnerTurns(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	t.Setenv("FRAMEWORK_EPOLL_WORKERS", "4")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{MaxRequestBodySize: 2 << 20, Handler: func(ctx *fasthttp.RequestCtx) {
+		body := ctx.PostBody()
+		if len(body) != 1<<20 {
+			ctx.SetStatusCode(fasthttp.StatusBadRequest)
+			return
+		}
+		ctx.SetBodyString(strconv.Itoa(len(body)))
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	body := bytes.Repeat([]byte("u"), 1<<20)
+	if _, err := fmt.Fprintf(conn, "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || string(responseBody) != strconv.Itoa(len(body)) {
+		t.Fatalf("unexpected upload response: status=%d body=%q", response.StatusCode, responseBody)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serve failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop")
+	}
+}
+
 func TestReactorHandlesFragmentedAndPipelinedRequests(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

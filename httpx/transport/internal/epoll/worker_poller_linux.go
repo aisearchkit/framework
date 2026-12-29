@@ -20,45 +20,62 @@ import (
 // lifecycle for its connections. It handles readiness, protocol callbacks
 // and deferred writes without handing a connection to another goroutine.
 type workerPoller struct {
-	loop                 *Loop
-	epfd                 int
-	started              atomic.Bool
-	running              atomic.Bool
-	assigned             atomic.Uint64
-	wakefd               int
-	accepted             chan net.Conn
-	nextKey              atomic.Uint32
-	connsMu              sync.RWMutex
-	conns                map[int32]*Conn
-	connsFast            []atomic.Pointer[Conn]
-	writeMu              sync.Mutex
-	writeQueue           []*Conn
-	writeQueueLimit      int
-	writeBatch           []*Conn
-	wakeQueued           bool
-	writeQueueScan       bool
-	commandMu            sync.Mutex
-	commandQueue         []*Conn
-	commandLimit         int
-	commandBatch         []*Conn
-	commandWake          bool
-	commandScan          bool
-	statsSocketEvents    atomic.Uint64
-	statsWakeEvents      atomic.Uint64
-	statsStaleEvents     atomic.Uint64
-	statsConnTurns       atomic.Uint64
-	statsReadCalls       atomic.Uint64
-	statsReadBytes       atomic.Uint64
-	statsReadEAGAIN      atomic.Uint64
-	statsWaitCalls       atomic.Uint64
-	statsWaitEvents      atomic.Uint64
-	statsBatchMax        atomic.Uint64
-	statsBatchSize       [workerLatencyBuckets]atomic.Uint64
-	statsTurnNs          atomic.Uint64
-	statsTurnMaxNs       atomic.Uint64
-	statsTurnLatency     [workerLatencyBuckets]atomic.Uint64
-	statsBatchQueueDelay [workerLatencyBuckets]atomic.Uint64
-	statsBatchLatency    [workerLatencyBuckets]atomic.Uint64
+	loop                       *Loop
+	epfd                       int
+	started                    atomic.Bool
+	running                    atomic.Bool
+	assigned                   atomic.Uint64
+	wakefd                     int
+	accepted                   chan net.Conn
+	nextKey                    atomic.Uint32
+	connsMu                    sync.RWMutex
+	conns                      map[int32]*Conn
+	connsFast                  []atomic.Pointer[Conn]
+	writeMu                    sync.Mutex
+	writeQueue                 []*Conn
+	writeQueueLimit            int
+	writeBatch                 []*Conn
+	wakeQueued                 bool
+	writeQueueScan             bool
+	commandMu                  sync.Mutex
+	commandQueue               []*Conn
+	commandLimit               int
+	commandBatch               []*Conn
+	commandWake                bool
+	commandScan                bool
+	statsSocketEvents          atomic.Uint64
+	statsWakeEvents            atomic.Uint64
+	statsStaleEvents           atomic.Uint64
+	statsConnTurns             atomic.Uint64
+	statsReadCalls             atomic.Uint64
+	statsReadBytes             atomic.Uint64
+	statsReadEAGAIN            atomic.Uint64
+	statsWaitCalls             atomic.Uint64
+	statsWaitEvents            atomic.Uint64
+	statsBatchMax              atomic.Uint64
+	statsBatchSize             [workerLatencyBuckets]atomic.Uint64
+	statsTurnNs                atomic.Uint64
+	statsTurnMaxNs             atomic.Uint64
+	statsTurnLatency           [workerLatencyBuckets]atomic.Uint64
+	statsReadLatency           [workerLatencyBuckets]atomic.Uint64
+	statsReadyLatency          [workerLatencyBuckets]atomic.Uint64
+	statsHandlerLatency        [workerLatencyBuckets]atomic.Uint64
+	statsWriteLatency          [workerLatencyBuckets]atomic.Uint64
+	statsReleaseLatency        [workerLatencyBuckets]atomic.Uint64
+	statsReadMaxNs             atomic.Uint64
+	statsReadyMaxNs            atomic.Uint64
+	statsHandlerMaxNs          atomic.Uint64
+	statsWriteMaxNs            atomic.Uint64
+	statsReleaseMaxNs          atomic.Uint64
+	continuations              []*Conn
+	continuationBatch          []*Conn
+	statsContinuationEnqueued  atomic.Uint64
+	statsContinuationProcessed atomic.Uint64
+	statsContinuationQueueMax  atomic.Uint64
+	statsReadBudgetYields      atomic.Uint64
+	statsProtocolYields        atomic.Uint64
+	statsBatchQueueDelay       [workerLatencyBuckets]atomic.Uint64
+	statsBatchLatency          [workerLatencyBuckets]atomic.Uint64
 }
 
 func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
@@ -233,11 +250,16 @@ func (p *workerPoller) run() error {
 			return nil
 		}
 		p.registerAccepted()
+		waitTimeout := 100
+		if len(p.continuations) > 0 {
+			// Poll for fresh socket events between bounded continuation slices.
+			waitTimeout = 0
+		}
 		var waitStarted time.Time
 		if p.loop.statsEnabled {
 			waitStarted = time.Now()
 		}
-		n, err := unix.EpollWait(p.epfd, events, 100)
+		n, err := unix.EpollWait(p.epfd, events, waitTimeout)
 		if p.loop.statsEnabled {
 			p.loop.pollerWaitNs.Add(uint64(time.Since(waitStarted)))
 		}
@@ -319,6 +341,9 @@ func (p *workerPoller) run() error {
 			if events[i].Events&unix.EPOLLRDHUP != 0 {
 				conn.readHangupPending.Store(true)
 			}
+			if conn.continuationQueued.Load() {
+				continue
+			}
 			var turnStarted time.Time
 			if p.loop.statsEnabled {
 				turnStarted = time.Now()
@@ -339,7 +364,49 @@ func (p *workerPoller) run() error {
 			p.loop.pollerEventLoopNs.Add(batchDuration)
 			recordLatencyBucket(&p.statsBatchLatency, batchDuration)
 		}
+		p.drainContinuations(32)
 	}
+}
+
+// enqueueContinuation is owner-only. A continuation is a connection whose
+// protocol state already contains complete work, so it must not wait for a new
+// EPOLLET edge. The bounded drain below interleaves it with fresh epoll events.
+func (p *workerPoller) enqueueContinuation(conn *Conn) {
+	if conn == nil || conn.closed.Load() || !conn.continuationQueued.CompareAndSwap(false, true) {
+		return
+	}
+	p.continuations = append(p.continuations, conn)
+	if p.loop.statsEnabled {
+		p.statsContinuationEnqueued.Add(1)
+		recordAtomicMax(&p.statsContinuationQueueMax, uint64(len(p.continuations)))
+	}
+}
+
+func (p *workerPoller) drainContinuations(limit int) {
+	if limit < 1 || len(p.continuations) == 0 {
+		return
+	}
+	batch := p.continuations
+	p.continuations = p.continuationBatch[:0]
+	p.continuationBatch = batch
+	count := min(limit, len(batch))
+	// Carry unprocessed entries into the next slice before running callbacks;
+	// callbacks may enqueue themselves again, so the two backing arrays must
+	// not alias while a continuation is being processed.
+	p.continuations = append(p.continuations, batch[count:]...)
+	for _, conn := range batch[:count] {
+		if p.loop.statsEnabled {
+			p.statsContinuationProcessed.Add(1)
+		}
+		conn.continuationQueued.Store(false)
+		if !conn.closed.Load() && !p.loop.closed.Load() {
+			p.loop.processWorkerPollerConn(conn)
+		}
+	}
+	for i := range batch {
+		batch[i] = nil
+	}
+	p.continuationBatch = batch[:0]
 }
 
 func (p *workerPoller) registerAccepted() {
@@ -600,12 +667,20 @@ func (p *workerPoller) drainPendingWrites() {
 		}
 		if err := conn.writeReady(); err != nil {
 			_ = conn.Close()
+			continue
 		}
+		p.resumeContinuationAfterWrite(conn)
 	}
 	for i := range batch {
 		batch[i] = nil
 	}
 	p.writeBatch = batch[:0]
+}
+
+func (p *workerPoller) resumeContinuationAfterWrite(conn *Conn) {
+	if conn != nil && !conn.writePending.Load() && conn.continuationAfterWrite.Swap(false) {
+		p.enqueueContinuation(conn)
+	}
 }
 
 func (p *workerPoller) drainWake() {

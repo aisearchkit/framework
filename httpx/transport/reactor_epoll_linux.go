@@ -68,6 +68,9 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 		if errors.Is(requestErr, errReactorWouldBlock) {
 			return epoll.ErrWouldBlock
 		}
+		if errors.Is(requestErr, errReactorYield) {
+			return epoll.ErrYield
+		}
 		return requestErr
 	})
 	r.mu.Lock()
@@ -121,6 +124,9 @@ func (r *Reactor) serveEpollAccept(server *fasthttp.Server, conn reactorEventCon
 }
 
 var errReactorWouldBlock = errors.New("transport: request needs more input")
+var errReactorYield = errors.New("transport: yield owner turn")
+
+const reactorMaxRequestsPerOwnerTurn = 8
 
 // readyEpollRequest peeks at the owner ring while a frame is incomplete and
 // detaches bytes only after the complete request is available. The same ring
@@ -249,6 +255,9 @@ func (r *Reactor) readyEpollRequest(server *fasthttp.Server, maxBody int, conn r
 	} else {
 		state.pending = append(state.pending, conn.TakeBuffered()...)
 	}
+	if state.pendingBase == nil {
+		state.pendingBase = state.pending
+	}
 
 	state.readyFrame = frame
 	state.readyHeaderEnd = headerEnd
@@ -273,6 +282,7 @@ func (r *Reactor) restorePendingInput(conn reactorEventConn, state *reactorConnS
 		return
 	}
 	state.pending = nil
+	state.pendingBase = nil
 }
 
 // serveEpollRequest processes a complete request frame identified by the
@@ -286,6 +296,9 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 	}
 	if state == nil {
 		return errors.New("transport: missing accepted-connection state")
+	}
+	if state.pendingBase == nil && len(state.pending) > 0 {
+		state.pendingBase = state.pending
 	}
 	if state.traceTask != nil {
 		trace.Log(state.traceCtx, "dispatcher-worker", "started")
@@ -302,6 +315,11 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 	// readyEpollRequest has already detached the complete frame and any
 	// pipelined bytes from the owner ring. This request turn exclusively owns
 	// state.pending until it yields for more input.
+	requestsProcessed := 0
+	yieldEnabled := false
+	if owner, ok := conn.(interface{ OwnerTurnYieldEnabled() bool }); ok {
+		yieldEnabled = owner.OwnerTurnYieldEnabled()
+	}
 	for len(state.pending) > 0 {
 		frame, complete, headerEnd, frameErr := state.readyFrame, state.readyFrame > 0, state.readyHeaderEnd, error(nil)
 		state.readyFrame = 0
@@ -352,30 +370,31 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		if r.statsEnabled {
 			r.requestFrames.Add(1)
 			r.requestFrameBytes.Add(uint64(frame))
-			r.pipelineCopyBytes.Add(uint64(len(state.pending[frame:])))
 		}
-		pipelineRegion := startTraceRegion("reactor.request-buffer.pipeline-copy")
-		pipeline := append([]byte(nil), state.pending[frame:]...)
-		endTraceRegion(pipelineRegion)
-		frameBuffer := state.pending
+		// Keep the pipelined tail as a view into the owning buffer. processBytes
+		// is restricted to the current frame, so it cannot mutate the tail. The
+		// owning allocation is recycled only after every buffered frame is done.
+		pipeline := state.pending[frame:]
 		state.pending = state.pending[:frame]
 		processErr := r.processBytes(server, maxBody, conn, state)
-		// Keep the 128 KiB size class on the connection: a 64 KiB body plus
-		// HTTP headers rounds up to this class. Recycling it after every request
-		// causes sync.Pool churn under GC and repeats a large allocation per upload.
-		if cap(frameBuffer) > 128<<10 && frame > headerEnd+4 {
-			conn.RecycleBuffer(frameBuffer)
-		}
 		if processErr != nil {
 			return processErr
 		}
-		state.pending = append(state.pending, pipeline...)
+		state.pending = pipeline
+		requestsProcessed++
 		if len(state.pending) == 0 {
 			break
+		}
+		if yieldEnabled && requestsProcessed >= reactorMaxRequestsPerOwnerTurn {
+			return errReactorYield
 		}
 	}
 	if conn.ReadError() != nil {
 		return conn.Close()
+	}
+	if len(state.pending) == 0 && cap(state.pendingBase) > 0 {
+		conn.RecycleBuffer(state.pendingBase)
+		state.pendingBase = nil
 	}
 	if len(state.pending) == 0 && cap(state.pending) > 0 {
 		if reuser, ok := conn.(interface{ ReuseInputBuffer([]byte) bool }); ok && reuser.ReuseInputBuffer(state.pending) {

@@ -3096,3 +3096,119 @@ The production batch size therefore remains 256. The next optimization should
 address the serialized owner-turn cost and scheduling between ready connections,
 not blindly tune the epoll event-array size or add pollers. Keep the Worker-Poller
 experimental; mixed-workload performance acceptance remains unmet.
+
+### Owner-turn fairness and bounded continuations (2026-12-29)
+
+The next pass instrumented read, readiness, handler, write and owner-release
+phases independently on each worker poller. The mixed workload showed that the
+usual owner turn is short, but a single connection can monopolize it when the
+HTTP handler consumes a long pipelined request sequence. Before cooperative
+yielding, the mixed profile had per-poller owner-turn p95 around 262 us, userspace
+batch-position p95 around 1 ms, and occasional 10–20 ms wall-time outliers.
+Read and readiness p95 were already small; the handler phase was the largest
+regular component. Write time was negligible in this workload.
+
+The Worker-Poller path now applies two owner-local work budgets:
+
+- At most 8 complete HTTP requests are processed from one connection in one
+  owner turn. If buffered pipelined requests remain, the handler returns an
+  explicit yield result. The owning poller queues a deduplicated continuation;
+  it does not wait for a new EPOLLET edge. It processes at most 32 queued
+  continuations between nonblocking epoll polls, so newly ready sockets get a
+  chance to run between continuation slices.
+- Socket reads are capped at 256 KiB per owner turn. If the budget is reached
+  before EAGAIN, the owner schedules a continuation to drain the remaining
+  edge-triggered data. This budget does not change the shared-dispatcher path.
+  A 1 MiB upload integration test verifies that multiple read continuations
+  preserve the complete request body and do not lose the EPOLLET readiness.
+
+A continuation is deferred until pending output drains. This prevents a
+connection with a backpressured response from accumulating more pipelined
+responses while the socket cannot accept output. The continuation queue is
+owner-only, deduplicated per connection, and bounded per drain slice. The
+instrumented mixed run observed roughly 55–57 thousand protocol yields per
+poller, with a maximum continuation queue depth of four. No read-budget yields
+occurred in that 64 KiB workload, as expected; the separate 1 MiB test covers
+that path.
+
+The same pass removed repeated pipeline-tail copies. Previously every pipelined
+request copied all remaining bytes before processing the current frame. The
+owner now keeps the tail as a view into the retained pending buffer and recycles
+the owning allocation only after all buffered frames are consumed. In the mixed
+profile, `pipeline_copy_bytes` fell to zero. The shared-dispatcher behavior is
+unchanged.
+
+With four pollers, 4,096 connections, 64 small-request readers, 16 concurrent
+64 KiB uploaders, 16 pipelined readers (32 requests per batch), 256 incomplete
+header clients, a 15-second measured interval, server GOMAXPROCS=4 and client
+GOMAXPROCS=2, five alternating-order runs produced these medians (stats disabled
+during measurement):
+
+| Workload | Backend | Throughput | p95 | p99 |
+|---|---|---:|---:|---:|
+| Small requests | Standard | 36,263 req/s | 3,795 us | 5,204 us |
+| Small requests | Worker-Poller | 33,240 req/s | 5,287 us | 7,855 us |
+| 64 KiB uploads | Standard | 9,010 req/s | 3,738 us | 5,155 us |
+| 64 KiB uploads | Worker-Poller | 8,305 req/s | 5,264 us | 7,806 us |
+| Pipelined requests | Standard | 296,529 req/s | 3,713 us | 5,115 us |
+| Pipelined requests | Worker-Poller | 169,009 req/s | 6,177 us | 8,643 us |
+
+Compared with the earlier no-yield mixed diagnostic, small-request and upload
+throughput improved by roughly one third, and their p95/p99 latency fell by
+about one fifth. Pipeline throughput is about 9% lower than the earlier
+no-yield Reactor sample: this is the deliberate cost of yielding after eight
+requests rather than letting one connection monopolize its owner. The zero-copy
+pipeline-tail change removes the O(remaining-pipeline-bytes) copy on every
+request, but it does not erase the per-request protocol/handler cost.
+
+The final instrumented run (stats enabled, so not used for throughput
+comparison) reported owner-turn p95 around 32.8 us and p99 around 65.5 us;
+read-phase p95 around 8.2 us, readiness p95 around 1 us, handler p95 around
+65.5 us, and batch-position p95 around 262 us. Occasional phase maxima still
+reached roughly 6–13 ms. These are wall-clock maxima and may include scheduler
+preemption; they are not evidence that the owner spent that entire time on-CPU.
+The remaining tail therefore still needs CPU-time / scheduler tracing before
+further scheduling policy changes are justified.
+
+This mixed diagnostic still does not pass Standard overall: Worker-Poller is
+about 8% lower on small-request and upload throughput and about 43% lower on
+pipeline throughput, with higher p95/p99 latency. The formal acceptance matrix
+has not been rerun after this change. Do not treat this experiment as an overall
+performance acceptance pass.
+
+### Formal acceptance matrix after owner-turn fairness changes (2026-12-29)
+
+The full 512 / 1,024 / 4,096 connection matrix was rerun after the cooperative
+continuation and 256 KiB read-budget changes. Each scenario has three
+process-isolated samples, 400,000 small requests, 100 x 64 KiB uploads, 64
+clients, 500 churn connections, server GOMAXPROCS=4 and client GOMAXPROCS=2.
+The result remains **not accepted**:
+
+| Idle connections | Metric | Reactor / Standard | Gate | Result |
+|---:|---|---:|---:|---|
+| 512 | Small-request throughput | 1.132x | ≥0.97x | Pass |
+| 512 | Small-request p95 / p99 | 1.024x / 1.051x | ≤1.05x | p99 fails narrowly |
+| 512 | Upload throughput | 1.159x | ≥0.95x | Pass |
+| 512 | Upload p95 / p99 | 0.913x / 0.867x | ≤1.05x | Pass |
+| 1,024 | Small-request throughput | 1.183x | ≥0.97x | Pass |
+| 1,024 | Small-request p95 / p99 | 0.983x / 1.014x | ≤1.05x | Pass |
+| 1,024 | Upload throughput | 1.006x | ≥0.95x | Pass |
+| 1,024 | Upload p95 / p99 | 1.070x / 0.969x | ≤1.05x | p95 fails |
+| 4,096 | Small-request throughput | 1.032x | ≥0.97x | Pass |
+| 4,096 | Small-request p95 / p99 | 1.123x / 1.114x | ≤1.05x | Both fail |
+| 4,096 | Upload throughput | 1.251x | ≥0.95x | Pass |
+| 4,096 | Upload p95 / p99 | 0.857x / 0.857x | ≤1.05x | Pass |
+
+All scenarios had zero request errors. HeapAlloc and RSS remained about 47–71%
+lower than Standard, and idle goroutine count remained close to one per server
+rather than one per connection.
+
+The change materially improves the 4,096-connection upload tail and small
+request throughput, but the 4,096 small-request p95/p99 remain 12.3% / 11.4%
+above Standard. There are also two narrow failures at lower connection counts:
+512 small-request p99 (+5.1%) and 1,024 upload p95 (+7.0%). Therefore the full
+acceptance checker still fails four gates. The next investigation should focus
+on the remaining 4,096 small-request tail and the rare 512/1,024 outliers, using
+CPU-time and Go scheduler tracing to distinguish actual owner CPU work from
+wall-clock preemption. Do not increase poller count or relax acceptance limits
+based on these results.

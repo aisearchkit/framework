@@ -93,6 +93,7 @@ func (*Reactor) Name() string { return "reactor" }
 type reactorConnState struct {
 	context.Context
 	pending           []byte
+	pendingBase       []byte // owning buffer retained while pipelined frames are consumed
 	headerEnd         int
 	headerScan        int
 	readyFrame        int
@@ -237,6 +238,10 @@ func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnS
 		return
 	}
 	old := state.pending
+	oldBase := state.pendingBase
+	if len(oldBase) == 0 && cap(oldBase) == 0 {
+		oldBase = old
+	}
 	var next []byte
 	if allocator, ok := conn.(interface{ AcquireBuffer(int) []byte }); ok {
 		next = allocator.AcquireBuffer(required)[:len(old)]
@@ -247,7 +252,8 @@ func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnS
 	copy(next, old)
 	endTraceRegion(copyRegion)
 	state.pending = next
-	conn.RecycleBuffer(old)
+	state.pendingBase = next
+	conn.RecycleBuffer(oldBase)
 }
 
 func (r *Reactor) serveFallback(server *fasthttp.Server, listener net.Listener) error {

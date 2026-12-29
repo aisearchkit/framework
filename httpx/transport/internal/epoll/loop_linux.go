@@ -98,6 +98,10 @@ func (l *Loop) unlockWriteMu(kind int, sample writeMuLockSample) {
 // ErrWouldBlock asks the scheduler to resume this connection on its next read event.
 var ErrWouldBlock = errors.New("epoll: more input required")
 
+// ErrYield asks a worker-poller owner to resume already-buffered protocol work
+// in a later fair scheduling slice without waiting for another EPOLLET edge.
+var ErrYield = errors.New("epoll: yield owner turn")
+
 // Handler runs on a bounded worker. It must not wait for network input: consume
 // what is currently buffered and return ErrWouldBlock when more bytes are
 // needed. The loop will resume it on the next read-ready event. Conn.Read is
@@ -373,6 +377,9 @@ type Conn struct {
 	writeQueued                  atomic.Bool
 	ownerCommands                atomic.Uint32
 	ownerCommandQueued           atomic.Bool
+	continuationQueued           atomic.Bool
+	continuationAfterWrite       atomic.Bool
+	readBudgetYielded            atomic.Bool
 	writeQueuedAt                atomic.Int64
 	readyQueuedAt                atomic.Int64
 	registered                   bool
@@ -895,17 +902,37 @@ func (l *Loop) readReady(c *Conn) (bool, error) {
 	}
 }
 
+const workerPollerReadBudget = 256 << 10
+
 func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
 	c.mu.Lock()
 	readAny := false
+	readBytes := 0
 	for {
 		if len(c.input.data) == 0 && cap(c.spare) > 0 {
 			c.input = newByteRing(c.spare)
 			c.spare = nil
 		}
 		free := c.input.writable()
+		if c.poller != nil {
+			remaining := workerPollerReadBudget - readBytes
+			if remaining <= 0 {
+				c.readBudgetYielded.Store(true)
+				if l.statsEnabled {
+					c.poller.statsReadBudgetYields.Add(1)
+				}
+				if readAny && c.readWaiters.Load() > 0 {
+					c.cond.Broadcast()
+				}
+				c.mu.Unlock()
+				return nil
+			}
+			if len(free) > remaining {
+				free = free[:remaining]
+			}
+		}
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
 		if l.statsEnabled {
 			l.readCalls.Add(1)
@@ -925,6 +952,7 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 		l.recordReadResult(n, len(free), err)
 		endTraceRegion(readRegion)
 		if n > 0 {
+			readBytes += n
 			if l.statsEnabled {
 				l.readBytes.Add(uint64(n))
 				if c.poller != nil {
@@ -962,6 +990,17 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 			}
 			c.mu.Unlock()
 			return io.EOF
+		}
+		if c.poller != nil && readBytes >= workerPollerReadBudget {
+			c.readBudgetYielded.Store(true)
+			if l.statsEnabled {
+				c.poller.statsReadBudgetYields.Add(1)
+			}
+			if readAny && c.readWaiters.Load() > 0 {
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+			return nil
 		}
 		if n < len(free) && !c.readHangupPending.Load() {
 			if l.statsEnabled {
@@ -1015,8 +1054,9 @@ func (l *Loop) reportStats() {
 		fmt.Fprintf(os.Stderr, "epoll-poller-attribution wait_ns=%d event_loop_ns=%d lookup_ns=%d conn_turn_ns=%d read_ns=%d read_phases=%d ready_ns=%d ready_phases=%d handler_ns=%d handler_phases=%d write_ns=%d write_phases=%d release_ns=%d socket_events=%d wake_events=%d stale_events=%d conn_turns=%d\n",
 			l.pollerWaitNs.Load(), l.pollerEventLoopNs.Load(), l.pollerLookupNs.Load(), l.pollerConnTurnNs.Load(), l.pollerReadPhaseNs.Load(), l.pollerReadPhases.Load(), l.pollerReadyPhaseNs.Load(), l.pollerReadyPhases.Load(), l.pollerHandlerPhaseNs.Load(), l.pollerHandlerPhases.Load(), l.pollerWritePhaseNs.Load(), l.pollerWritePhases.Load(), l.pollerReleasePhaseNs.Load(), l.pollerSocketEvents.Load(), l.pollerWakeEvents.Load(), l.pollerStaleEvents.Load(), l.pollerConnTurns.Load())
 		for i, poller := range l.workerPollers {
-			fmt.Fprintf(os.Stderr, "epoll-poller-detail id=%d assigned=%d wait_calls=%d wait_events=%d batch_max=%d batch_size_p95_upper=%d socket_events=%d wake_events=%d stale_events=%d conn_turns=%d read_calls=%d read_bytes=%d read_eagain=%d turn_ns=%d turn_max_ns=%d turn_p50_upper_ns=%d turn_p95_upper_ns=%d turn_p99_upper_ns=%d batch_queue_p50_upper_ns=%d batch_queue_p95_upper_ns=%d batch_queue_p99_upper_ns=%d batch_p50_upper_ns=%d batch_p95_upper_ns=%d batch_p99_upper_ns=%d\n",
-				i, poller.assigned.Load(), poller.statsWaitCalls.Load(), poller.statsWaitEvents.Load(), poller.statsBatchMax.Load(), latencyHistogramPercentile(&poller.statsBatchSize, .95), poller.statsSocketEvents.Load(), poller.statsWakeEvents.Load(), poller.statsStaleEvents.Load(), poller.statsConnTurns.Load(), poller.statsReadCalls.Load(), poller.statsReadBytes.Load(), poller.statsReadEAGAIN.Load(), poller.statsTurnNs.Load(), poller.statsTurnMaxNs.Load(), latencyHistogramPercentile(&poller.statsTurnLatency, .50), latencyHistogramPercentile(&poller.statsTurnLatency, .95), latencyHistogramPercentile(&poller.statsTurnLatency, .99), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .50), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .95), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .99), latencyHistogramPercentile(&poller.statsBatchLatency, .50), latencyHistogramPercentile(&poller.statsBatchLatency, .95), latencyHistogramPercentile(&poller.statsBatchLatency, .99))
+			fmt.Fprintf(os.Stderr, "epoll-poller-detail id=%d assigned=%d wait_calls=%d wait_events=%d batch_max=%d batch_size_p95_upper=%d socket_events=%d wake_events=%d stale_events=%d conn_turns=%d read_calls=%d read_bytes=%d read_eagain=%d turn_ns=%d turn_max_ns=%d turn_p50_upper_ns=%d turn_p95_upper_ns=%d turn_p99_upper_ns=%d batch_queue_p50_upper_ns=%d batch_queue_p95_upper_ns=%d batch_queue_p99_upper_ns=%d batch_p50_upper_ns=%d batch_p95_upper_ns=%d batch_p99_upper_ns=%d read_p50_upper_ns=%d read_p95_upper_ns=%d read_p99_upper_ns=%d read_max_ns=%d ready_p50_upper_ns=%d ready_p95_upper_ns=%d ready_p99_upper_ns=%d ready_max_ns=%d handler_p50_upper_ns=%d handler_p95_upper_ns=%d handler_p99_upper_ns=%d handler_max_ns=%d write_p50_upper_ns=%d write_p95_upper_ns=%d write_p99_upper_ns=%d write_max_ns=%d release_p50_upper_ns=%d release_p95_upper_ns=%d release_p99_upper_ns=%d release_max_ns=%d\n",
+				i, poller.assigned.Load(), poller.statsWaitCalls.Load(), poller.statsWaitEvents.Load(), poller.statsBatchMax.Load(), latencyHistogramPercentile(&poller.statsBatchSize, .95), poller.statsSocketEvents.Load(), poller.statsWakeEvents.Load(), poller.statsStaleEvents.Load(), poller.statsConnTurns.Load(), poller.statsReadCalls.Load(), poller.statsReadBytes.Load(), poller.statsReadEAGAIN.Load(), poller.statsTurnNs.Load(), poller.statsTurnMaxNs.Load(), latencyHistogramPercentile(&poller.statsTurnLatency, .50), latencyHistogramPercentile(&poller.statsTurnLatency, .95), latencyHistogramPercentile(&poller.statsTurnLatency, .99), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .50), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .95), latencyHistogramPercentile(&poller.statsBatchQueueDelay, .99), latencyHistogramPercentile(&poller.statsBatchLatency, .50), latencyHistogramPercentile(&poller.statsBatchLatency, .95), latencyHistogramPercentile(&poller.statsBatchLatency, .99), latencyHistogramPercentile(&poller.statsReadLatency, .50), latencyHistogramPercentile(&poller.statsReadLatency, .95), latencyHistogramPercentile(&poller.statsReadLatency, .99), poller.statsReadMaxNs.Load(), latencyHistogramPercentile(&poller.statsReadyLatency, .50), latencyHistogramPercentile(&poller.statsReadyLatency, .95), latencyHistogramPercentile(&poller.statsReadyLatency, .99), poller.statsReadyMaxNs.Load(), latencyHistogramPercentile(&poller.statsHandlerLatency, .50), latencyHistogramPercentile(&poller.statsHandlerLatency, .95), latencyHistogramPercentile(&poller.statsHandlerLatency, .99), poller.statsHandlerMaxNs.Load(), latencyHistogramPercentile(&poller.statsWriteLatency, .50), latencyHistogramPercentile(&poller.statsWriteLatency, .95), latencyHistogramPercentile(&poller.statsWriteLatency, .99), poller.statsWriteMaxNs.Load(), latencyHistogramPercentile(&poller.statsReleaseLatency, .50), latencyHistogramPercentile(&poller.statsReleaseLatency, .95), latencyHistogramPercentile(&poller.statsReleaseLatency, .99), poller.statsReleaseMaxNs.Load())
+			fmt.Fprintf(os.Stderr, "epoll-poller-fairness id=%d read_budget_yields=%d protocol_yields=%d continuation_enqueued=%d continuation_processed=%d continuation_queue_max=%d\n", i, poller.statsReadBudgetYields.Load(), poller.statsProtocolYields.Load(), poller.statsContinuationEnqueued.Load(), poller.statsContinuationProcessed.Load(), poller.statsContinuationQueueMax.Load())
 		}
 	}
 	if l.lockStatsEnabled {
@@ -1604,7 +1644,12 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 			c.loop.queueWrite(c)
 		}
 		if l.statsEnabled {
-			l.pollerReleasePhaseNs.Add(uint64(time.Since(started)))
+			duration := uint64(time.Since(started))
+			l.pollerReleasePhaseNs.Add(duration)
+			if c.poller != nil {
+				recordLatencyBucket(&c.poller.statsReleaseLatency, duration)
+				recordAtomicMax(&c.poller.statsReleaseMaxNs, duration)
+			}
 		}
 	}()
 	for {
@@ -1613,9 +1658,15 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 			phase = time.Now()
 		}
 		err := l.readReadyWorkerOwned(c)
+		readBudgetYielded := c.readBudgetYielded.Swap(false)
 		if l.statsEnabled {
-			l.pollerReadPhaseNs.Add(uint64(time.Since(phase)))
+			duration := uint64(time.Since(phase))
+			l.pollerReadPhaseNs.Add(duration)
 			l.pollerReadPhases.Add(1)
+			if c.poller != nil {
+				recordLatencyBucket(&c.poller.statsReadLatency, duration)
+				recordAtomicMax(&c.poller.statsReadMaxNs, duration)
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -1641,8 +1692,13 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 					}
 					ready = l.ready(c)
 					if l.statsEnabled {
-						l.pollerReadyPhaseNs.Add(uint64(time.Since(phase)))
+						duration := uint64(time.Since(phase))
+						l.pollerReadyPhaseNs.Add(duration)
 						l.pollerReadyPhases.Add(1)
+						if c.poller != nil {
+							recordLatencyBucket(&c.poller.statsReadyLatency, duration)
+							recordAtomicMax(&c.poller.statsReadyMaxNs, duration)
+						}
 					}
 				}
 			}
@@ -1652,8 +1708,24 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 				}
 				handlerErr := l.handler(c)
 				if l.statsEnabled {
-					l.pollerHandlerPhaseNs.Add(uint64(time.Since(phase)))
+					duration := uint64(time.Since(phase))
+					l.pollerHandlerPhaseNs.Add(duration)
 					l.pollerHandlerPhases.Add(1)
+					if c.poller != nil {
+						recordLatencyBucket(&c.poller.statsHandlerLatency, duration)
+						recordAtomicMax(&c.poller.statsHandlerMaxNs, duration)
+					}
+				}
+				if errors.Is(handlerErr, ErrYield) && singlePoller && c.poller != nil {
+					if l.statsEnabled {
+						c.poller.statsProtocolYields.Add(1)
+					}
+					if c.writePending.Load() {
+						c.continuationAfterWrite.Store(true)
+					} else {
+						c.poller.enqueueContinuation(c)
+					}
+					return
 				}
 				if handlerErr != nil && !errors.Is(handlerErr, ErrWouldBlock) {
 					_ = c.Close()
@@ -1671,18 +1743,34 @@ func (l *Loop) processWorkerOwnedConnMode(c *Conn, singlePoller bool) {
 				}
 			}
 		}
+		if readBudgetYielded && singlePoller && c.poller != nil {
+			if c.writePending.Load() {
+				c.continuationAfterWrite.Store(true)
+			} else {
+				c.poller.enqueueContinuation(c)
+			}
+			return
+		}
 		if !c.closed.Load() && c.writePending.Load() {
 			if l.statsEnabled {
 				phase = time.Now()
 			}
 			writeErr := c.writeReady()
 			if l.statsEnabled {
-				l.pollerWritePhaseNs.Add(uint64(time.Since(phase)))
+				duration := uint64(time.Since(phase))
+				l.pollerWritePhaseNs.Add(duration)
 				l.pollerWritePhases.Add(1)
+				if c.poller != nil {
+					recordLatencyBucket(&c.poller.statsWriteLatency, duration)
+					recordAtomicMax(&c.poller.statsWriteMaxNs, duration)
+				}
 			}
 			if writeErr != nil {
 				_ = c.Close()
 				return
+			}
+			if c.poller != nil {
+				c.poller.resumeContinuationAfterWrite(c)
 			}
 		}
 		if c.closed.Load() || l.closed.Load() {
@@ -2006,6 +2094,10 @@ func (c *Conn) SetCloseCallback(fn func()) {
 }
 
 func (c *Conn) ReadError() error { c.mu.Lock(); err := c.readErr; c.mu.Unlock(); return err }
+
+// OwnerTurnYieldEnabled reports whether this connection is executed directly
+// by a worker-poller owner and can yield buffered protocol work cooperatively.
+func (c *Conn) OwnerTurnYieldEnabled() bool { return c != nil && c.poller != nil }
 
 func (c *Conn) Buffered() int {
 	c.mu.Lock()
