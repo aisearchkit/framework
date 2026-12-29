@@ -63,6 +63,7 @@ type config struct {
 	slowClients           int
 	mixedPipelinedReaders int
 	pipelineDepth         int
+	schedulerLoad         int
 }
 
 type snapshot struct {
@@ -184,6 +185,7 @@ func main() {
 	flag.IntVar(&cfg.slowClients, "slow-clients", 256, "slow partial-header TCP clients held during mixed mode")
 	flag.IntVar(&cfg.mixedPipelinedReaders, "mixed-pipelined-readers", 16, "HTTP/1.1 pipelined reader connections in mixed mode")
 	flag.IntVar(&cfg.pipelineDepth, "pipeline-depth", 32, "requests sent per HTTP/1.1 pipeline batch")
+	flag.IntVar(&cfg.schedulerLoad, "scheduler-load", 0, "CPU-bound client goroutines to run during the latency phase (diagnostic only)")
 	flag.StringVar(&cfg.cpuProfile, "cpu-profile", "", "CPU profile path: server-only configures it; upload-only client starts/stops the server profile around measured uploads")
 	flag.Parse()
 	for _, raw := range strings.Split(sizes, ",") {
@@ -436,6 +438,9 @@ func runExternal(cfg config, rawURL string) (report, error) {
 		"Latency and buffered-upload phases use reusable HTTP/1.1 connections and are measured by the independent client process.",
 		"Streaming upload and TLS are excluded from this native Reactor comparison; those modes intentionally use Standard fallback.",
 	}
+	if cfg.schedulerLoad > 0 {
+		out.Notes = append(out.Notes, fmt.Sprintf("Client-side scheduler diagnostic ran %d CPU-bound goroutines at GOMAXPROCS=%d; this is an intentional contention probe, not a production setting.", cfg.schedulerLoad, runtime.GOMAXPROCS(0)))
+	}
 	phase := func(name string, args ...any) {
 		fmt.Fprintf(os.Stderr, "transportstress backend=%s phase=%s", cfg.backend, name)
 		if len(args) > 0 {
@@ -502,6 +507,11 @@ func runExternal(cfg config, rawURL string) (report, error) {
 	}
 	phase("idle-connections-complete")
 	if cfg.latencyOnly {
+		stopSchedulerLoad := startSchedulerLoad(cfg.schedulerLoad)
+		defer stopSchedulerLoad()
+		if cfg.schedulerLoad > 0 {
+			phase("scheduler-load-start", cfg.schedulerLoad, runtime.GOMAXPROCS(0))
+		}
 		if trace.IsEnabled() {
 			trace.Log(context.Background(), "transportstress.phase", "latency-start")
 		}
@@ -1157,6 +1167,34 @@ func countFDs() int {
 func closeAll(conns []net.Conn) {
 	for _, c := range conns {
 		_ = c.Close()
+	}
+}
+
+var schedulerLoadSink atomic.Uint64
+
+// startSchedulerLoad creates CPU-bound goroutines for controlled client-side
+// scheduler contention experiments. A zero count is a no-op. The returned
+// function stops and joins every load goroutine.
+func startSchedulerLoad(count int) func() {
+	if count <= 0 {
+		return func() {}
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(seed uint64) {
+			defer wg.Done()
+			x := seed | 1
+			for !stop.Load() {
+				x = x*2862933555777941757 + 3037000493
+			}
+			schedulerLoadSink.Add(x)
+		}(uint64(i + 1))
+	}
+	return func() {
+		stop.Store(true)
+		wg.Wait()
 	}
 }
 

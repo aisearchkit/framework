@@ -10,7 +10,7 @@ if len(sys.argv) != 2:
 logs = defaultdict(lambda: {"enter": [], "return": []})
 transitions = defaultdict(list)
 log_re = re.compile(r"G=(\d+) .*?Log Time=(\d+) .*?Category=\"transportstress\.read\" Message=\"([^\"]+)\"")
-state_re = re.compile(r"StateTransition Time=(\d+) GoID=(\d+) (Running->Waiting|Waiting->Runnable|Runnable->Running)(?: Reason=\"([^\"]*)\")?")
+state_re = re.compile(r"M=(-?\d+) P=(-?\d+) G=-?\d+ StateTransition Time=(\d+) GoID=(\d+) (Running->Waiting|Waiting->Runnable|Runnable->Running)(?: Reason=\"([^\"]*)\")?")
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     match = log_re.search(line)
     if match:
@@ -23,8 +23,8 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
         continue
     match = state_re.search(line)
     if match:
-        trace_ns, gid, transition, reason = match.groups()
-        transitions[int(gid)].append((int(trace_ns), transition, reason or ""))
+        m_id, p_id, trace_ns, gid, transition, reason = match.groups()
+        transitions[int(gid)].append((int(trace_ns), transition, reason or "", int(m_id), int(p_id)))
 
 samples = []
 for gid, events in logs.items():
@@ -45,16 +45,18 @@ for gid, events in logs.items():
         # Both values are captured from CLOCK_REALTIME around this trace event.
         # The per-event offset avoids assuming trace's monotonic clock epoch.
         rx_trace = return_trace + kernel_rx - go_read
-        network_waits = [t for t, state, reason in states if state == "Running->Waiting" and reason == "network" and enter_trace <= t <= return_trace]
+        network_waits = [event for event in states if event[1] == "Running->Waiting" and event[2] == "network" and enter_trace <= event[0] <= return_trace]
         if not network_waits:
             continue
-        network_wait = network_waits[-1]
-        wake = next((t for t, state, _ in states if state == "Waiting->Runnable" and network_wait <= t <= return_trace), None)
-        if wake is None:
+        network_wait = network_waits[-1][0]
+        wake_event = next((event for event in states if event[1] == "Waiting->Runnable" and network_wait <= event[0] <= return_trace), None)
+        if wake_event is None:
             continue
-        running = next((t for t, state, _ in states if state == "Runnable->Running" and wake <= t <= return_trace), None)
-        if running is None:
+        running_event = next((event for event in states if event[1] == "Runnable->Running" and wake_event[0] <= event[0] <= return_trace), None)
+        if running_event is None:
             continue
+        wake, _, _, wake_m, wake_p = wake_event
+        running, _, _, run_m, run_p = running_event
         samples.append({
             "rx_to_runnable": wake - rx_trace,
             "read_to_netpoll_wait": network_wait - enter_trace,
@@ -62,6 +64,10 @@ for gid, events in logs.items():
             "running_to_read": return_trace - running,
             "rx_to_read": go_read - kernel_rx,
             "read_wait": return_trace - enter_trace,
+            "wake_m": wake_m,
+            "wake_p": wake_p,
+            "run_m": run_m,
+            "run_p": run_p,
         })
 
 
@@ -81,3 +87,12 @@ report("Runnable -> Running", "runnable_to_running")
 report("Running -> Read return", "running_to_read")
 report("kernel RX -> Go Read return", "rx_to_read")
 report("Read enter -> Read return", "read_wait")
+
+if samples:
+    wake_ps = [sample["wake_p"] for sample in samples]
+    wake_ms = [sample["wake_m"] for sample in samples]
+    run_ms = [sample["run_m"] for sample in samples]
+    run_ps = [sample["run_p"] for sample in samples]
+    no_p = sum(p < 0 for p in wake_ps)
+    print(f"Netpoll wake context: M={len(set(wake_ms))} unique; P={len(set(wake_ps))} unique; P=-1(no P)={no_p}/{len(wake_ps)} ({100*no_p/len(wake_ps):.1f}%)")
+    print(f"Runnable execution context: M={len(set(run_ms))} unique; P={len(set(run_ps))} unique")

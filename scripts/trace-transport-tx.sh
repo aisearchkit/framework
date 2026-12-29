@@ -13,6 +13,8 @@ CLIENT_TRACE_PROFILE="${CLIENT_TRACE_PROFILE:-$TRACE_PROFILE}"
 SERVER_GOMAXPROCS="${SERVER_GOMAXPROCS:-4}"
 CLIENT_GOMAXPROCS="${CLIENT_GOMAXPROCS:-2}"
 WORKERS="${FRAMEWORK_EPOLL_WORKERS:-4}"
+SERVER_BACKEND="${SERVER_BACKEND:-reactor}"
+SCHEDULER_LOAD="${SCHEDULER_LOAD:-0}"
 mkdir -p "$OUT_DIR"
 BIN="$OUT_DIR/transportstress"
 (cd "$ROOT" && go build -o "$BIN" ./cmd/transportstress)
@@ -28,7 +30,7 @@ fi
 GOMAXPROCS="$SERVER_GOMAXPROCS" FRAMEWORK_EPOLL_WORKERS="$WORKERS" \
   FRAMEWORK_EPOLL_WORKER_POLLER=1 FRAMEWORK_EPOLL_WORKER_IO=0 \
   FRAMEWORK_EPOLL_TX_TIMESTAMP=1 \
-  "$BIN" -backend reactor -server-only -listen "$ADDR" "${server_trace_args[@]}" \
+  "$BIN" -backend "$SERVER_BACKEND" -server-only -listen "$ADDR" "${server_trace_args[@]}" \
   >"$OUT_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 cleanup() {
@@ -45,9 +47,9 @@ done
 [[ "$ready" == 1 ]] || { cat "$OUT_DIR/server.log" >&2; exit 1; }
 GOMAXPROCS="$CLIENT_GOMAXPROCS" FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP=1 \
   FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP_LOG=1 \
-  "$BIN" -backend reactor -client-url "http://$ADDR" \
+  "$BIN" -backend "$SERVER_BACKEND" -client-url "http://$ADDR" \
   -connections "$IDLE_CONNECTIONS" -hold "$HOLD" -churn 0 \
-  -requests "$REQUESTS" -concurrency "$CONCURRENCY" \
+  -requests "$REQUESTS" -concurrency "$CONCURRENCY" -scheduler-load "$SCHEDULER_LOAD" \
   -latency-only -tls=false "${client_trace_args[@]}" \
   >"$OUT_DIR/client.json" 2>"$OUT_DIR/client.log"
 cleanup

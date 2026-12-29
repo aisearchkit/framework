@@ -3512,3 +3512,90 @@ Treat this decomposition as localization evidence, not as an unperturbed latency
 measurement. A second trace attempt ran out of disk space before collecting
 all requests and is excluded. No server TCP, poller-count, or write-queue
 settings were changed. Formal performance acceptance remains not passed.
+
+
+### Client Runtime Netpoll M/P and scheduler contention probe (2026-12-29)
+
+The next experiment keeps the server architecture unchanged and introduces a
+client-only `-scheduler-load N` diagnostic switch. It starts N CPU-bound
+Goroutines only after the idle sockets are established and stops them after the
+latency phase. This intentionally competes for the client's Ps; it is not a
+production tuning option. `scripts/trace-transport-tx.sh` now accepts
+`SERVER_BACKEND=standard|reactor` and `SCHEDULER_LOAD=N`, so the same client
+instrumentation can be run against either server implementation.
+
+The Go Runtime does not use a permanently dedicated Netpoll goroutine. In the
+Go 1.27.5 runtime source used by this build, `findRunnable` first attempts a
+nonblocking `netpoll(0)` while holding a P. If that does not find work, the
+blocking poll path releases the P, waits in `netpoll`, then attempts to acquire
+a P before injecting ready Goroutines. If no P is available, it injects the
+ready list without a P. `pollingNet` also ensures that only one M performs the
+network poll at a time. Thus the relevant unit is the M executing the runtime
+poll, not a dedicated poller thread that owns a fixed P.
+
+The trace summarizer now retains the M/P context attached to each
+`Waiting→Runnable` and `Runnable→Running` transition. In particular, `P=-1` on
+the wake transition means the runtime marked the read-loop Goroutine Runnable
+from an M that did not hold a P; it is evidence that a P was not available at
+that handoff. This is distinct from the subsequent Runnable→Running interval,
+which measures how long the read-loop Goroutine waited before it was scheduled.
+
+A controlled 512-idle / 32-concurrency / 1,200-request experiment used a
+Reactor server at GOMAXPROCS=4 and varied only the client GOMAXPROCS and
+CPU-bound load. Each row is one trace-enabled diagnostic run (not a repeated
+acceptance sample):
+
+| Client GOMAXPROCS | CPU-bound load Goroutines | RX→Waiting→Runnable p95 | Runnable→Running p95 | P=-1 at wake |
+|---:|---:|---:|---:|---:|
+| 2 | 0 | 403 us | 799 us | 0.4% |
+| 2 | 1 | 1.669 ms | 2.060 ms | not captured in this first run |
+| 2 | 2 | 9.101 ms | 11.027 ms | not captured in this first run |
+| 4 | 0 | 242 us | 546 us | not captured in this first run |
+
+A separate repeat of the 2-P / 2-load case showed substantial run-to-run
+variation: p95 was 1.155 ms for RX→Runnable and 1.208 ms for Runnable→Running,
+while p99 reached 5.161 ms and 34.179 ms respectively. Another trace-enabled
+2-P / 2-load sample had 55 of 832 wake transitions (6.6%) occur with `P=-1`,
+compared with 3 of 831 (0.4%) in its no-load counterpart. These results support
+the causal direction that CPU-bound client Goroutines can delay both the
+Netpoll-to-Runnable handoff and ordinary Goroutine dispatch, but the large
+run-to-run spread means the exact tail values are not yet stable or suitable
+for acceptance claims.
+
+For a backend comparison, both server variants were tested with the same Go
+`net/http` client, GOMAXPROCS=2, 4,096 held idle sockets, 64 concurrent requests,
+and 1,200 measured requests. One trace run per backend reported:
+
+| Server backend | RX→Waiting→Runnable p95 | Runnable→Running p95 | RX→Go Read return p95 |
+|---|---:|---:|---:|
+| Reactor | 938 us | 1.831 ms | 2.634 ms |
+| Standard | 1.025 ms | 2.320 ms | 3.197 ms |
+
+At the smaller 512-idle / 32-concurrency setting, the corresponding Reactor
+and Standard p95 values were also close (403/799 us versus 413/793 us). This
+suggests that the large receive-side scheduler delay is present with both
+servers and is primarily on the shared client Runtime Netpoll/scheduler path;
+server response timing and event burst shape can still influence the observed
+values. The backend comparison is diagnostic only: trace overhead is
+significant, and the runs were not repeated enough to infer a stable backend
+advantage.
+
+The separation is now more precise:
+
+- Kernel RX→Waiting→Runnable includes kernel readiness notification, the M
+  that performs runtime Netpoll processing, and the transition that makes the
+  read loop Runnable. It is not a pure poller-thread CPU duration.
+- The M/P context identifies whether the wake transition had a P. `P=-1`
+  samples expose a handoff where the runtime had to enqueue the ready G without
+  a P available.
+- Runnable→Running is the ordinary scheduler wait after the G is Runnable.
+- Running→Read return remains only a few microseconds at p95 in the low-load
+  samples, so the dominant delay is before the read loop resumes.
+
+The current container does not expose `perf`, tracefs, or kernel scheduler
+tracepoints, so Linux run-queue delay for the poller M itself cannot yet be
+measured independently. Runtime trace can identify the M/P context, but it
+cannot tell how long that M sat runnable in the host kernel before executing.
+A future host-level `sched_wakeup`/`sched_switch` trace is required to isolate
+that last piece. No server Reactor architecture, TCP policy, poller count, or
+queue depth was changed. Formal performance acceptance remains not passed.
