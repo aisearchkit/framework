@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"log"
 	"net"
+	"os"
 	"runtime/trace"
 	"sync/atomic"
 	"syscall"
@@ -18,8 +20,10 @@ import (
 // Go netpoller returns the bytes to net/http.
 type timestampConn struct {
 	net.Conn
-	raw            syscall.RawConn
-	kernelToUserNS atomic.Int64
+	raw               syscall.RawConn
+	kernelToUserNS    atomic.Int64
+	awaitingFirstByte atomic.Bool
+	logFirstByte      bool
 }
 
 func newTimestampConn(conn net.Conn) (*timestampConn, error) {
@@ -40,7 +44,14 @@ func newTimestampConn(conn net.Conn) (*timestampConn, error) {
 	if setupErr != nil {
 		return nil, setupErr
 	}
-	return &timestampConn{Conn: conn, raw: raw}, nil
+	timestamped := &timestampConn{Conn: conn, raw: raw, logFirstByte: os.Getenv("FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP_LOG") == "1"}
+	timestamped.awaitingFirstByte.Store(true)
+	return timestamped, nil
+}
+
+func (c *timestampConn) Write(p []byte) (int, error) {
+	c.awaitingFirstByte.Store(true)
+	return c.Conn.Write(p)
 }
 
 func (c *timestampConn) Read(p []byte) (int, error) {
@@ -80,10 +91,16 @@ func (c *timestampConn) Read(p []byte) (int, error) {
 		return n, recvErr
 	}
 	if kernelTimestamp != 0 {
-		delay := time.Now().UnixNano() - kernelTimestamp
+		userReadNS := time.Now().UnixNano()
+		delay := userReadNS - kernelTimestamp
 		c.kernelToUserNS.Store(delay)
-		if trace.IsEnabled() {
-			trace.Logf(context.Background(), "transportstress.socket-read", "kernel-rx-to-user-ns=%d", delay)
+		if c.awaitingFirstByte.CompareAndSwap(true, false) {
+			if c.logFirstByte {
+				log.Printf("[RX_TIMESTAMP] local=%s remote=%s kernel_rx_unix_ns=%d go_read_unix_ns=%d kernel_rx_to_go_read_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, userReadNS, delay)
+			}
+			if trace.IsEnabled() {
+				trace.Logf(context.Background(), "transportstress.first-byte", "local=%s remote=%s kernel_rx_unix_ns=%d go_read_unix_ns=%d kernel_rx_to_go_read_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, userReadNS, delay)
+			}
 		}
 	}
 	if n == 0 && len(p) > 0 {

@@ -421,6 +421,7 @@ type Conn struct {
 	wake                         chan struct{}
 	userData                     any
 	traceContext                 atomic.Pointer[connTraceContext]
+	txTimestamp                  *txTimestampState // allocated only when TX timestamp diagnostics are enabled
 	onClose                      func()
 }
 
@@ -2159,7 +2160,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 // executing inside the owning poller's handler callback. General callers must
 // use Write, which always returns socket output to the owner queue.
 func (c *Conn) WriteOwned(p []byte) (int, error) {
-	return c.write(p, true)
+	n, err := c.write(p, true)
+	if err == nil && c.txTimestamp != nil {
+		c.MarkTxFlush()
+	}
+	return n, err
 }
 
 func (c *Conn) write(p []byte, ownerCallback bool) (int, error) {
@@ -2238,8 +2243,13 @@ func (c *Conn) write(p []byte, ownerCallback bool) (int, error) {
 				}
 			}
 			endTraceRegion(writeRegion)
-			if n > 0 && c.loop.statsEnabled {
-				c.loop.writeBytes.Add(uint64(n))
+			if n > 0 {
+				if c.txTimestamp != nil {
+					c.noteTxWrite(n)
+				}
+				if c.loop.statsEnabled {
+					c.loop.writeBytes.Add(uint64(n))
+				}
 			}
 			if errors.Is(writeErr, unix.EINTR) {
 				continue
@@ -2503,6 +2513,9 @@ func (c *Conn) writeReady() error {
 		endTraceRegion(writeRegion)
 
 		if n > 0 {
+			if c.txTimestamp != nil {
+				c.noteTxWrite(n)
+			}
 			if c.loop.statsEnabled {
 				c.loop.writeBytes.Add(uint64(n))
 			}

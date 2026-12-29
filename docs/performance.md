@@ -3366,8 +3366,9 @@ netpoll/run-queue delay. Nor does it establish when the server's packet was
 transmitted. The Box does not grant `CAP_NET_RAW` or access to tracefs, so
 `tcpdump` and kernel tracepoints are unavailable. A standalone probe confirmed
 that unprivileged `SO_TIMESTAMPNS` receive timestamps and software
-`SO_TIMESTAMPING` TX timestamps can be enabled on loopback sockets; integrating
-TX error-queue collection into both server backends remains the next step.
+`SO_TIMESTAMPING` TX timestamps can be enabled on loopback sockets. The
+Reactor Worker-Poller TX error-queue path is now implemented and validated;
+the Standard backend remains uninstrumented for server TX timestamps.
 
 No production socket policy or scheduling behavior was changed. The diagnostic
 client path is opt-in, and the formal acceptance gates remain unchanged and
@@ -3388,3 +3389,85 @@ between kernel socket readiness and the runtime marking the read loop runnable.
 The next experiment must correlate server TX software timestamps with client
 RX timestamps and, if possible, kernel netpoll wake events; no scheduler or TCP
 policy change is justified yet.
+
+
+### Server TCP TX timestamp correlation (2026-12-29)
+
+The Linux Worker-Poller path now has an opt-in server-side TX timestamp probe,
+controlled by `FRAMEWORK_EPOLL_TX_TIMESTAMP=1`. It enables
+`SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE |
+SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_ID_TCP |
+SOF_TIMESTAMPING_OPT_TSONLY` on each accepted socket. The socket's duplicate
+FD shares these options with the accepted socket; no timestamping is enabled
+by default. The owner drains `MSG_ERRQUEUE` before checking `SO_ERROR`, ignores
+only `SO_EE_ORIGIN_TIMESTAMPING` notifications, and preserves real asynchronous
+network errors from other extended-error origins.
+
+TCP `ee_data` is treated as a byte-stream offset, not a write-call sequence.
+`SOF_TIMESTAMPING_OPT_ID_TCP` is required to make the returned ID the inclusive
+`write_seq`-based byte offset; without it, the ID may be relative to `snd_una`
+and drift with outstanding data. A bounded per-connection map correlates that
+ID with the userspace Flush boundary. Kernel TX timestamps and Flush timestamps
+use the system wall-clock domain; `tx_minus_flush_ns` can be negative because
+software TX timestamping occurs inside the socket write, before the adapter's
+no-op Flush method returns. This is expected and is not network transit time.
+
+The client timestamp wrapper now emits a runtime trace event for the first
+response read after each connection write, including absolute kernel RX and Go
+Read-return wall-clock timestamps. With both ends on the same host/clock, the
+three stages can be compared as: server `tx_unix_ns`, client
+`kernel_rx_unix_ns`, and client `go_read_unix_ns`. For separate hosts, clocks must
+be synchronized and their offset/uncertainty measured before subtracting these
+absolute values. Loopback TX→RX is stack traversal time, not NIC or physical
+network latency.
+
+A focused loopback regression test verifies that the TCP timestamp ID equals
+the final byte offset, that a second TX timestamp is consumed by the production
+error-queue drain path, and that this notification does not become `SO_ERROR`.
+`TestReactorServesFasthttp` also runs with Worker-Poller and TX timestamping
+enabled to exercise accepted-socket setup and ordinary HTTP responses.
+
+This remains diagnostic-only. It adds syscall/error-queue and logging overhead
+and must not be enabled in formal performance acceptance runs. The formal
+acceptance matrix remains not accepted; no TCP behavior or production default
+was changed.
+
+
+The complete loopback collection is available through
+`scripts/trace-transport-tx.sh`. It records server and client Go traces, server
+TX software timestamps, client RX timestamps, and both socket endpoints. The
+4-tuple plus the common realtime clock allows the server TX record and client
+first-byte record to be paired without relying on FD values or timestamp queue
+arrival order. The script is intentionally separate from the formal matrix.
+
+
+Four diagnostic runs used 4,096 idle connections, 64 concurrent clients,
+and 10,000 measured requests per run (the TX/RX collection itself is opt-in
+and is not a formal acceptance run). Per-connection TCP stream order and the
+client/server 4-tuple were used to pair each response's TX software timestamp
+with its client kernel RX timestamp. All 10,064 client first-byte samples per
+run had a corresponding TX sample on the same connection; no TX timestamp
+was missing its Flush boundary. The measured p50/p95/p99 ranges across runs
+were:
+
+| Interval | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| TX timestamp minus Flush completion | -6.50 to -4.05 us | -3.91 to -3.72 us | -3.71 to -3.61 us |
+| Server TX → client kernel RX | 1.13 to 1.40 us | 1.76 to 2.25 us | 3.27 to 4.12 us |
+| Client kernel RX → Go `Read` return | 518 to 618 us | 2.81 to 2.98 ms | 3.97 to 5.27 ms |
+
+The negative TX-minus-Flush interval is expected: the software TX timestamp is
+generated in the socket write path, before `WriteOwned` returns and the adapter
+records Flush completion. On loopback, TX→kernel-RX is only about 2 us at p95.
+The multi-millisecond tail is therefore not caused by packet transmission or
+loopback delivery. It appears after the packet is timestamped in the client's
+kernel and before the Go `Read` call returns. This interval includes socket
+wakeup, runtime netpoll handling, and goroutine scheduling; it is not a pure
+run-queue measurement. The earlier runtime trace's Runnable→Running attribution
+showed scheduler delay is one contributor, but these experiments do not yet
+separate kernel wake-to-runnable from runtime netpoll and scheduler delays.
+
+This gives a much narrower next target: trace the client read-loop path from
+RX timestamp through socket readiness, runtime netpoll wake, Runnable, and
+Running. It does not justify changing server TCP settings, poller count, or
+write batching. The formal performance acceptance matrix remains not passed.

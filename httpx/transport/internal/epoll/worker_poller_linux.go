@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"runtime/trace"
@@ -351,6 +352,13 @@ func (p *workerPoller) run() error {
 				}
 				continue
 			}
+			if conn.txTimestamp != nil {
+				if _, _, err := conn.drainTxTimestamps(); err != nil {
+					conn.setReadError(err)
+					_ = conn.Close()
+					continue
+				}
+			}
 			if events[i].Events&unix.EPOLLRDHUP != 0 {
 				conn.readHangupPending.Store(true)
 			}
@@ -479,6 +487,15 @@ func (p *workerPoller) registerAccepted() {
 				continue
 			}
 			unix.CloseOnExec(fd)
+			var txTimestamp *txTimestampState
+			if txTimestampDiagnosticEnabled() {
+				if err := enableTxSoftwareTimestamp(fd); err != nil {
+					// Diagnostics must never reject an otherwise valid accepted socket.
+					log.Printf("[TX_TIMESTAMP] enable failed: %v", err)
+				} else {
+					txTimestamp = &txTimestampState{}
+				}
+			}
 			if err := unix.SetNonblock(fd, true); err != nil {
 				_ = unix.Close(fd)
 				_ = nc.Close()
@@ -490,7 +507,7 @@ func (p *workerPoller) registerAccepted() {
 			// Go runtime netpoller; pollKey prevents stale events from matching a
 			// later connection when the numeric socket FD is reused.
 			key := int32(p.nextKey.Add(1) | (1 << 31))
-			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1), txTimestamp: txTimestamp}
 			if p.loop.runtimeHandoff {
 				conn.netConn = nc
 			}

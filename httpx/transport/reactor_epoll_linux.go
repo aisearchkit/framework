@@ -628,6 +628,6 @@ func (c epollReactorConn) SetWriteTimeout(d time.Duration) error {
 type epollReactorWriter struct{ Conn *epoll.Conn }
 
 func (w epollReactorWriter) WriteBinary(p []byte) (int, error) { return w.Conn.Write(p) }
-func (w epollReactorWriter) Flush() error                      { return nil }
+func (w epollReactorWriter) Flush() error                      { w.Conn.MarkTxFlush(); return nil }
 
 var _ reactorEventConn = epollReactorConn{}

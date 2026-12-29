@@ -66,6 +66,50 @@ func TestReactorServesFasthttp(t *testing.T) {
 	}
 }
 
+func TestReactorTXTimestampDiagnostics(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_WORKER_POLLER", "1")
+	t.Setenv("FRAMEWORK_EPOLL_TX_TIMESTAMP", "1")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBodyString("tx-timestamp-ok")
+	}}
+	backend := NewReactor()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- backend.Serve(server, listener) }()
+
+	client := &fasthttp.Client{}
+	request := fasthttp.AcquireRequest()
+	response := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(request)
+	defer fasthttp.ReleaseResponse(response)
+	request.SetRequestURI("http://" + listener.Addr().String() + "/")
+	if err := client.DoTimeout(request, response, 3*time.Second); err != nil {
+		t.Fatalf("request failed with TX timestamping enabled: %v", err)
+	}
+	if got := string(response.Body()); got != "tx-timestamp-ok" {
+		t.Fatalf("response body=%q", got)
+	}
+	client.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := backend.Shutdown(ctx, server); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serve failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}
+
 func TestReactorFallsBackForStreamingBodies(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
