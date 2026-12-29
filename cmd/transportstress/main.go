@@ -123,6 +123,9 @@ type latencyResult struct {
 	AfterFirstByteP50US     int64   `json:"after_first_byte_p50_us,omitempty"`
 	AfterFirstByteP95US     int64   `json:"after_first_byte_p95_us,omitempty"`
 	AfterFirstByteP99US     int64   `json:"after_first_byte_p99_us,omitempty"`
+	KernelRXToUserP50US     int64   `json:"kernel_rx_to_user_p50_us,omitempty"`
+	KernelRXToUserP95US     int64   `json:"kernel_rx_to_user_p95_us,omitempty"`
+	KernelRXToUserP99US     int64   `json:"kernel_rx_to_user_p99_us,omitempty"`
 }
 
 type report struct {
@@ -1196,6 +1199,22 @@ func warmHTTPConnections(client *http.Client, url string, concurrency int) error
 
 func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResult {
 	tr := &http.Transport{MaxIdleConns: concurrency * 2, MaxIdleConnsPerHost: concurrency * 2, MaxConnsPerHost: concurrency * 2, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: false}
+	measureKernelRX := os.Getenv("FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP") == "1" && !useTLS
+	if measureKernelRX {
+		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			timestamped, err := newTimestampConn(conn)
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return timestamped, nil
+		}
+	}
 	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 	defer tr.CloseIdleConnections()
 	scheme := "http"
@@ -1217,6 +1236,7 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 	handlerToFirstByte := make([]int64, requests)
 	firstByte := make([]int64, requests)
 	afterFirstByte := make([]int64, requests)
+	kernelRXToUser := make([]int64, requests)
 	measureServerStart := os.Getenv("FRAMEWORK_TRANSPORTSTRESS_REQUEST_TIMESTAMPS") == "1"
 	var next, attempted, succeeded atomic.Int64
 	var stop atomic.Bool
@@ -1244,6 +1264,7 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 				beg := time.Now()
 				var resp *http.Response
 				var err error
+				var timestampedConn atomic.Pointer[timestampConn]
 				if measureServerStart {
 					req, requestErr := http.NewRequest(http.MethodGet, url, nil)
 					if requestErr != nil {
@@ -1251,12 +1272,22 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 					} else {
 						req.Header.Set("X-Transportstress-Start-Ns", strconv.FormatInt(beg.UnixNano(), 10))
 						clientTrace := &httptrace.ClientTrace{
+							GotConn: func(info httptrace.GotConnInfo) {
+								if conn, ok := info.Conn.(*timestampConn); ok {
+									timestampedConn.Store(conn)
+								}
+							},
 							WroteRequest: func(info httptrace.WroteRequestInfo) {
 								if info.Err == nil {
 									clientWrite[idx] = time.Since(beg).Microseconds()
 								}
 							},
-							GotFirstResponseByte: func() { firstByte[idx] = time.Since(beg).Microseconds() },
+							GotFirstResponseByte: func() {
+								firstByte[idx] = time.Since(beg).Microseconds()
+								if conn := timestampedConn.Load(); conn != nil {
+									kernelRXToUser[idx] = conn.kernelToUserNS.Load() / int64(time.Microsecond)
+								}
+							},
 						}
 						req = req.WithContext(httptrace.WithClientTrace(req.Context(), clientTrace))
 						resp, err = client.Do(req)
@@ -1331,6 +1362,9 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 		result.HandlerToFirstByteP50US, result.HandlerToFirstByteP95US, result.HandlerToFirstByteP99US = percentiles(handlerToFirstByte)
 		result.FirstByteP50US, result.FirstByteP95US, result.FirstByteP99US = percentiles(firstByte)
 		result.AfterFirstByteP50US, result.AfterFirstByteP95US, result.AfterFirstByteP99US = percentiles(afterFirstByte)
+		if measureKernelRX {
+			result.KernelRXToUserP50US, result.KernelRXToUserP95US, result.KernelRXToUserP99US = percentiles(kernelRXToUser)
+		}
 	}
 	return result
 }

@@ -36,7 +36,7 @@ for backend in standard reactor; do
     sleep .1
   done
   [[ "$ready" == 1 ]] || { cat "$prefix.server.log" >&2; exit 1; }
-  env GOMAXPROCS=2 "$OUT_DIR/transportstress" -backend "$backend" \
+  env GOMAXPROCS=2 FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP=1 "$OUT_DIR/transportstress" -backend "$backend" \
     -client-url "http://127.0.0.1:$port" -connections "$CONNECTIONS" -hold "$HOLD" \
     -churn "$CHURN" -requests "$REQUESTS" -concurrency "$CONCURRENCY" \
     -upload-size "$UPLOAD_SIZE" -latency-only -trace-profile "$prefix.client.trace" -tls=false >"$prefix.json" 2>"$prefix.client.log"

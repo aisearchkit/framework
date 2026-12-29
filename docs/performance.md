@@ -3328,3 +3328,63 @@ but the evidence does not yet justify a speculative socket-option or scheduling
 change. The next safe experiment is to correlate server flush completion with
 kernel TCP transmit/ACK timing and client first-byte wake-up, then change only
 the mechanism shown to account for the residual delay.
+
+
+### Kernel receive timestamp attribution (2026-12-29)
+
+The next experiment used Linux `SO_TIMESTAMPNS` on the external benchmark
+client socket. A diagnostic `net.Conn` wrapper reads with `recvmsg` and records
+the kernel software receive timestamp from the ancillary data; at
+`httptrace.GotFirstResponseByte`, it compares that timestamp with the current
+userspace wall clock. This measures the interval from the packet's kernel
+receive timestamp to the Go read path returning bytes. It includes socket
+wake-up, runtime netpoll dispatch, and client goroutine scheduling; it is not a
+pure scheduler measurement. It is only enabled by
+`FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP=1` and is not part of normal benchmarks.
+
+Three 30,000-request runs at 4,096 idle connections and concurrency 64 gave:
+
+| Backend | Kernel RX → userspace p50 (run 1/2/3) | p95 (run 1/2/3) | p99 (run 1/2/3) |
+|---|---:|---:|---:|
+| Standard | 551 / 569 / 574 us | 1,817 / 1,822 / 1,869 us | 2,694 / 2,711 / 2,850 us |
+| Reactor | 631 / 617 / 677 us | 2,307 / 2,211 / 2,394 us | 3,515 / 3,499 / 3,279 us |
+
+The measured client-side receive-to-userspace interval is substantial: its p95
+is around 1.8 ms on Standard and 2.2–2.4 ms on Reactor in these instrumented
+runs. That interval is large enough to explain much of the earlier
+flush-to-first-byte residual, and Reactor is about 0.4–0.5 ms worse at p95 in
+this sample. The end-to-end p95 in these same runs was 2.20–2.29 ms on Standard
+and 2.49–2.74 ms on Reactor. Throughput varied between runs, so these values
+are attribution evidence, not an acceptance benchmark.
+
+This is a more specific result than the earlier client-worker scheduler
+summary: that summary measured the benchmark worker goroutines, not the
+`net/http` persistent-connection read-loop goroutine that receives socket
+readiness. The timestamp result points to the receive/read-loop wake-up path as
+a candidate, but does not yet distinguish kernel wake-up latency from Go
+netpoll/run-queue delay. Nor does it establish when the server's packet was
+transmitted. The Box does not grant `CAP_NET_RAW` or access to tracefs, so
+`tcpdump` and kernel tracepoints are unavailable. A standalone probe confirmed
+that unprivileged `SO_TIMESTAMPNS` receive timestamps and software
+`SO_TIMESTAMPING` TX timestamps can be enabled on loopback sockets; integrating
+TX error-queue collection into both server backends remains the next step.
+
+No production socket policy or scheduling behavior was changed. The diagnostic
+client path is opt-in, and the formal acceptance gates remain unchanged and
+not passed.
+
+A follow-up client runtime trace attached a trace log to each timestamped
+socket-read return, which identifies the actual `net/http` persistent-connection
+read-loop goroutine (rather than the benchmark worker goroutines). In a 5,000-
+request trace run, the read-loop goroutine's matched Runnable→Running p95 was
+about 1.148 ms on Standard and 0.877 ms on Reactor; the corresponding
+kernel-RX-to-Read-return p95 was 1.782 ms and 1.592 ms. The p99 scheduler waits
+were 2.067 ms and 2.565 ms. The scheduler wait is therefore a substantial
+component of the receive-to-userspace interval on both backends. However,
+trace-enabled scheduling changed the relative backend ordering compared with
+the no-trace timestamp runs, so these figures cannot explain the no-trace
+Reactor regression by themselves. They also do not isolate the time spent
+between kernel socket readiness and the runtime marking the read loop runnable.
+The next experiment must correlate server TX software timestamps with client
+RX timestamps and, if possible, kernel netpoll wake events; no scheduler or TCP
+policy change is justified yet.
