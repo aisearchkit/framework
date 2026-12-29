@@ -3386,9 +3386,10 @@ trace-enabled scheduling changed the relative backend ordering compared with
 the no-trace timestamp runs, so these figures cannot explain the no-trace
 Reactor regression by themselves. They also do not isolate the time spent
 between kernel socket readiness and the runtime marking the read loop runnable.
-The next experiment must correlate server TX software timestamps with client
-RX timestamps and, if possible, kernel netpoll wake events; no scheduler or TCP
-policy change is justified yet.
+The server TX and client RX timestamps are now correlated in the follow-up
+experiment below. The remaining gap is to separate kernel receive readiness,
+Runtime Netpoll wakeup, and scheduler dispatch; no scheduler or TCP policy
+change is justified yet.
 
 
 ### Server TCP TX timestamp correlation (2026-12-29)
@@ -3467,7 +3468,47 @@ run-queue measurement. The earlier runtime trace's Runnable→Running attributio
 showed scheduler delay is one contributor, but these experiments do not yet
 separate kernel wake-to-runnable from runtime netpoll and scheduler delays.
 
-This gives a much narrower next target: trace the client read-loop path from
-RX timestamp through socket readiness, runtime netpoll wake, Runnable, and
-Running. It does not justify changing server TCP settings, poller count, or
-write batching. The formal performance acceptance matrix remains not passed.
+This narrowed the remaining investigation to the client read-loop path between
+RX timestamp, socket readiness, Runtime Netpoll wake, Runnable, and Running.
+The subsequent trace decomposition is recorded below. It does not justify
+changing server TCP settings, poller count, or write batching. The formal
+performance acceptance matrix remains not passed.
+
+
+### Client Runtime Netpoll wake and scheduler decomposition (2026-12-29)
+
+The client timestamp wrapper now emits `transportstress.read` trace events at
+read entry and first-byte return. The trace log's goroutine ID identifies the
+HTTP Transport's persistent-connection read loop. A new
+`scripts/summarize-client-netpoll-trace.py` correlates those events with that
+goroutine's `Running→Waiting (network)`, `Waiting→Runnable`, and
+`Runnable→Running` transitions. It maps the kernel's realtime RX timestamp
+into the runtime trace's monotonic clock using the same read-return event's
+wall-clock timestamp, rather than assuming the two clocks share an epoch.
+
+One complete 4,096-idle / 64-concurrency / 10,000-request trace run yielded
+10,032 correlated first-byte read waits. The distribution was:
+
+| Interval | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| Read call → Runtime network wait | 1.86 us | 2.82 us | 8.51 us |
+| Kernel RX → Waiting→Runnable | 348 us | 1.181 ms | 1.938 ms |
+| Runnable → Running | 532 us | 2.348 ms | 3.386 ms |
+| Running → Read return | 4.67 us | 7.74 us | 39.49 us |
+| Kernel RX → Go Read return | 938 us | 3.362 ms | 4.488 ms |
+
+This separates two substantial intervals: time from the kernel RX timestamp to
+the runtime marking the waiting read goroutine Runnable, and time spent
+Runnable before it actually runs. Once Running, the read returns quickly. The
+first interval is not a pure runtime-netpoll cost: it also includes kernel
+readiness notification and scheduling of the runtime poller thread. The second
+interval is the goroutine's scheduler wait. The p95 values are not additive
+quantiles; each row is independently calculated over the same correlated
+samples.
+
+The trace itself perturbs scheduling. The traced kernel-RX-to-Read p95 was
+3.36 ms, compared with 2.81–2.98 ms in the preceding untraced timestamp runs.
+Treat this decomposition as localization evidence, not as an unperturbed latency
+measurement. A second trace attempt ran out of disk space before collecting
+all requests and is excluded. No server TCP, poller-count, or write-queue
+settings were changed. Formal performance acceptance remains not passed.

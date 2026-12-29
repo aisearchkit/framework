@@ -8,6 +8,8 @@ CONCURRENCY="${CONCURRENCY:-64}"
 IDLE_CONNECTIONS="${IDLE_CONNECTIONS:-1024}"
 HOLD="${HOLD:-1s}"
 TRACE_PROFILE="${TRACE_PROFILE:-1}"
+SERVER_TRACE_PROFILE="${SERVER_TRACE_PROFILE:-$TRACE_PROFILE}"
+CLIENT_TRACE_PROFILE="${CLIENT_TRACE_PROFILE:-$TRACE_PROFILE}"
 SERVER_GOMAXPROCS="${SERVER_GOMAXPROCS:-4}"
 CLIENT_GOMAXPROCS="${CLIENT_GOMAXPROCS:-2}"
 WORKERS="${FRAMEWORK_EPOLL_WORKERS:-4}"
@@ -17,8 +19,10 @@ BIN="$OUT_DIR/transportstress"
 ADDR="127.0.0.1:$PORT"
 server_trace_args=()
 client_trace_args=()
-if [[ "$TRACE_PROFILE" == "1" ]]; then
+if [[ "$SERVER_TRACE_PROFILE" == "1" ]]; then
   server_trace_args=(-trace-profile "$OUT_DIR/server.trace")
+fi
+if [[ "$CLIENT_TRACE_PROFILE" == "1" ]]; then
   client_trace_args=(-trace-profile "$OUT_DIR/client.trace")
 fi
 GOMAXPROCS="$SERVER_GOMAXPROCS" FRAMEWORK_EPOLL_WORKERS="$WORKERS" \
@@ -48,9 +52,10 @@ GOMAXPROCS="$CLIENT_GOMAXPROCS" FRAMEWORK_TRANSPORTSTRESS_RX_TIMESTAMP=1 \
   >"$OUT_DIR/client.json" 2>"$OUT_DIR/client.log"
 cleanup
 trap - EXIT
-if [[ "$TRACE_PROFILE" == "1" ]]; then
+if [[ "$CLIENT_TRACE_PROFILE" == "1" ]]; then
   export PATH="/usr/local/go/bin:$PATH"
   go tool trace -d=parsed "$OUT_DIR/client.trace" >"$OUT_DIR/client.trace.txt"
+  python3 "$(dirname "$0")/summarize-client-netpoll-trace.py" "$OUT_DIR/client.trace.txt"
   first_byte_file="$OUT_DIR/client.trace.txt"
   first_byte_pattern='transportstress.first-byte'
 else
@@ -75,7 +80,7 @@ for line in (root / "server.log").read_text(errors="replace").splitlines():
         port, flush_ns, tx_ns = match.groups()
         tx[port].append((int(tx_ns), int(flush_ns)))
 for line in (root / "client.log").read_text(errors="replace").splitlines():
-    match = re.search(r"\[RX_TIMESTAMP\] local=127\.0\.0\.1:(\d+).*?kernel_rx_unix_ns=(\d+) go_read_unix_ns=(\d+)", line)
+    match = re.search(r"\[RX_TIMESTAMP\] local=127\.0\.0\.1:(\d+).*?kernel_rx_unix_ns=(\d+).*?go_read_unix_ns=(\d+)", line)
     if match:
         port, rx_ns, read_ns = match.groups()
         rx[port].append((int(rx_ns), int(read_ns)))

@@ -55,6 +55,11 @@ func (c *timestampConn) Write(p []byte) (int, error) {
 }
 
 func (c *timestampConn) Read(p []byte) (int, error) {
+	var readStartNS int64
+	if trace.IsEnabled() {
+		readStartNS = time.Now().UnixNano()
+		trace.Logf(context.Background(), "transportstress.read", "phase=read-enter local=%s remote=%s unix_ns=%d", c.LocalAddr(), c.RemoteAddr(), readStartNS)
+	}
 	var n int
 	var recvErr error
 	var kernelTimestamp int64
@@ -95,8 +100,15 @@ func (c *timestampConn) Read(p []byte) (int, error) {
 		delay := userReadNS - kernelTimestamp
 		c.kernelToUserNS.Store(delay)
 		if c.awaitingFirstByte.CompareAndSwap(true, false) {
+			if trace.IsEnabled() {
+				trace.Logf(context.Background(), "transportstress.read", "phase=read-return local=%s remote=%s kernel_rx_unix_ns=%d read_enter_unix_ns=%d go_read_unix_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, readStartNS, userReadNS)
+			}
 			if c.logFirstByte {
-				log.Printf("[RX_TIMESTAMP] local=%s remote=%s kernel_rx_unix_ns=%d go_read_unix_ns=%d kernel_rx_to_go_read_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, userReadNS, delay)
+				if readStartNS != 0 {
+					log.Printf("[RX_TIMESTAMP] local=%s remote=%s kernel_rx_unix_ns=%d read_enter_unix_ns=%d go_read_unix_ns=%d kernel_rx_to_go_read_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, readStartNS, userReadNS, delay)
+				} else {
+					log.Printf("[RX_TIMESTAMP] local=%s remote=%s kernel_rx_unix_ns=%d go_read_unix_ns=%d kernel_rx_to_go_read_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, userReadNS, delay)
+				}
 			}
 			if trace.IsEnabled() {
 				trace.Logf(context.Background(), "transportstress.first-byte", "local=%s remote=%s kernel_rx_unix_ns=%d go_read_unix_ns=%d kernel_rx_to_go_read_ns=%d", c.LocalAddr(), c.RemoteAddr(), kernelTimestamp, userReadNS, delay)
