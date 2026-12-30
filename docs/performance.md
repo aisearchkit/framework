@@ -3717,3 +3717,39 @@ both Standard and Reactor using the documented collector, or (b) a new formal
 acceptance run on a materially different, controlled host. Until then, preserve
 the current architecture and report the performance gate as failed rather than
 spending further effort on unmeasured queue, poller, or TCP tuning.
+
+
+### Dedicated-host transport test kit
+
+A separate manually dispatched workflow, `.github/workflows/transport-test-kit.yml`,
+builds a standalone Linux `transportstress` executable for amd64 (default) or
+arm64 and uploads a small test-kit archive. It does not run benchmarks on a
+GitHub-hosted runner and does not modify the performance-history branch.
+
+The archive contains two shell environment configurations and
+`scripts/run-transport-scenario.sh`:
+
+- `configs/small-request.env`: 400,000 small requests at concurrency 64.
+- `configs/upload-64k.env`: 100 rounds of 64 concurrent buffered 64 KiB uploads.
+
+Both profiles test 512, 1,024, and 4,096 retained idle connections, with three
+paired Standard/Reactor runs per count and alternating backend order. They use
+a 12/4 server/client GOMAXPROCS split on a dedicated 16-core host, four Reactor
+workers, owner-local worker-poller mode, no TLS, and runtime handoff disabled.
+These settings are explicit in the config files and can be copied and changed
+for a different host. The runner records host metadata, raw JSON and logs, plus
+median Markdown/JSON comparisons. It does not label results as a pass/fail
+acceptance decision.
+
+On the target host, extract the workflow artifact, raise the open-file limit
+(e.g. `ulimit -n 65535`), and run:
+
+```sh
+./scripts/run-transport-scenario.sh configs/small-request.env
+./scripts/run-transport-scenario.sh configs/upload-64k.env
+```
+
+Run on an otherwise idle Linux host and compare Standard/Reactor within the same
+run session. Results from this dedicated 16-core profile are not directly
+comparable to the earlier GitHub-hosted acceptance matrix, which used a
+different CPU allocation.
