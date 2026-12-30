@@ -15,13 +15,18 @@ if len(sys.argv) != 3:
 go_path, perf_path = sys.argv[1:]
 wake_transitions = []
 run_transitions = []
+wake_by_gid = defaultdict(list)
 state_re = re.compile(r"M=(-?\d+) P=(-?\d+) G=-?\d+ StateTransition Time=(\d+) GoID=(\d+) (Waiting->Runnable|Runnable->Running)")
 for line in open(go_path, encoding="utf-8", errors="replace"):
     m = state_re.search(line)
     if m:
         m_id, p_id, ts, gid, transition = m.groups()
         item = (int(ts), int(m_id), int(p_id), int(gid))
-        (wake_transitions if transition == "Waiting->Runnable" else run_transitions).append(item)
+        if transition == "Waiting->Runnable":
+            wake_transitions.append(item)
+            wake_by_gid[int(gid)].append(item)
+        else:
+            run_transitions.append(item)
 
 # perf script default prefix: comm pid/tid [cpu] seconds: event: trace fields
 prefix_re = re.compile(r"^\s*(.*?)\s+(\d+)(?:/(\d+))?\s+\[(\d+)\]\s+([0-9]+(?:\.[0-9]+)?):\s+([^:]+(?::[^:]+)?):\s*(.*)$")
@@ -48,6 +53,7 @@ for line in open(perf_path, encoding="utf-8", errors="replace"):
 
 for events in by_tid.values():
     events.sort()
+wake_times_by_gid = {gid: [event[0] for event in events] for gid, events in wake_by_gid.items()}
 
 
 def dispatch_for_running_thread(tid, ts):
@@ -118,6 +124,9 @@ preempt_wait = []
 run_mapped = []
 run_dispatch_wait = []
 run_already = 0
+run_pairs = 0
+run_same_m = 0
+run_different_m = 0
 for ts, m_id, p_id, gid in wake_transitions:
     tid = m_id  # Go 1.27.5 Linux trace ThreadID is m.procid, i.e. gettid().
     if tid <= 0 or tid not in by_tid:
@@ -137,10 +146,17 @@ for ts, m_id, p_id, gid in run_transitions:
         continue
     run_mapped.append((ts, m_id, p_id, tid))
     # The corresponding G became runnable at its preceding Waiting->Runnable.
-    starts = [w[0] for w in wake_transitions if w[3] == gid and w[0] <= ts]
-    if not starts:
+    starts = wake_by_gid.get(gid, [])
+    start_idx = bisect.bisect_right(wake_times_by_gid.get(gid, []), ts) - 1
+    if start_idx < 0:
         continue
-    kind, wait_ns, _ = pending_dispatch(tid, starts[-1], ts)
+    wake_ts, wake_m, wake_p, _ = starts[start_idx]
+    run_pairs += 1
+    if wake_m == m_id:
+        run_same_m += 1
+    else:
+        run_different_m += 1
+    kind, wait_ns, _ = pending_dispatch(tid, wake_ts, ts)
     if kind == "already-running":
         run_already += 1
     elif kind in ("wakeup-to-switch", "preempted-to-switch", "blocked-to-switch") and wait_ns is not None:
@@ -152,6 +168,9 @@ stats("Netpoll M sched_wakeup -> sched_switch-in", wakeup_wait)
 stats("Netpoll M preempted -> sched_switch-in", preempt_wait)
 stats("Netpoll M switch-in -> Waiting->Runnable", netpoll_after_switch)
 stats("Runnable G runner M off-CPU dispatch wait", run_dispatch_wait)
+print(f"Runnable G wake-to-run M correlation: same M={run_same_m}, different M={run_different_m}, matched={run_pairs}")
+no_p = sum(1 for _, _, p_id, _ in wake_transitions if p_id < 0)
+print(f"Waiting->Runnable transitions without P (P=-1)={no_p}/{len(wake_transitions)} ({100*no_p/max(1,len(wake_transitions)):.1f}%)")
 print(f"Runnable G runner M already on-CPU at G wake={run_already}")
 print("M/TID mapping: direct; Go 1.27.5 Linux runtime trace writes m.procid (gettid) as ThreadID.")
 print("Only M IDs with sched trace events are included; inspect coverage before interpreting percentiles.")

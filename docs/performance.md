@@ -3663,3 +3663,57 @@ build. A privileged host capture is still required to validate the real
 `sched_wakeup`/`sched_switch` output format and measure the four intervals.
 No server Reactor architecture, TCP policy, or production scheduling setting
 was changed. Formal performance acceptance remains not passed.
+
+
+### Transport performance research closeout (2026-12-30)
+
+The current investigation is closed as an evidence-gathering and architecture
+decision cycle. It is **not** a performance acceptance sign-off. The production
+Reactor path was not changed during the final TCP timestamp, client Runtime
+Netpoll, M/P, or Linux scheduler-correlation work. No third-party Reactor
+dependency was introduced.
+
+The latest complete formal matrix remains the one measured after the cooperative
+owner-turn fairness change (`7f9e285`). It used 512, 1,024, and 4,096 idle
+connections, three runs per backend, 400,000 small requests, concurrency 64,
+and 100 buffered 64 KiB uploads. Request errors were zero and the Reactor
+retained substantially lower idle memory and goroutine counts than Standard.
+Throughput floors passed, but the full matrix did not:
+
+- 512 idle: small-request p99 was 1.051x Standard, narrowly above the 1.05x
+  ceiling.
+- 1,024 idle: buffered-upload p95 was 1.070x Standard, above the 1.05x
+  ceiling.
+- 4,096 idle: small-request p95/p99 were 1.123x/1.114x Standard, above the
+  1.05x ceiling.
+
+Therefore the result is **not accepted**, even though 64 KiB upload throughput
+and the memory profile are favorable. No single favorable workload or metric
+can override the failed tail-latency gates. The cooperative owner-turn limits
+remain a deliberate fairness trade-off, not a proven global optimum.
+
+The latency attribution work rules out several tempting but unsupported server
+changes. On loopback, server TX-to-client-kernel-RX p95 was only 1.76–2.25 us,
+while client kernel-RX-to-Go-Read-return p95 was 2.81–2.98 ms in untraced runs.
+Runtime tracing localized much of that interval to the handoff that makes the
+client read-loop G Runnable and its subsequent Runnable-to-Running wait. These
+components were also present with the Standard server, and trace overhead
+materially perturbed the tail. The evidence does not justify changing server
+TCP settings, poller count, write batching, or introducing a new scheduling
+mechanism.
+
+The Linux `sched_wakeup`/`sched_switch` collector is implemented and now has
+synthetic regression tests for wake-to-dispatch, preemption, runtime netpoll
+execution after M dispatch, P=-1 handoff, and wake-M versus run-M correlation.
+However, this Box cannot record kernel scheduler tracepoints (`perf` is absent
+and the host denies perf/tracefs access). Consequently there are no real kernel
+scheduler measurements, and the collector's final host-level attribution is
+not claimed as validated. A short privileged Linux capture is the only remaining
+external evidence task; it is not a reason to continue speculative Reactor
+code changes here.
+
+Future work should resume only with either (a) a privileged host capture from
+both Standard and Reactor using the documented collector, or (b) a new formal
+acceptance run on a materially different, controlled host. Until then, preserve
+the current architecture and report the performance gate as failed rather than
+spending further effort on unmeasured queue, poller, or TCP tuning.
