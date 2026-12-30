@@ -105,7 +105,7 @@ jobs:
             echo "built_at=$(date -u +%FT%TZ)"
           } > dist/transport-test-kit/BUILD-INFO.txt
           tar -C dist -czf "dist/transport-test-kit-linux-${TARGET_ARCH}.tar.gz" transport-test-kit
-          sha256sum "dist/transport-test-kit-linux-${TARGET_ARCH}.tar.gz" > "dist/transport-test-kit-linux-${TARGET_ARCH}.tar.gz.sha256"
+          (cd dist && sha256sum "transport-test-kit-linux-${TARGET_ARCH}.tar.gz" > "transport-test-kit-linux-${TARGET_ARCH}.tar.gz.sha256")
       - name: Upload downloadable test kit
         uses: actions/upload-artifact@v7
         with:
