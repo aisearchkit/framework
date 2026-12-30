@@ -3721,9 +3721,10 @@ spending further effort on unmeasured queue, poller, or TCP tuning.
 
 ### Dedicated-host transport test kit
 
-A separate manually dispatched workflow, `.github/workflows/transport-test-kit.yml`,
-builds a standalone Linux `transportstress` executable for amd64 (default) or
-arm64 and uploads a small test-kit archive. It does not run benchmarks on a
+A separate workflow, `.github/workflows/transport-test-kit.yml`, builds a
+standalone Linux `transportstress` executable and uploads a small test-kit
+archive on pushes to `experiment/**`. It can also be manually dispatched from
+the default branch to select amd64 (default) or arm64. It does not run benchmarks on a
 GitHub-hosted runner and does not modify the performance-history branch.
 
 The archive contains two shell environment configurations and

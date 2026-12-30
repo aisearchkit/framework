@@ -1,6 +1,9 @@
 name: transport-test-kit
 
 on:
+  push:
+    branches:
+      - 'experiment/**'
   workflow_dispatch:
     inputs:
       architecture:
@@ -17,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Linux ${{ inputs.architecture }} test kit
+    name: Build Linux ${{ inputs.architecture || 'amd64' }} test kit
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -32,7 +35,7 @@ jobs:
           cache: true
       - name: Build standalone transport stress binary
         env:
-          GOARCH: ${{ inputs.architecture }}
+          GOARCH: ${{ inputs.architecture || 'amd64' }}
           GOOS: linux
           CGO_ENABLED: '0'
         run: |
@@ -44,7 +47,7 @@ jobs:
           dist/transport-test-kit/transportstress -h >/dev/null 2>&1 || test "$?" -eq 0
       - name: Assemble test kit
         env:
-          TARGET_ARCH: ${{ inputs.architecture }}
+          TARGET_ARCH: ${{ inputs.architecture || 'amd64' }}
         run: |
           cp scripts/run-transport-scenario.sh dist/transport-test-kit/scripts/
           cp configs/transport-test/*.env dist/transport-test-kit/configs/
@@ -106,9 +109,9 @@ jobs:
       - name: Upload downloadable test kit
         uses: actions/upload-artifact@v7
         with:
-          name: transport-test-kit-linux-${{ inputs.architecture }}
+          name: transport-test-kit-linux-${{ inputs.architecture || 'amd64' }}
           path: |
-            dist/transport-test-kit-linux-${{ inputs.architecture }}.tar.gz
-            dist/transport-test-kit-linux-${{ inputs.architecture }}.tar.gz.sha256
+            dist/transport-test-kit-linux-${{ inputs.architecture || 'amd64' }}.tar.gz
+            dist/transport-test-kit-linux-${{ inputs.architecture || 'amd64' }}.tar.gz.sha256
           if-no-files-found: error
           retention-days: 30
