@@ -1006,6 +1006,12 @@ func (l *Loop) promotePending() {
 	if l.closed.Load() {
 		return
 	}
+	// Fast path: skip the mutex if there are no pending connections.
+	// pendingCount is decremented inside the lock, so a non-zero value here
+	// guarantees there is work to promote even without the mutex.
+	if l.pendingCount.Load() == 0 {
+		return
+	}
 	l.pendingMu.Lock()
 	defer l.pendingMu.Unlock()
 	if l.closed.Load() || l.pendingCount.Load() == 0 {
