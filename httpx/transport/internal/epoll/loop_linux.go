@@ -1208,7 +1208,7 @@ func (c *Conn) ReadAvailable(dst []byte) int {
 // SetContext associates protocol state with this connection. It is set during
 // the first worker callback and thereafter owned by the serialized handler.
 func (c *Conn) SetContext(v any) { c.userData.Store(v) }
-func (c *Conn) Context() any    { return c.userData.Load() }
+func (c *Conn) Context() any     { return c.userData.Load() }
 func (c *Conn) SetCloseCallback(fn func()) {
 	c.mu.Lock()
 	if c.closed.Load() {
