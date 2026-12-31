@@ -525,6 +525,7 @@ func TestWorkerQueueDispatchAndPromoteOverflowFIFO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	loop.maxOverflow = 0
 	defer func() {
 		_ = unix.Close(loop.epfd)
 		_ = unix.Close(loop.wakefd)
@@ -568,6 +569,156 @@ func TestWorkerQueueDispatchAndPromoteOverflowFIFO(t *testing.T) {
 	}
 	if got := <-loop.workerQueue; got != second {
 		t.Fatalf("second promoted task = %p, want %p", got, second)
+	}
+}
+
+func TestOverflowAdmissionBoundPromotesPendingAndShutdown(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_QUEUE_DEPTH", "1")
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.shutdown()
+	if loop.workerOwnedIO || loop.workerPollerMode {
+		t.Skip("test targets dispatcher-owned mode only")
+	}
+	loop.statsEnabled = true
+	loop.maxOverflow = 2
+
+	var processed atomic.Int64
+	var active atomic.Int64
+	var maxActive atomic.Int64
+	block := make(chan struct{})
+	started := make(chan struct{}, 16)
+	blockingHandler := func(*Conn) error {
+		cur := active.Add(1)
+		for prev := maxActive.Load(); cur > prev; prev = maxActive.Load() {
+			if maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		processed.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-block
+		active.Add(-1)
+		return nil
+	}
+	loop.lifecycleMu.Lock()
+	loop.handler = blockingHandler
+	loop.lifecycleMu.Unlock()
+
+	// Keep the fixed pool queue saturated so schedule must use overflow/pending.
+	loop.workerQueue <- &Conn{loop: loop}
+
+	const total = 5
+	for range total {
+		loop.schedule(&Conn{loop: loop})
+	}
+
+	for range int(loop.maxOverflow) {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("overflow handler did not start")
+		}
+	}
+	if got := loop.overflowActive.Load(); got != loop.maxOverflow {
+		t.Fatalf("overflowActive = %d, want %d", got, loop.maxOverflow)
+	}
+	if got := maxActive.Load(); got > loop.maxOverflow {
+		t.Fatalf("max active overflow goroutines = %d, want <= %d", got, loop.maxOverflow)
+	}
+	if got := loop.pendingCount.Load(); got != int64(total)-loop.maxOverflow {
+		t.Fatalf("pending count = %d, want %d", got, int64(total)-loop.maxOverflow)
+	}
+	if got := loop.tasksScheduled.Load(); got != uint64(total) {
+		t.Fatalf("tasksScheduled = %d, want %d", got, total)
+	}
+
+	close(block)
+	deadline := time.Now().Add(2 * time.Second)
+	for loop.overflowActive.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := loop.overflowActive.Load(); got != 0 {
+		t.Fatalf("overflow goroutines still active after release: %d", got)
+	}
+
+	// Free one queue slot and process all retained pending work.
+	select {
+	case <-loop.workerQueue:
+	case <-time.After(2 * time.Second):
+		t.Fatal("failed to drain saturated worker queue")
+	}
+	quickHandler := func(*Conn) error {
+		processed.Add(1)
+		return nil
+	}
+	loop.lifecycleMu.Lock()
+	loop.handler = quickHandler
+	loop.lifecycleMu.Unlock()
+	for range total - int(loop.maxOverflow) {
+		loop.promotePending()
+		var c *Conn
+		select {
+		case c = <-loop.workerQueue:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pending task was not promoted")
+		}
+		loop.processOverflowConn(c, quickHandler)
+	}
+	if got := loop.pendingCount.Load(); got != 0 {
+		t.Fatalf("pending count after draining = %d, want 0", got)
+	}
+	if got := processed.Load(); got != int64(total) {
+		t.Fatalf("processed tasks = %d, want %d", got, total)
+	}
+
+	// Exercise shutdown while an overflow goroutine is active.
+	blockShutdown := make(chan struct{})
+	shutdownStarted := make(chan struct{}, 1)
+	shutdownHandler := func(*Conn) error {
+		select {
+		case shutdownStarted <- struct{}{}:
+		default:
+		}
+		<-blockShutdown
+		return nil
+	}
+	loop.lifecycleMu.Lock()
+	loop.handler = shutdownHandler
+	loop.lifecycleMu.Unlock()
+	loop.workerQueue <- &Conn{loop: loop}
+	overflowConn := &Conn{loop: loop}
+	loop.schedule(overflowConn)
+	select {
+	case <-shutdownStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown overflow handler did not start")
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		loop.shutdown()
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not complete")
+	}
+	close(blockShutdown)
+	waitDone := make(chan struct{})
+	go func() {
+		loop.workersWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("overflow goroutines did not exit after shutdown")
 	}
 }
 

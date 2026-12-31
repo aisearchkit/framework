@@ -1988,29 +1988,26 @@ the EAGAIN→EPOLLOUT arming path. The full acceptance gate (transport stress
 matrix, separate-process profile, and benchstat comparison against Standard)
 must be re-run on the CI Linux runner to establish a new performance baseline.
 
-### Worker pool bottleneck analysis and default count increase (perf/reactor-direct-write-and-micro-opts)
+### Worker pool bottleneck analysis and bounded overflow goroutines (perf/reactor-direct-write-and-micro-opts)
 
-The write-path optimisation reduced per-request latency but did not close the
-throughput gap because the root cause was structural, not per-request: the
-default worker count of `GOMAXPROCS` (2 workers on the CI runner) was far
-below the benchmark CONCURRENCY=64 setting. With 2 workers and 64 concurrent
-clients, 62 of the 64 requests were always waiting in the pending queue; the
-effective request parallelism was limited to 2 regardless of GOMAXPROCS.
+The direct-write optimisation reduced per-request overhead, but the CI runner
+(`GOMAXPROCS=2`, benchmark concurrency 64) still exposed a fixed-pool
+serialization bottleneck: once the two fixed workers were busy, additional
+ready connections waited in the pending list.
 
-Workers that are not actively handling a request park on a channel receive and
-hold no processor. The scheduler multiplexes them exactly as it does
-goroutine-per-connection workers in the Standard transport. The only
-difference is that Reactor workers are reused across connections instead of
-being one-to-one with connections, so idle connections do not retain
-goroutines.
+The implementation keeps `defaultReactorWorkers = min(GOMAXPROCS, 64)` and
+adds bounded temporary overflow goroutines in the dispatcher-owned path.
+When backlog reaches the fixed worker width, `schedule` prefers spawning a
+one-turn overflow goroutine up to `maxOverflow = min(workers*32, 256)` instead
+of queueing deeper behind buffered worker tasks; beyond that bound, work
+remains in the pending FIFO and is promoted as capacity returns. Overflow
+goroutines are not retained by idle keep-alive connections.
 
-**Change**: `defaultReactorWorkers` now returns `min(procs*32, 256)` instead
-of `procs`. For GOMAXPROCS=2 this is 64 workers—matching the benchmark
-CONCURRENCY—which eliminates the queue serialisation for the typical workload.
-Idle connections still benefit from Reactor's goroutine-saving property: even
-with 4096 idle connections Reactor holds only ~65 goroutines while Standard
-holds ~4097.
+This design preserves the small fixed worker pool for steady-state scheduling
+while allowing burst concurrency without immediately serializing through a
+two-worker queue. Linux tests now cover direct-write behavior, EPOLLOUT arming,
+pending-queue handoff correctness, and overflow admission/shutdown invariants.
 
-The acceptance gate requires Reactor throughput ≥ 97% of Standard at 512,
-1024, and 4096 idle connections with CONCURRENCY=64. This change is intended
-to meet that gate; CI validation results will update this section.
+The transport acceptance gate remains the source of truth
+(throughput/latency/upload thresholds against Standard at 512/1024/4096 idle
+connections). No performance claim is final until that gate passes on CI.
