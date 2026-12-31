@@ -566,6 +566,14 @@ func (l *Loop) readReady(c *Conn) error {
 			if c.readWaiters.Load() > 0 {
 				c.cond.Broadcast()
 			}
+			// Dispatcher-owned mode uses level-triggered EPOLLIN, so a short read
+			// indicates currently available bytes were drained. Return without an
+			// extra EAGAIN probe syscall; unread bytes, if any, trigger another
+			// readiness event.
+			if n < len(free) {
+				c.mu.Unlock()
+				return nil
+			}
 		}
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
@@ -789,33 +797,6 @@ func (l *Loop) schedule(c *Conn) {
 			}
 		}
 		return
-	}
-	backlogged := !l.workerOwnedIO && len(l.workerQueue) >= l.workers
-	// When the fixed pool is already backlogged, prefer a bounded temporary
-	// overflow goroutine to queueing behind depth-buffered work. This reduces
-	// queue residence time in dispatcher-owned mode on high concurrency.
-	if backlogged && l.maxOverflow > 0 {
-		if next := l.overflowActive.Add(1); next <= l.maxOverflow && !l.closed.Load() {
-			l.lifecycleMu.RLock()
-			handler := l.handler
-			l.lifecycleMu.RUnlock()
-			if handler == nil {
-				l.overflowActive.Add(-1)
-			} else {
-				l.workersWG.Add(1)
-				go func() {
-					defer l.workersWG.Done()
-					defer l.overflowActive.Add(-1)
-					l.processOverflowConn(c, handler)
-				}()
-				if traceCtx != nil {
-					trace.Log(traceCtx, "epoll.queue", "overflow-goroutine")
-				}
-				return
-			}
-		} else {
-			l.overflowActive.Add(-1)
-		}
 	}
 	if l.pendingCount.Load() == 0 {
 		select {

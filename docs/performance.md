@@ -1997,11 +1997,10 @@ ready connections waited in the pending list.
 
 The implementation keeps `defaultReactorWorkers = min(GOMAXPROCS, 64)` and
 adds bounded temporary overflow goroutines in the dispatcher-owned path.
-When backlog reaches the fixed worker width, `schedule` prefers spawning a
-one-turn overflow goroutine up to `maxOverflow = min(workers*32, 256)` instead
-of queueing deeper behind buffered worker tasks; beyond that bound, work
-remains in the pending FIFO and is promoted as capacity returns. Overflow
-goroutines are not retained by idle keep-alive connections.
+When the fixed queue is full, `schedule` spawns a one-turn overflow goroutine
+up to `maxOverflow = min(workers*32, 256)`; beyond that bound, work remains in
+the pending FIFO and is promoted as capacity returns. Overflow goroutines are
+not retained by idle keep-alive connections.
 
 This design preserves the small fixed worker pool for steady-state scheduling
 while allowing burst concurrency without immediately serializing through a
