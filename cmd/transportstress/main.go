@@ -184,8 +184,12 @@ func run(cfg config) (report, error) {
 		if out.EpollWorkers > 64 {
 			out.EpollWorkers = 64
 		}
-		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
-		out.EpollWorkerPoller = os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+		workerPollerConfigured := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER")
+		out.EpollWorkerPoller = workerPollerConfigured != "0"
+		if workerPollerConfigured != "" {
+			out.EpollWorkerPoller = workerPollerConfigured == "1"
+		}
+		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || out.EpollWorkerPoller
 		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 				out.EpollWorkers = value

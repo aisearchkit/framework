@@ -250,7 +250,10 @@ func New(workers int) (*Loop, error) {
 		maxOverflow = 256
 	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
-	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+	workerPollerMode := true
+	if configured := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER"); configured != "" {
+		workerPollerMode = configured == "1"
+	}
 	return &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, maxOverflow: maxOverflow,
