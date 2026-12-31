@@ -300,7 +300,6 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 		ctx := state.reqCtx
 		ctx.Request.Reset()
 		ctx.Response.Reset()
-		ctx.Init2(conn, server.Logger, server.ReduceMemoryUsage)
 		state.input.Reset(state.pending[:headerBytes])
 		headerReader := acquireNativeReader(&state.input)
 		headerRegion := startTraceRegion("reactor.request.header-read-parse")
