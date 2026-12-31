@@ -1995,7 +1995,7 @@ The direct-write optimisation reduced per-request overhead, but the CI runner
 serialization bottleneck: once the two fixed workers were busy, additional
 ready connections waited in the pending list.
 
-The implementation keeps `defaultReactorWorkers = min(GOMAXPROCS, 64)` and
+The implementation sets `defaultReactorWorkers = min(GOMAXPROCS*8, 64)` and
 adds bounded temporary overflow goroutines in the dispatcher-owned path.
 When the fixed queue is full, `schedule` spawns a one-turn overflow goroutine
 up to `maxOverflow = min(workers*32, 256)`; beyond that bound, work remains in
