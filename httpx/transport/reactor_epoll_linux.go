@@ -65,7 +65,9 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	r.mu.Unlock()
 	err = loop.ServeWithHandlers(listener, func(c *epoll.Conn) error {
 		return r.serveEpollAccept(server, epollReactorConn{Conn: c})
-	}, nil, func(c *epoll.Conn) error {
+	}, func(c *epoll.Conn) bool {
+		return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
+	}, func(c *epoll.Conn) error {
 		requestErr := r.serveEpollRequest(server, maxBody, epollReactorConn{Conn: c})
 		if errors.Is(requestErr, errReactorWouldBlock) {
 			return epoll.ErrWouldBlock
