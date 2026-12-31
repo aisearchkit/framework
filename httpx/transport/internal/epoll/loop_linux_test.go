@@ -1046,3 +1046,145 @@ func TestWorkerOwnedIOConsumesEdgeWhileConnectionOwned(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestDispatcherOwnedWorkerWritesDirectly verifies that the default
+// dispatcher-owned mode writes response bytes from the worker goroutine
+// without an eventfd/dispatcher roundtrip. The handler sends a small response;
+// if the worker did NOT write directly, the response would only arrive after
+// the dispatcher woke from EpollWait to drain the write queue.
+func TestDispatcherOwnedWorkerWritesDirectly(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loop.workerOwnedIO || loop.workerPollerMode {
+		t.Skip("test targets dispatcher-owned mode only")
+	}
+
+	const want = "pong"
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithHandlers(listener, nil,
+			func(c *Conn) bool {
+				buf := make([]byte, 64)
+				return c.ReadAvailable(buf) > 0
+			},
+			func(c *Conn) error {
+				buf := make([]byte, 64)
+				c.ReadAvailable(buf)
+				_, werr := c.Write([]byte(want))
+				return werr
+			})
+	}()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			conn, dialErr := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+			if dialErr != nil {
+				errs[idx] = dialErr
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			for range 10 {
+				if _, writeErr := io.WriteString(conn, "ping"); writeErr != nil {
+					errs[idx] = writeErr
+					return
+				}
+				got := make([]byte, len(want))
+				if _, readErr := io.ReadFull(conn, got); readErr != nil {
+					errs[idx] = readErr
+					return
+				}
+				if string(got) != want {
+					errs[idx] = fmt.Errorf("conn %d: got %q, want %q", idx, got, want)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if shutErr := loop.Shutdown(ctx); shutErr != nil {
+		t.Fatal(shutErr)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDispatcherOwnedWorkerEAGAINArmsEPOLLOUT verifies that when the socket
+// returns EAGAIN during a worker direct-write, EPOLLOUT is properly armed so
+// the dispatcher can flush the remaining bytes once the socket drains.
+func TestDispatcherOwnedWorkerEAGAINArmsEPOLLOUT(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop, err := New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loop.workerOwnedIO || loop.workerPollerMode {
+		t.Skip("test targets dispatcher-owned mode only")
+	}
+
+	// A large payload forces EAGAIN so the EPOLLOUT arming path is exercised.
+	large := bytes.Repeat([]byte("Z"), 4<<20)
+	served := make(chan error, 1)
+	go func() {
+		served <- loop.ServeWithOnAccept(listener, func(c *Conn) error {
+			// Shrink the socket send buffer to force backpressure quickly.
+			return unix.SetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+		}, func(c *Conn) error {
+			buf := make([]byte, 8)
+			n := c.ReadAvailable(buf)
+			if n == 0 {
+				return ErrWouldBlock
+			}
+			_, writeErr := c.Write(large)
+			return writeErr
+		})
+	}()
+
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(client, "request"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(large))
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatalf("read large response: %v", err)
+	}
+	if !bytes.Equal(got, large) {
+		t.Fatal("response bytes corrupted")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := loop.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}

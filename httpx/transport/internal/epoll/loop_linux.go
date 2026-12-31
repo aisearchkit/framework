@@ -877,14 +877,43 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 		trace.Log(traceCtx, "epoll.queue", "worker-started")
 	}
 	if !c.closed.Load() {
+		// Mark the worker active so Write() can attempt direct socket writes
+		// instead of routing through the eventfd/dispatcher write-queue path.
+		// This eliminates two eventfd syscalls and one dispatcher wakeup per
+		// request on the common path where the socket accepts the full response.
+		c.workerActive.Store(true)
 		handlerRegion := startTraceRegion("epoll.worker-handler")
 		err := l.handler(c)
 		endTraceRegion(handlerRegion)
 		if traceCtx != nil {
 			trace.Log(traceCtx, "epoll.queue", "worker-finished")
 		}
+		// Flush any response bytes that Write() deferred (e.g. because
+		// writeBuf was non-empty) before releasing the active-worker claim.
+		// In the EAGAIN case, writeReady arms EPOLLOUT so the dispatcher
+		// handles the remaining bytes when the socket drains.
+		if !c.closed.Load() && c.writePending.Load() {
+			if writeErr := c.writeReady(); writeErr != nil {
+				c.workerActive.Store(false)
+				_ = c.Close()
+				if err == nil {
+					err = writeErr
+				}
+			}
+		}
+		c.workerActive.Store(false)
 		if err != nil && !errors.Is(err, ErrWouldBlock) {
 			_ = c.Close()
+		}
+		// If EAGAIN left pending bytes without EPOLLOUT armed (should not
+		// happen with the fixed writeReady), queue write for the dispatcher.
+		if !c.closed.Load() {
+			c.mu.Lock()
+			needsDispatch := c.writeBytes > 0 && !c.writeArmed
+			c.mu.Unlock()
+			if needsDispatch {
+				c.loop.queueWrite(c)
+			}
 		}
 	}
 	c.scheduled.Store(false)
@@ -1206,10 +1235,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if total > maxQueuedWriteBytes-c.writeBytes {
 		return 0, errors.New("epoll: output queue limit exceeded")
 	}
-	// In worker-owned mode the current worker is the sole socket-I/O owner.
-	// Try the response directly before allocating/copying it into the async
-	// queue. Only the unsent suffix is queued when the socket applies backpressure.
-	if c.loop.workerOwnedIO && c.workerActive.Load() && c.writeBytes == 0 &&
+	// When a worker is active (either worker-owned-IO or dispatcher-owned with
+	// direct-write enabled), try the socket write immediately before copying
+	// into the async queue. This eliminates the eventfd/dispatcher roundtrip
+	// on the common path where the socket accepts the full response at once.
+	if c.workerActive.Load() && c.writeBytes == 0 &&
 		len(c.writeBuf) == 0 && len(c.writeInFlight) == 0 {
 		for {
 			writeRegion := startTraceRegion("epoll.output.direct-write")
@@ -1272,9 +1302,10 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeBytes += total
 	c.armWriteTimerLocked()
-	// Worker-owned I/O drains this queue before releasing the connection.
-	// The legacy mode uses the coalesced dispatcher wakeup path.
-	if !c.loop.workerOwnedIO || !c.workerActive.Load() {
+	// Worker-owned I/O and dispatcher-owned workers both drain this queue
+	// directly via writeReady() before releasing the connection. The legacy
+	// dispatcher wakeup path is only used when no worker holds the write lock.
+	if !c.workerActive.Load() {
 		c.loop.queueWrite(c)
 	}
 	return total, nil
@@ -1392,12 +1423,10 @@ func (c *Conn) writeReady() error {
 						c.writeTimer = nil
 					}
 					if c.writeArmed {
-						if c.loop.workerOwnedIO || !c.workerActive.Load() {
-							if err := c.modifyEventsLocked(false); err != nil {
-								endTraceRegion(lockHold)
-								c.mu.Unlock()
-								return err
-							}
+						if err := c.modifyEventsLocked(false); err != nil {
+							endTraceRegion(lockHold)
+							c.mu.Unlock()
+							return err
 						}
 						c.writeArmed = false
 					}
@@ -1467,12 +1496,13 @@ func (c *Conn) writeReady() error {
 					trace.Log(traceCtx, "epoll.output", "write-eagain")
 				}
 				if !c.writeArmed {
-					if c.loop.workerOwnedIO || !c.workerActive.Load() {
-						if armErr := c.modifyEventsLocked(true); armErr != nil {
-							endTraceRegion(lockHold)
-							c.mu.Unlock()
-							return armErr
-						}
+					// Always arm EPOLLOUT on backpressure so the dispatcher can
+					// retry via the EPOLLOUT event regardless of which goroutine
+					// (dispatcher or worker) encountered the socket backpressure.
+					if armErr := c.modifyEventsLocked(true); armErr != nil {
+						endTraceRegion(lockHold)
+						c.mu.Unlock()
+						return armErr
 					}
 					c.writeArmed = true
 				}
@@ -1507,12 +1537,10 @@ func (c *Conn) writeReady() error {
 				c.writeTimer = nil
 			}
 			if c.writeArmed {
-				if c.loop.workerOwnedIO || !c.workerActive.Load() {
-					if err := c.modifyEventsLocked(false); err != nil {
-						endTraceRegion(lockHold)
-						c.mu.Unlock()
-						return err
-					}
+				if err := c.modifyEventsLocked(false); err != nil {
+					endTraceRegion(lockHold)
+					c.mu.Unlock()
+					return err
 				}
 				c.writeArmed = false
 			}

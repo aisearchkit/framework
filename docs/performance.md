@@ -1947,3 +1947,43 @@ two Workers, 500 connection-churn cycles, 5,000 requests, 64 KiB uploads).
 All 40 Standard/Reactor runs completed with zero request or upload errors.
 This validates the observed stall regression scenario; it does not claim that
 Reactor has met the Standard-relative performance gate.
+
+### Worker direct-write optimization (perf/reactor-direct-write)
+
+**Root cause identified**: In the default dispatcher-owned mode every HTTP
+response required three extra I/O-path operations beyond the socket write:
+
+1. `eventfd_write` — worker writes to the wake fd to notify the dispatcher
+   that response bytes are queued.
+2. Dispatcher wakes from `EpollWait`, reads the eventfd (`eventfd_read`).
+3. Dispatcher calls `writeReady()` on the connection — the actual
+   `write(2)` syscall.
+
+This means two extra syscalls and one goroutine context-switch per request,
+explaining the elevated `runtime.findRunnable` (18% Reactor vs 7% Standard)
+and `runtime.futex` (4.3% vs 0.75%) in the diagnostic CPU profiles.
+
+**Change**: `processWorkerConn` now sets `c.workerActive = true` before
+calling the handler. `Conn.Write()` detects this and attempts a direct
+`unix.Write` on the socket before copying bytes into the async queue. If the
+socket accepts the full response (the common case for small responses on a
+healthy socket), no eventfd wake is issued. The post-handler flush path calls
+`writeReady()` to drain any residual bytes left by partial writes. On EAGAIN,
+`writeReady` now unconditionally arms `EPOLLOUT` (the previous guard
+`workerOwnedIO || !workerActive` was incorrect for the new caller), so the
+dispatcher handles retries via its normal EPOLLOUT event path.
+
+**Expected impact**: eliminates 2 syscalls and 1 goroutine wakeup per request
+for all responses that fit in a single `write(2)` call (the common case for
+static routes and small JSON responses). For responses that encounter socket
+backpressure, the EAGAIN→EPOLLOUT path is unchanged in correctness but now
+arms EPOLLOUT from the worker goroutine rather than deferring to the
+dispatcher. This change does not affect correctness of large uploads, pipelined
+requests, idle keep-alive connections, or connection lifecycle.
+
+**Validation**: The change preserves all existing correctness tests that do
+not depend on Linux epoll (macOS tests use the fasthttp fallback). Two new
+Linux-only tests in `loop_linux_test.go` cover the direct-write path and
+the EAGAIN→EPOLLOUT arming path. The full acceptance gate (transport stress
+matrix, separate-process profile, and benchstat comparison against Standard)
+must be re-run on the CI Linux runner to establish a new performance baseline.
