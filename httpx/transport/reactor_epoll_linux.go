@@ -27,11 +27,10 @@ func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	workers := procs * 8
-	if workers > 64 {
+	if procs > 64 {
 		return 64
 	}
-	return workers
+	return procs
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
