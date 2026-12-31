@@ -199,7 +199,7 @@ type Conn struct {
 	workerShard                  int
 	scheduledAt                  atomic.Int64
 	wake                         chan struct{}
-	userData                     any
+	userData                     atomic.Value // stores any; always set once at accept, never changed
 	traceContext                 atomic.Pointer[connTraceContext]
 	onClose                      func()
 }
@@ -905,9 +905,10 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 		if err != nil && !errors.Is(err, ErrWouldBlock) {
 			_ = c.Close()
 		}
-		// If EAGAIN left pending bytes without EPOLLOUT armed (should not
-		// happen with the fixed writeReady), queue write for the dispatcher.
-		if !c.closed.Load() {
+		// Safety net: if EAGAIN left pending bytes without EPOLLOUT armed
+		// (should not happen with the fixed writeReady), queue write for the
+		// dispatcher. Use the atomic writePending as a cheap first check.
+		if !c.closed.Load() && c.writePending.Load() {
 			c.mu.Lock()
 			needsDispatch := c.writeBytes > 0 && !c.writeArmed
 			c.mu.Unlock()
@@ -918,15 +919,16 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 	}
 	c.scheduled.Store(false)
 	if !c.closed.Load() {
+		readErr, buffered := c.readStateUnderLock()
 		if l.ready != nil {
-			if c.ReadError() != nil || c.hasBufferedInput() {
+			if readErr != nil || buffered {
 				l.queueReady(c)
 			}
-		} else if c.ReadError() != nil {
+		} else if readErr != nil {
 			if !c.closePendingOutput() {
 				_ = c.Close()
 			}
-		} else if c.hasBufferedInput() {
+		} else if buffered {
 			l.schedule(c)
 		}
 	}
@@ -1122,6 +1124,16 @@ func (c *Conn) hasBufferedInput() bool {
 	return ok
 }
 
+// readStateUnderLock returns the read error and whether input is buffered
+// in one mutex acquisition, reducing lock overhead on the post-handler path.
+func (c *Conn) readStateUnderLock() (err error, buffered bool) {
+	c.mu.Lock()
+	err = c.readErr
+	buffered = c.input.size > 0
+	c.mu.Unlock()
+	return
+}
+
 // Read implements io.Reader over the connection-owned input buffer.
 func (c *Conn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -1188,8 +1200,8 @@ func (c *Conn) ReadAvailable(dst []byte) int {
 
 // SetContext associates protocol state with this connection. It is set during
 // the first worker callback and thereafter owned by the serialized handler.
-func (c *Conn) SetContext(v any) { c.mu.Lock(); c.userData = v; c.mu.Unlock() }
-func (c *Conn) Context() any     { c.mu.Lock(); v := c.userData; c.mu.Unlock(); return v }
+func (c *Conn) SetContext(v any) { c.userData.Store(v) }
+func (c *Conn) Context() any    { return c.userData.Load() }
 func (c *Conn) SetCloseCallback(fn func()) {
 	c.mu.Lock()
 	if c.closed.Load() {
