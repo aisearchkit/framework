@@ -199,10 +199,15 @@ type Conn struct {
 	workerShard                  int
 	scheduledAt                  atomic.Int64
 	wake                         chan struct{}
-	userData                     atomic.Value // stores any; always set once at accept, never changed
+	userData                     atomic.Pointer[connUserData]
 	traceContext                 atomic.Pointer[connTraceContext]
 	onClose                      func()
 }
+
+// connUserData wraps the arbitrary per-connection value so the atomic pointer
+// never stores a nil interface value (which would require an atomic.Value and
+// carry a concrete-type invariant that can panic on mixed-type or nil stores).
+type connUserData struct{ v any }
 
 // New creates a native event loop. A worker count of zero selects a modest
 // CPU-scaled default; callers may set a limit to control active handler work.
@@ -1015,12 +1020,6 @@ func (l *Loop) promotePending() {
 	if l.closed.Load() {
 		return
 	}
-	// Fast path: skip the mutex if there are no pending connections.
-	// pendingCount is decremented inside the lock, so a non-zero value here
-	// guarantees there is work to promote even without the mutex.
-	if l.pendingCount.Load() == 0 {
-		return
-	}
 	l.pendingMu.Lock()
 	defer l.pendingMu.Unlock()
 	if l.closed.Load() || l.pendingCount.Load() == 0 {
@@ -1207,8 +1206,13 @@ func (c *Conn) ReadAvailable(dst []byte) int {
 
 // SetContext associates protocol state with this connection. It is set during
 // the first worker callback and thereafter owned by the serialized handler.
-func (c *Conn) SetContext(v any) { c.userData.Store(v) }
-func (c *Conn) Context() any     { return c.userData.Load() }
+func (c *Conn) SetContext(v any) { c.userData.Store(&connUserData{v}) }
+func (c *Conn) Context() any {
+	if w := c.userData.Load(); w != nil {
+		return w.v
+	}
+	return nil
+}
 func (c *Conn) SetCloseCallback(fn func()) {
 	c.mu.Lock()
 	if c.closed.Load() {

@@ -1049,9 +1049,9 @@ func TestWorkerOwnedIOConsumesEdgeWhileConnectionOwned(t *testing.T) {
 
 // TestDispatcherOwnedWorkerWritesDirectly verifies that the default
 // dispatcher-owned mode writes response bytes from the worker goroutine
-// without an eventfd/dispatcher roundtrip. The handler sends a small response;
-// if the worker did NOT write directly, the response would only arrive after
-// the dispatcher woke from EpollWait to drain the write queue.
+// without an eventfd/dispatcher roundtrip. It asserts that directWriteCalls
+// increases, which only happens when Conn.Write() takes the direct-socket
+// path rather than appending to the async write queue.
 func TestDispatcherOwnedWorkerWritesDirectly(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1064,6 +1064,8 @@ func TestDispatcherOwnedWorkerWritesDirectly(t *testing.T) {
 	if loop.workerOwnedIO || loop.workerPollerMode {
 		t.Skip("test targets dispatcher-owned mode only")
 	}
+	// Enable stats so directWriteCalls is tracked.
+	loop.statsEnabled = true
 
 	const want = "pong"
 	served := make(chan error, 1)
@@ -1125,6 +1127,19 @@ func TestDispatcherOwnedWorkerWritesDirectly(t *testing.T) {
 	}
 	if err := <-served; err != nil {
 		t.Fatal(err)
+	}
+
+	// directWriteCalls must be non-zero: each small response should have
+	// gone through Conn.Write()'s direct unix.Write path, not the queued
+	// dispatcher path. If this counter is zero the direct-write branch was
+	// never taken and responses were routed through the old eventfd path.
+	if loop.directWriteCalls.Load() == 0 {
+		t.Error("directWriteCalls == 0: worker did not use the direct-write path")
+	}
+	// No write-queue enqueues should have occurred for these small responses:
+	// the socket should have accepted each full response immediately.
+	if q := loop.writeQueueEnqueues.Load(); q > 0 {
+		t.Logf("writeQueueEnqueues=%d (some responses hit backpressure; acceptable on a loaded system)", q)
 	}
 }
 
