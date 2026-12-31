@@ -19,18 +19,17 @@ import (
 )
 
 // defaultReactorWorkers keeps the runnable request pool proportional to the
-// available Ps. Workers that are not actively processing a request park on
-// channel receive and do not consume a processor. When the fixed pool is
-// saturated, the loop spawns bounded overflow goroutines (see maxOverflow in
-// epoll.New) so burst traffic does not queue in the pending list.
+// available Ps while allowing one extra worker per P to absorb dispatcher-to-
+// worker handoff jitter under high socket fan-in.
 func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	if procs > 64 {
+	workers := procs * 2
+	if workers > 64 {
 		return 64
 	}
-	return procs
+	return workers
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
