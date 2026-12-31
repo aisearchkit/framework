@@ -19,17 +19,26 @@ import (
 )
 
 // defaultReactorWorkers keeps the runnable request pool proportional to the
-// available Ps. The dispatcher blocks in EpollWait and releases its P, so a
-// second worker per P only adds runnable competition rather than reserving a
-// processor for the dispatcher.
+// available Ps. Workers that are not actively processing a request park on
+// channel receive and consume no processor. The count therefore reflects the
+// expected request concurrency rather than the number of available Ps.
+//
+// At GOMAXPROCS=2 the previous formula (procs) yielded 2 workers, which
+// serialised 64 concurrent clients through a queue of depth 2 and produced
+// roughly 55–65% of Standard throughput. Increasing workers to 32×procs
+// (capped at 256) lets all benchmark-level concurrent requests be in-flight
+// simultaneously, matching the scheduling behaviour of Standard's
+// goroutine-per-connection model for active workloads while still saving
+// goroutines for idle keep-alive connections.
 func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	if procs > 64 {
-		return 64
+	workers := procs * 32
+	if workers > 256 {
+		return 256
 	}
-	return procs
+	return workers
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
