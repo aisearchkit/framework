@@ -64,9 +64,7 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	r.mu.Unlock()
 	err = loop.ServeWithHandlers(listener, func(c *epoll.Conn) error {
 		return r.serveEpollAccept(server, epollReactorConn{Conn: c})
-	}, func(c *epoll.Conn) bool {
-		return r.readyEpollRequest(maxBody, epollReactorConn{Conn: c})
-	}, func(c *epoll.Conn) error {
+	}, nil, func(c *epoll.Conn) error {
 		requestErr := r.serveEpollRequest(server, maxBody, epollReactorConn{Conn: c})
 		if errors.Is(requestErr, errReactorWouldBlock) {
 			return epoll.ErrWouldBlock
@@ -219,6 +217,18 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 			state.traceTask = nil
 			state.traceCtx = nil
 		}()
+	}
+	fresh := conn.TakeBuffered()
+	if len(state.pending) == 0 {
+		state.pending = fresh
+	} else if len(fresh) > 0 {
+		appendRegion := startTraceRegion("reactor.request-buffer.append-copy")
+		state.pending = append(state.pending, fresh...)
+		endTraceRegion(appendRegion)
+		conn.RecycleBuffer(fresh)
+	}
+	if len(state.pending) == 0 {
+		return errReactorWouldBlock
 	}
 
 	for len(state.pending) > 0 {
