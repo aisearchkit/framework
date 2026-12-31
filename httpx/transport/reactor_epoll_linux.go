@@ -19,13 +19,13 @@ import (
 )
 
 // defaultReactorWorkers keeps the runnable request pool proportional to the
-// available Ps while allowing one extra worker per P to absorb dispatcher-to-
-// worker handoff jitter under high socket fan-in.
+// available Ps while allowing additional workers per P to absorb dispatcher-
+// to-worker handoff jitter under high socket fan-in.
 func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	workers := procs * 2
+	workers := procs * 3
 	if workers > 64 {
 		return 64
 	}
