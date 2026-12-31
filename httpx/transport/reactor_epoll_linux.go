@@ -84,6 +84,8 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 
 func (r *Reactor) serveEpollAccept(server *fasthttp.Server, conn reactorEventConn) error {
 	state := &reactorConnState{Context: context.Background(), headerEnd: -1}
+	state.reqCtx = &fasthttp.RequestCtx{}
+	state.reqCtx.Init2(conn, server.Logger, server.ReduceMemoryUsage)
 	maxConns := server.Concurrency
 	if maxConns <= 0 {
 		maxConns = fasthttp.DefaultConcurrency
