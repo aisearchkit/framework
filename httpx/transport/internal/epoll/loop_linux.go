@@ -92,6 +92,8 @@ type Loop struct {
 	pending              []*Conn
 	pendingHead          int
 	pendingCount         atomic.Int64
+	overflowActive       atomic.Int64 // goroutines spawned beyond pool for burst traffic
+	maxOverflow          int64
 	accepted             chan net.Conn
 	connsMu              sync.RWMutex
 	conns                map[int]*Conn
@@ -238,11 +240,21 @@ func New(workers int) (*Loop, error) {
 			queueDepth = parsed
 		}
 	}
+	// Overflow goroutines are spawned beyond the fixed pool when all pool
+	// workers are busy, matching the Go net-poller's one-goroutine-per-active-
+	// connection behaviour for burst traffic. The limit is workers*32 so that
+	// a GOMAXPROCS=2 / workers=2 deployment can serve up to 64 concurrent
+	// requests (the benchmark's default CONCURRENCY) without queueing.
+	maxOverflow := int64(workers) * 32
+	if maxOverflow > 256 {
+		maxOverflow = 256
+	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
 	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
 	return &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
-		queueDepth: queueDepth, workerOwnedIO: os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
+		queueDepth: queueDepth, maxOverflow: maxOverflow,
+		workerOwnedIO:    os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
 		workerPollerMode: workerPollerMode,
 		statsEnabled:     os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		accepted:         make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
@@ -790,6 +802,30 @@ func (l *Loop) schedule(c *Conn) {
 			return
 		default:
 		}
+	}
+	// Pool is busy. Spawn an overflow goroutine rather than queueing in the
+	// pending list when below the burst limit. This matches the Go net poller's
+	// one-goroutine-per-active-connection behaviour so burst traffic does not
+	// serialise through the two-worker pool, and avoids the pending-list mutex
+	// overhead. Overflow goroutines are temporary: they exit after one request
+	// turn and idle connections never hold them.
+	if !l.workerOwnedIO && l.maxOverflow > 0 {
+		if next := l.overflowActive.Add(1); next <= l.maxOverflow && !l.closed.Load() {
+			if l.statsEnabled {
+				l.tasksScheduled.Add(1)
+			}
+			l.workersWG.Add(1)
+			go func() {
+				defer l.workersWG.Done()
+				defer l.overflowActive.Add(-1)
+				l.processWorkerConn(c, nil)
+			}()
+			if traceCtx != nil {
+				trace.Log(traceCtx, "epoll.queue", "overflow-goroutine")
+			}
+			return
+		}
+		l.overflowActive.Add(-1) // undo increment; fall through to pending queue
 	}
 	l.pendingMu.Lock()
 	queued := enqueuePendingLocked(l.workerQueue, &l.pending, &l.pendingCount, c)
