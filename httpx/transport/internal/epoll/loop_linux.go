@@ -524,8 +524,12 @@ func (l *Loop) registerAccepted() {
 func (l *Loop) readReady(c *Conn) error {
 	region := startTraceRegion("epoll.socket-read")
 	defer endTraceRegion(region)
+	// Hold the lock for the entire read loop. In dispatcher-owned mode the
+	// connection is not yet scheduled to any worker, so no other goroutine
+	// accesses the input buffer concurrently. Acquiring once instead of once
+	// per syscall eliminates one lock/unlock pair per EAGAIN-terminated read.
+	c.mu.Lock()
 	for {
-		c.mu.Lock()
 		if len(c.input.data) == 0 && cap(c.spare) > 0 {
 			c.input = newByteRing(c.spare)
 			c.spare = nil
@@ -546,17 +550,18 @@ func (l *Loop) readReady(c *Conn) error {
 				c.cond.Broadcast()
 			}
 		}
-		c.mu.Unlock()
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
+			c.mu.Unlock()
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
 				return nil
 			}
 			return err
 		}
 		if n == 0 {
+			c.mu.Unlock()
 			return io.EOF
 		}
 	}
@@ -709,13 +714,15 @@ func (l *Loop) schedule(c *Conn) {
 	}
 	if !c.scheduled.CompareAndSwap(false, true) {
 		if l.workerOwnedIO {
-			l.coalescedEdges.Add(1)
+			if l.statsEnabled {
+				l.coalescedEdges.Add(1)
+			}
 			c.pendingReady.Store(true)
 		}
 		return
 	}
-	l.tasksScheduled.Add(1)
 	if l.statsEnabled {
+		l.tasksScheduled.Add(1)
 		c.scheduledAt.Store(time.Now().UnixNano())
 	}
 	traceCtx := c.currentTraceContext()
