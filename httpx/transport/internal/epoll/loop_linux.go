@@ -251,19 +251,10 @@ func New(workers int) (*Loop, error) {
 	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
 	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
-	workerOwnedIO := workerPollerMode
-	if !workerOwnedIO {
-		switch os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") {
-		case "", "1":
-			workerOwnedIO = true
-		default:
-			workerOwnedIO = false
-		}
-	}
 	return &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, maxOverflow: maxOverflow,
-		workerOwnedIO:    workerOwnedIO,
+		workerOwnedIO:    os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1" || workerPollerMode,
 		workerPollerMode: workerPollerMode,
 		statsEnabled:     os.Getenv("FRAMEWORK_EPOLL_STATS") == "1",
 		accepted:         make(chan net.Conn, workers*4), conns: make(map[int]*Conn),
