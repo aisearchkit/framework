@@ -809,23 +809,36 @@ func (l *Loop) schedule(c *Conn) {
 	// serialise through the two-worker pool, and avoids the pending-list mutex
 	// overhead. Overflow goroutines are temporary: they exit after one request
 	// turn and idle connections never hold them.
+	//
+	// handler and ready are captured through lifecycleMu here (held by the
+	// caller thread through the initial ServeWithHandlers call site), so the
+	// closure sees the fully-initialised values without a data race.
 	if !l.workerOwnedIO && l.maxOverflow > 0 {
 		if next := l.overflowActive.Add(1); next <= l.maxOverflow && !l.closed.Load() {
 			if l.statsEnabled {
 				l.tasksScheduled.Add(1)
 			}
-			l.workersWG.Add(1)
-			go func() {
-				defer l.workersWG.Done()
-				defer l.overflowActive.Add(-1)
-				l.processWorkerConn(c, nil)
-			}()
-			if traceCtx != nil {
-				trace.Log(traceCtx, "epoll.queue", "overflow-goroutine")
+			l.lifecycleMu.RLock()
+			handler := l.handler
+			l.lifecycleMu.RUnlock()
+			if handler == nil {
+				l.overflowActive.Add(-1)
+				// fall through to pending queue
+			} else {
+				l.workersWG.Add(1)
+				go func() {
+					defer l.workersWG.Done()
+					defer l.overflowActive.Add(-1)
+					l.processOverflowConn(c, handler)
+				}()
+				if traceCtx != nil {
+					trace.Log(traceCtx, "epoll.queue", "overflow-goroutine")
+				}
+				return
 			}
-			return
+		} else {
+			l.overflowActive.Add(-1) // undo increment; fall through to pending queue
 		}
-		l.overflowActive.Add(-1) // undo increment; fall through to pending queue
 	}
 	l.pendingMu.Lock()
 	queued := enqueuePendingLocked(l.workerQueue, &l.pending, &l.pendingCount, c)
@@ -969,6 +982,60 @@ func (l *Loop) processWorkerConn(c *Conn, workerTraceCtx context.Context) {
 	if !c.closed.Load() {
 		readErr, buffered := c.readStateUnderLock()
 		if l.ready != nil {
+			if readErr != nil || buffered {
+				l.queueReady(c)
+			}
+		} else if readErr != nil {
+			if !c.closePendingOutput() {
+				_ = c.Close()
+			}
+		} else if buffered {
+			l.schedule(c)
+		}
+	}
+	l.promotePending()
+}
+
+// processOverflowConn runs the dispatcher-owned request handler for a
+// connection that did not fit in the fixed worker pool. It is called from a
+// temporary goroutine spawned by schedule when the pool is saturated, with
+// the handler captured under lifecycleMu to avoid a data race with
+// ServeWithHandlers. The implementation mirrors processWorkerConn but omits
+// the stats/trace machinery that is managed by the persistent worker loop.
+func (l *Loop) processOverflowConn(c *Conn, handler Handler) {
+	if c.closed.Load() || l.closed.Load() {
+		c.scheduled.Store(false)
+		return
+	}
+	c.workerActive.Store(true)
+	err := handler(c)
+	if !c.closed.Load() && c.writePending.Load() {
+		if writeErr := c.writeReady(); writeErr != nil {
+			c.workerActive.Store(false)
+			_ = c.Close()
+			c.scheduled.Store(false)
+			return
+		}
+	}
+	c.workerActive.Store(false)
+	if err != nil && !errors.Is(err, ErrWouldBlock) {
+		_ = c.Close()
+	}
+	if !c.closed.Load() && c.writePending.Load() {
+		c.mu.Lock()
+		needsDispatch := c.writeBytes > 0 && !c.writeArmed
+		c.mu.Unlock()
+		if needsDispatch {
+			c.loop.queueWrite(c)
+		}
+	}
+	c.scheduled.Store(false)
+	if !c.closed.Load() {
+		readErr, buffered := c.readStateUnderLock()
+		l.lifecycleMu.RLock()
+		ready := l.ready
+		l.lifecycleMu.RUnlock()
+		if ready != nil {
 			if readErr != nil || buffered {
 				l.queueReady(c)
 			}
