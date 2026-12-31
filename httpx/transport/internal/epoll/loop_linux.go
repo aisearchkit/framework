@@ -1392,24 +1392,28 @@ func (c *Conn) Write(p []byte) (int, error) {
 			if errors.Is(writeErr, unix.EINTR) {
 				continue
 			}
-			if writeErr == nil && n == total {
+			wrote := n
+			if wrote < 0 {
+				wrote = 0
+			}
+			if writeErr == nil && wrote == total {
 				if traceCtx != nil {
-					trace.Logf(traceCtx, "epoll.output", "direct-bytes=%d", n)
+					trace.Logf(traceCtx, "epoll.output", "direct-bytes=%d", wrote)
 				}
 				return total, nil
 			}
 			if writeErr != nil && !errors.Is(writeErr, unix.EAGAIN) && !errors.Is(writeErr, unix.EWOULDBLOCK) {
-				return n, writeErr
+				return wrote, writeErr
 			}
 			if writeErr != nil && c.loop.statsEnabled {
 				c.loop.directWriteEAGAIN.Add(1)
 				c.loop.writeEAGAIN.Add(1)
 			}
-			if n == 0 && writeErr == nil {
+			if wrote == 0 && writeErr == nil {
 				return 0, io.ErrNoProgress
 			}
-			remaining := p[n:]
-			if n > 0 && n < total && c.loop.statsEnabled {
+			remaining := p[wrote:]
+			if wrote > 0 && wrote < total && c.loop.statsEnabled {
 				c.loop.directWriteShort.Add(1)
 				c.loop.writeShort.Add(1)
 			}
@@ -1423,7 +1427,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 			c.writePending.Store(true)
 			c.armWriteTimerLocked()
 			if traceCtx != nil {
-				trace.Logf(traceCtx, "epoll.output", "direct-partial=%d/%d", n, total)
+				trace.Logf(traceCtx, "epoll.output", "direct-partial=%d/%d", wrote, total)
 			}
 			return total, nil
 		}
