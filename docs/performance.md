@@ -2091,3 +2091,15 @@ Per-commit performance acceptance runs in `.github/workflows/transport-capacity.
 The workflow runs the isolated small-request and buffered 64 KiB upload scenarios independently at 512, 1024, and 4096 retained idle connections, with three fresh-process Standard/Reactor pairs per point. `GOMAXPROCS` is derived from the runner's cgroup-visible CPU count and the Reactor worker count follows the code's production default; the test does not pin a worker count copied from a developer workstation. Runner CPU quota, memory limit, CPU model, kernel, and Go version are retained with the raw results.
 
 The cross-hardware gate requires Reactor throughput to be at least Standard and Reactor p95/p99 latency to be no higher for every workload, connection count, and runner profile. A result passing only on the 4-vCPU runner is not an acceptance pass. The older `transport-performance` workflow remains available on schedule/manual dispatch for deeper CPU, heap, mutex, block, and scheduler-trace attribution; it no longer duplicates per-commit acceptance.
+
+#### Idle-connection workload lifecycle correction (2027-01-01)
+
+An audit of the first cross-hardware matrix found that `transportstress` measured
+idle-connection snapshots, then closed those sockets and stopped that server
+before starting the foreground request/upload workload. Those runs therefore
+did not measure foreground tail latency under the advertised 512/1,024/4,096
+idle-connection populations. The harness now retains the final population on
+the same server listener and runs the selected small-request or buffered-upload
+workload against that listener before closing the idle sockets. Results from
+runs before this correction are not valid evidence for idle-population latency
+acceptance; rerun the complete four-way hardware/workload matrix.

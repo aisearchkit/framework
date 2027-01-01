@@ -214,6 +214,7 @@ func run(cfg config) (report, error) {
 		"RSS, heap and goroutine measurements are process-wide and include this process's client workload; backend runs must be separate OS processes.",
 		"Latency and upload phases warm one reusable HTTP/1.1 connection per client worker before the timed sample; connection setup/churn is measured separately.",
 		"Idle heap metric is the post-GC heap delta from the process baseline divided by held connection count; it includes client-side socket bookkeeping.",
+		"The final idle connection population remains open on the same server listener during the foreground latency or buffered-upload measurement.",
 		"TLS listeners and StreamRequestBody workloads use Standard fallback when Reactor is selected; those results are correctness checks, not native Reactor performance comparisons.",
 		"epoll_worker_io records whether worker-owned socket I/O is enabled; epoll_worker_poller records whether each worker owns an independent epoll instance.",
 		"-trace-profile captures runtime scheduling plus named Reactor phase regions; Standard traces expose fasthttp internals without Reactor-specific regions.",
@@ -223,23 +224,32 @@ func run(cfg config) (report, error) {
 	if err != nil {
 		return out, err
 	}
+	var idleConns []net.Conn
+	idleServerStopped := false
+	defer func() {
+		closeAll(idleConns)
+		if !idleServerStopped {
+			shutdown()
+		}
+	}()
 	for _, n := range cfg.connections {
+		// The scenario runner invokes one connection count per process. When
+		// multiple counts are supplied directly, retain the final population
+		// for the workload while keeping each snapshot isolated.
+		closeAll(idleConns)
+		idleConns = nil
 		base := takeSnapshot(cfg.backend, 0)
 		conns := make([]net.Conn, 0, n)
 		readers := make([]*bufio.Reader, 0, n)
 		for i := 0; i < n; i++ {
 			c, err := net.DialTimeout("tcp", addr, 30*time.Second)
 			if err != nil {
-				closeAll(conns)
-				shutdown()
 				return out, fmt.Errorf("dial idle connection %d/%d: %w", i+1, n, err)
 			}
-			_ = c.SetDeadline(time.Now().Add(60 * time.Second))
+			_ = c.SetDeadline(time.Now().Add(10 * time.Minute))
 			rd := bufio.NewReader(c)
 			if err := request204(c, rd); err != nil {
 				_ = c.Close()
-				closeAll(conns)
-				shutdown()
 				return out, fmt.Errorf("warm idle connection %d/%d: %w", i+1, n, err)
 			}
 			conns, readers = append(conns, c), append(readers, rd)
@@ -250,8 +260,6 @@ func run(cfg config) (report, error) {
 		if cfg.heapProfile != "" && n == cfg.connections[len(cfg.connections)-1] {
 			runtime.GC()
 			if err := writeHeapProfile(cfg.heapProfile); err != nil {
-				closeAll(conns)
-				shutdown()
 				return out, fmt.Errorf("write heap profile: %w", err)
 			}
 		}
@@ -270,15 +278,15 @@ func run(cfg config) (report, error) {
 		// Reuse a deterministic sample across all sockets after the idle hold.
 		for i := range conns {
 			if err := request204(conns[i], readers[i]); err != nil {
-				closeAll(conns)
-				shutdown()
 				return out, fmt.Errorf("reuse idle connection %d: %w", i, err)
 			}
+			// Keep the socket idle and ensure its warmup deadline cannot expire
+			// while the foreground workload is running.
+			_ = conns[i].SetDeadline(time.Time{})
 		}
-		closeAll(conns)
+		idleConns = conns
 	}
-	shutdown()
-	phase("idle-connections-complete")
+	phase("idle-connections-retained-during-workload", len(idleConns))
 	out.HoldSeconds = cfg.hold.Seconds()
 
 	if cfg.churn > 0 {
@@ -312,12 +320,7 @@ func run(cfg config) (report, error) {
 
 	if !cfg.uploadOnly {
 		phase("latency-start", cfg.requests, cfg.concurrency)
-		plainAddr, plainStop, err := startServer(cfg.backend, false, false)
-		if err != nil {
-			return out, err
-		}
-		out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
-		plainStop()
+		out.Latency = runLatency(addr, false, cfg.requests, cfg.concurrency)
 		phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
 	}
 	if !cfg.latencyOnly {
@@ -327,12 +330,16 @@ func run(cfg config) (report, error) {
 			phase("streaming-upload-complete", out.Streaming.RPS, out.Streaming.Errors)
 		}
 		phase("buffered-upload-start", cfg.uploadSize, cfg.concurrency, cfg.uploadRounds)
-		out.BufferedUpload = runBufferedUpload(cfg)
+		out.BufferedUpload = runBufferedUpload(cfg, addr)
 		phase("buffered-upload-complete", out.BufferedUpload.RPS, out.BufferedUpload.Errors)
 	}
 	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 || out.BufferedUpload.Errors != 0 {
 		return out, fmt.Errorf("plain workload errors: requests=%d (%s) streaming_uploads=%d (%s) buffered_uploads=%d (%s)", out.Latency.Errors, out.Latency.ErrorSample, out.Streaming.Errors, out.Streaming.ErrorSample, out.BufferedUpload.Errors, out.BufferedUpload.ErrorSample)
 	}
+	closeAll(idleConns)
+	idleConns = nil
+	shutdown()
+	idleServerStopped = true
 	if cfg.tls {
 		phase("tls-start")
 		tlsAddr, tlsStop, err := startServer(cfg.backend, true, false)
@@ -578,12 +585,7 @@ func runLatency(addr string, useTLS bool, requests, concurrency int) latencyResu
 	return latencyResult{Requests: successCount, Attempted: sampleCount, WarmupRequests: concurrency, Duration: elapsed.Seconds(), RPS: float64(successCount) / elapsed.Seconds(), P50US: percentile(latencies[:sampleCount], .50), P95US: percentile(latencies[:sampleCount], .95), P99US: percentile(latencies[:sampleCount], .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
-func runBufferedUpload(cfg config) latencyResult {
-	addr, stop, err := startServer(cfg.backend, false, false)
-	if err != nil {
-		return latencyResult{Errors: 1}
-	}
-	defer stop()
+func runBufferedUpload(cfg config, addr string) latencyResult {
 	tr := &http.Transport{MaxIdleConns: cfg.concurrency * 2, MaxIdleConnsPerHost: cfg.concurrency * 2, MaxConnsPerHost: cfg.concurrency * 2}
 	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 	defer tr.CloseIdleConnections()
