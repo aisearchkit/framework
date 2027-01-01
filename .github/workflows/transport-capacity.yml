@@ -121,6 +121,9 @@ jobs:
             artifacts/transport-capacity-report \
             --expected-counts 512,1024,4096 \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Require every runner/scenario job to succeed
+        if: always()
+        run: test "${{ needs.benchmark.result }}" = success
       - name: Upload combined report and raw data
         if: always()
         uses: actions/upload-artifact@v7
