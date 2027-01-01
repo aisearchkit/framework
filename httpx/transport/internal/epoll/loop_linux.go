@@ -107,6 +107,7 @@ type Loop struct {
 	pendingHead          int
 	pendingCount         atomic.Int64
 	overflowActive       atomic.Int64 // goroutines spawned beyond pool for burst traffic
+	overflowStarted      atomic.Uint64
 	maxOverflow          int64
 	accepted             chan net.Conn
 	connsMu              sync.RWMutex
@@ -277,6 +278,14 @@ func New(workers int) (*Loop, error) {
 	maxOverflow := int64(workers) * 32
 	if maxOverflow > 256 {
 		maxOverflow = 256
+	}
+	// Allow controlled same-runner experiments of the saturated-pool fallback.
+	// An unset value preserves the production default; zero disables overflow
+	// goroutines and forces all work through the bounded worker queue.
+	if configured := os.Getenv("FRAMEWORK_EPOLL_MAX_OVERFLOW"); configured != "" {
+		if parsed, parseErr := strconv.ParseInt(configured, 10, 64); parseErr == nil && parsed >= 0 && parsed <= 4096 {
+			maxOverflow = parsed
+		}
 	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
 	return &Loop{
@@ -720,10 +729,10 @@ func (l *Loop) reportStats() {
 	if waits > 0 {
 		average = float64(events) / float64(waits)
 	}
-	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
+	fmt.Fprintf(os.Stderr, "epoll-stats workers=%d worker_io=%t worker_poller=%t wait_calls=%d wait_events=%d empty_waits=%d avg_batch=%.2f max_batch=%d tasks=%d coalesced_edges=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_short=%d write_eagain=%d direct_write_calls=%d direct_write_short=%d direct_write_eagain=%d epoll_ctl=%d epoll_wait_ns=%d event_batch_ns=%d schedule_ns=%d worker_queue_wait_ns=%d worker_run_ns=%d worker_turns=%d queue_direct=%d queue_overflow=%d overflow_started=%d wake_writes=%d write_queue_enqueues=%d write_queue_coalesced=%d write_queue_batches=%d write_queue_batch_conns=%d write_copy_bytes=%d write_queue_wait_ns=%d eventfd_write_calls=%d eventfd_read_calls=%d\n",
 		l.workers, l.workerOwnedIO, l.workerPollerMode, waits, events, l.emptyWaits.Load(), average, l.maxBatch.Load(), l.tasksScheduled.Load(), l.coalescedEdges.Load(),
 		l.readCalls.Load(), l.readBytes.Load(), l.writeCalls.Load(), l.writeBytes.Load(), l.writeShort.Load(), l.writeEAGAIN.Load(), l.directWriteCalls.Load(), l.directWriteShort.Load(), l.directWriteEAGAIN.Load(), l.epollCtlCalls.Load(),
-		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
+		l.epollWaitNs.Load(), l.eventBatchNs.Load(), l.scheduleNs.Load(), l.workerQueueWaitNs.Load(), l.workerRunNs.Load(), l.workerTurns.Load(), l.queueDirect.Load(), l.queueOverflow.Load(), l.overflowStarted.Load(), l.wakeWrites.Load(), l.writeQueueEnqueues.Load(), l.writeQueueCoalesced.Load(), l.writeQueueBatches.Load(), l.writeQueueBatchConns.Load(), l.writeCopyBytes.Load(), l.writeQueueWaitNs.Load(), l.eventfdWriteCalls.Load(), l.eventfdReadCalls.Load())
 	if l.workerOwnedIO && len(l.workerQueues) > 0 {
 		fmt.Fprint(os.Stderr, "epoll-worker-shards")
 		for shard := range l.workerQueues {
@@ -879,6 +888,7 @@ func (l *Loop) schedule(c *Conn) {
 				l.overflowActive.Add(-1)
 				// fall through to pending queue
 			} else {
+				l.overflowStarted.Add(1)
 				l.workersWG.Add(1)
 				go func() {
 					defer l.workersWG.Done()

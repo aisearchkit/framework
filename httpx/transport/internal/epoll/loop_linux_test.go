@@ -38,6 +38,19 @@ func TestDefaultQueueDepthScalesForConstrainedDispatcher(t *testing.T) {
 	}
 }
 
+func TestMaxOverflowCanBeConfiguredForExperiments(t *testing.T) {
+	t.Setenv("FRAMEWORK_EPOLL_MAX_OVERFLOW", "7")
+	loop, err := New(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(loop.wakefd)
+	defer unix.Close(loop.epfd)
+	if loop.maxOverflow != 7 {
+		t.Fatalf("maxOverflow = %d, want 7", loop.maxOverflow)
+	}
+}
+
 func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
