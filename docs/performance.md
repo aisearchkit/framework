@@ -1995,14 +1995,15 @@ The direct-write optimisation reduced per-request overhead, but the CI runner
 serialization bottleneck: once the two fixed workers were busy, additional
 ready connections waited in the pending list.
 
-The implementation uses `defaultReactorWorkers = min(max(GOMAXPROCS, 3), 64)`
-and adds bounded temporary overflow goroutines in the dispatcher-owned path.
-The cross-hardware follow-up sweep compared 1/2/3 workers at 1C and 4/8/12
-workers at 4C for both small requests and 64KiB uploads. Three workers were
-best at 1C; four workers were best at 4C, with 64KiB upload throughput notably
-lower when 8 or 12 workers each owned a poller. This is a configuration
-correction supported by the sweep, not an acceptance claim; the complete CI
-matrix must still show no regression against Standard on either runner.
+The dispatcher-owned path uses `defaultReactorWorkers = min(3*GOMAXPROCS, 64)`;
+worker-poller mode instead uses `min(GOMAXPROCS, 64)` so it does not create
+multiple poller threads per P. The cross-hardware follow-up sweep compared
+1/2/3 workers at 1C and 4/8/12 workers at 4C for both small requests and 64KiB
+uploads. Three workers were best at 1C in both modes. At 4C, dispatcher-owned
+small requests were marginally faster with 12 than four workers, while upload
+throughput improved with four pollers compared with 8 or 12. This mode-specific
+configuration is supported by the sweep, not an acceptance claim; the complete
+CI matrix must still show no regression against Standard on either runner.
 When the fixed queue is full, `schedule` spawns a one-turn overflow goroutine
 up to `maxOverflow = min(workers*32, 256)`; beyond that bound, work remains in
 the pending FIFO and is promoted as capacity returns. Overflow goroutines are

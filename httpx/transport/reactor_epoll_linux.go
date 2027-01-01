@@ -30,22 +30,34 @@ func maxRequestFrameBufferSize(maxBody int) int {
 	return maxFrame
 }
 
-// defaultReactorWorkers keeps a small scheduling cushion on constrained
-// machines while avoiding multiplying worker-poller threads on larger hosts.
-// The 1C/4C cross-hardware sweep found three workers best at 1C and four at 4C,
-// especially for 64KiB uploads where one poller per P avoids excess contention.
+// defaultReactorWorkers preserves the dispatcher-owned pool's scheduling
+// cushion for high connection fan-in.
 func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	workers := procs
-	if workers < 3 {
-		workers = 3
-	}
+	workers := procs * 3
 	if workers > 64 {
 		return 64
 	}
 	return workers
+}
+
+// defaultReactorWorkersForMode avoids creating more worker-poller threads than
+// Ps. The cross-hardware sweep found 3 workers best at 1C for both modes, while
+// 4 pollers beat 12 on 4C uploads; dispatcher-owned small requests retain the
+// 3x pool, which was marginally faster than four workers in the same sweep.
+func defaultReactorWorkersForMode(procs int, workerPollerMode bool) int {
+	if !workerPollerMode {
+		return defaultReactorWorkers(procs)
+	}
+	if procs < 1 {
+		return 1
+	}
+	if procs > 64 {
+		return 64
+	}
+	return procs
 }
 
 func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (bool, error) {
@@ -59,7 +71,8 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	if maxBody <= 0 {
 		maxBody = fasthttp.DefaultMaxRequestBodySize
 	}
-	workers := defaultReactorWorkers(runtime.GOMAXPROCS(0))
+	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+	workers := defaultReactorWorkersForMode(runtime.GOMAXPROCS(0), workerPollerMode)
 	if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 		if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 			workers = value
