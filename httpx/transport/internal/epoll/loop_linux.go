@@ -27,16 +27,18 @@ const (
 	maxQueuedWriteBytes = 16 << 20
 )
 
-// defaultQueueDepth gives the constrained dispatcher pool enough buffered
-// slots to absorb the benchmark's 64 active requests without creating a large
-// number of one-turn overflow goroutines. Larger pools already have sufficient
-// aggregate capacity at the default depth; worker-poller mode does not use this
-// shared queue.
+// defaultQueueDepth scales the shared dispatcher queue to the worker pool.
+// A 1C pool needs enough slots for the 64 concurrent clients to avoid
+// one-turn overflow goroutines; a 4C pool benefits from a moderate cushion,
+// while worker-poller mode uses owner-local queues and keeps this queue small.
 func defaultQueueDepth(workers int, workerPollerMode bool) int {
-	if !workerPollerMode && workers > 0 && workers <= 3 {
+	if workerPollerMode || workers <= 0 {
+		return 8
+	}
+	if workers <= 3 {
 		return 24
 	}
-	return 8
+	return 16
 }
 
 func startTraceRegion(name string) *trace.Region {

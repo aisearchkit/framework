@@ -2000,8 +2000,10 @@ worker-poller mode instead uses `min(GOMAXPROCS, 64)` so it does not create
 multiple poller threads per P. For dispatcher pools of at most three workers,
 the default queue depth is 24 rather than eight: at 1C this raises the shared
 queue capacity from 24 to 72, enough to absorb the 64 active clients without
-spawning a one-turn overflow goroutine for most requests. Larger pools retain
-depth eight because their aggregate capacity already covers the workload.
+spawning a one-turn overflow goroutine for most requests. Larger dispatcher
+pools use depth 16: a local 4C/4096-connection sweep showed a small but
+repeatable improvement over depth eight, while depth 24 regressed. Worker-poller
+mode retains depth eight because it uses owner-local queues instead.
 The cross-hardware follow-up sweep compared
 1/2/3 workers at 1C and 4/8/12 workers at 4C for both small requests and 64KiB
 uploads. Three workers were best at 1C in both modes. At 4C, dispatcher-owned
