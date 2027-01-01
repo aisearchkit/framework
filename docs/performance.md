@@ -1947,3 +1947,176 @@ two Workers, 500 connection-churn cycles, 5,000 requests, 64 KiB uploads).
 All 40 Standard/Reactor runs completed with zero request or upload errors.
 This validates the observed stall regression scenario; it does not claim that
 Reactor has met the Standard-relative performance gate.
+
+### Worker direct-write optimization (perf/reactor-direct-write)
+
+**Root cause identified**: In the default dispatcher-owned mode every HTTP
+response required three extra I/O-path operations beyond the socket write:
+
+1. `eventfd_write` — worker writes to the wake fd to notify the dispatcher
+   that response bytes are queued.
+2. Dispatcher wakes from `EpollWait`, reads the eventfd (`eventfd_read`).
+3. Dispatcher calls `writeReady()` on the connection — the actual
+   `write(2)` syscall.
+
+This means two extra syscalls and one goroutine context-switch per request,
+explaining the elevated `runtime.findRunnable` (18% Reactor vs 7% Standard)
+and `runtime.futex` (4.3% vs 0.75%) in the diagnostic CPU profiles.
+
+**Change**: `processWorkerConn` now sets `c.workerActive = true` before
+calling the handler. `Conn.Write()` detects this and attempts a direct
+`unix.Write` on the socket before copying bytes into the async queue. If the
+socket accepts the full response (the common case for small responses on a
+healthy socket), no eventfd wake is issued. The post-handler flush path calls
+`writeReady()` to drain any residual bytes left by partial writes. On EAGAIN,
+`writeReady` now unconditionally arms `EPOLLOUT` (the previous guard
+`workerOwnedIO || !workerActive` was incorrect for the new caller), so the
+dispatcher handles retries via its normal EPOLLOUT event path.
+
+**Expected impact**: eliminates 2 syscalls and 1 goroutine wakeup per request
+for all responses that fit in a single `write(2)` call (the common case for
+static routes and small JSON responses). For responses that encounter socket
+backpressure, the EAGAIN→EPOLLOUT path is unchanged in correctness but now
+arms EPOLLOUT from the worker goroutine rather than deferring to the
+dispatcher. This change does not affect correctness of large uploads, pipelined
+requests, idle keep-alive connections, or connection lifecycle.
+
+**Validation**: The change preserves all existing correctness tests that do
+not depend on Linux epoll (macOS tests use the fasthttp fallback). Two new
+Linux-only tests in `loop_linux_test.go` cover the direct-write path and
+the EAGAIN→EPOLLOUT arming path. The full acceptance gate (transport stress
+matrix, separate-process profile, and benchstat comparison against Standard)
+must be re-run on the CI Linux runner to establish a new performance baseline.
+
+### Worker pool bottleneck analysis and bounded overflow goroutines (perf/reactor-direct-write-and-micro-opts)
+
+The direct-write optimisation reduced per-request overhead, but the CI runner
+(`GOMAXPROCS=2`, benchmark concurrency 64) still exposed a fixed-pool
+serialization bottleneck: once the two fixed workers were busy, additional
+ready connections waited in the pending list.
+
+The dispatcher-owned path uses `defaultReactorWorkers = min(max(2*GOMAXPROCS, 3), 64)`;
+worker-poller mode instead uses `min(GOMAXPROCS, 64)` so it does not create
+multiple poller threads per P. For dispatcher pools of at most three workers,
+the default queue depth is 24 rather than eight: at 1C this raises the shared
+queue capacity from 24 to 72, enough to absorb the 64 active clients without
+spawning a one-turn overflow goroutine for most requests. Larger dispatcher
+pools retain depth eight: a local 4C sweep found no meaningful reduction in
+worker queue wait at depth 16, and its tail-latency result was inconsistent.
+Worker-poller mode also retains depth eight because it uses owner-local queues
+instead.
+The cross-hardware follow-up sweep compared
+1/2/3 workers at 1C and 4/8/12/16/24 workers at 4C. Three workers were best
+at 1C. At 4C, eight dispatcher workers produced the best three-run median for
+4096 idle connections (about 78.9k req/s, p95 1.68ms, p99 2.88ms), versus four
+(76.8k, 1.82ms, 2.98ms) and twelve (74.1k, 1.87ms, 3.06ms). Sixteen did not
+improve tails and 24 regressed. Worker-poller upload still uses one poller per
+P. This mode-specific worker default is supported by local controlled sweeps,
+not an acceptance claim; the complete CI matrix must still show no regression
+against Standard on either runner.
+When the fixed queue is full, `schedule` spawns a one-turn overflow goroutine
+up to `maxOverflow = min(workers*32, 256)`; beyond that bound, work remains in
+the pending FIFO and is promoted as capacity returns. Overflow goroutines are
+not retained by idle keep-alive connections.
+
+This design preserves the small fixed worker pool for steady-state scheduling
+while allowing burst concurrency without immediately serializing through a
+two-worker queue. Linux tests now cover direct-write behavior, EPOLLOUT arming,
+pending-queue handoff correctness, and overflow admission/shutdown invariants.
+
+The transport acceptance gate remains the source of truth
+(throughput/latency/upload thresholds against Standard at 512/1024/4096 idle
+connections). No performance claim is final until that gate passes on CI.
+
+
+### Dedicated-host transport test kit
+
+A separate workflow, `.github/workflows/transport-test-kit.yml`, builds a
+standalone Linux `transportstress` executable and uploads a small test-kit
+archive on pushes to `experiment/**` and `perf/**`. It can also be manually
+dispatched to select amd64 (default) or arm64. It does not run benchmarks on a
+GitHub-hosted runner.
+
+The archive contains two shell environment configurations and
+`scripts/run-transport-scenario.sh`. The runner uses the existing in-process
+`transportstress` harness: each backend/count/run gets a fresh process that
+hosts both the client and server. GOMAXPROCS therefore applies to the whole
+process; it is not a separate 12/4 client/server split.
+
+- `configs/transport-test/small-request.env`: 400,000 small requests at concurrency 64.
+- `configs/transport-test/upload-64k.env`: 100 rounds of 64 concurrent buffered 64 KiB uploads.
+
+Both profiles test 512, 1,024, and 4,096 retained idle connections, with three
+paired Standard/Reactor runs per count and alternating backend order. They use
+GOMAXPROCS=16 in each co-located client/server process on a dedicated 16-core host,
+four Reactor workers, no TLS, and runtime handoff disabled. Small requests use
+dispatcher-owned I/O; buffered uploads use owner-local worker-poller mode.
+The runner records host metadata, raw JSON and logs, plus median Markdown/JSON
+comparisons. It does not label results as a pass/fail acceptance decision.
+
+On the target host, extract the workflow artifact, raise the open-file limit
+(e.g. `ulimit -n 65535`), and run:
+
+```sh
+./scripts/run-transport-scenario.sh configs/transport-test/small-request.env
+./scripts/run-transport-scenario.sh configs/transport-test/upload-64k.env
+```
+
+Run on an otherwise idle Linux host and compare Standard/Reactor within the same
+run session. Results from this dedicated 16-core profile are not directly
+comparable to earlier CI-hosted acceptance runs with different CPU allocation.
+
+### Request read-buffer growth and current compatibility caveat
+
+The native epoll connection now reads the socket's actual `SO_RCVBUF` value at
+accept time and uses it only as a lazy ring-growth hint. The initial per-connection
+buffer remains 4 KiB, so idle connections do not pay the larger capacity. The
+hint is capped at the shared 2 MiB buffer-pool ceiling. For known Content-Length
+frames, the parser reserves the frame after 4 KiB of progress for bodies up to
+256 KiB, and after 1/8 progress for larger bodies; frames above the pool ceiling
+are not preallocated. This avoids repeated append growth on common uploads while
+not reserving the configured maximum for clients that send only a header and
+then stall.
+
+On the 4-vCPU Box, preliminary `BenchmarkHTTPUpload` samples put 64 KiB Reactor
+throughput around 0.73–0.81 GB/s in dispatcher mode and 0.90–1.10 GB/s with four
+worker pollers, versus roughly 1.68–1.76 GB/s for Standard. The 1 MiB upload
+path was closer to Standard (roughly 3.3–4.9 GB/s versus 4.8–5.4 GB/s), but the
+64 KiB target workload remains substantially slower. These are short, local
+microbenchmarks, not the dedicated-host acceptance matrix; no performance gate
+has passed based on them.
+
+**Compatibility caveat discovered on the external performance branch:**
+`RequestCtx.Init2` is called once when the connection is accepted and the same
+`RequestCtx` is reused for later requests. As a result, `RequestCtx.Time()` stays
+at the connection's initial time, `ConnRequestNum()` remains zero, and `ID()`
+does not advance per request. A two-request keep-alive regression test reproduced
+the stale `Time()` value. fasthttp's full reset method is unexported, while its
+public `Init2` generates a new connection ID and resets the request number to
+zero; there is no public API to refresh all per-request fields while preserving
+a stable connection ID. This remains an explicit compatibility blocker for
+production acceptance and must not be hidden by performance results.
+
+
+## Cross-hardware transport acceptance
+
+Per-commit performance acceptance runs in `.github/workflows/transport-capacity.yml` on two actual GitHub-hosted Linux capacity tiers:
+
+- `ubuntu-slim`: 1 vCPU / 5 GiB RAM, representing a constrained machine.
+- `ubuntu-24.04`: 4 vCPU / 16 GiB RAM for public repositories, representing the standard higher-capacity runner.
+
+The workflow runs the isolated small-request and buffered 64 KiB upload scenarios independently at 512, 1024, and 4096 retained idle connections, with three fresh-process Standard/Reactor pairs per point. `GOMAXPROCS` is derived from the runner's cgroup-visible CPU count and the Reactor worker count follows the code's production default; the test does not pin a worker count copied from a developer workstation. Runner CPU quota, memory limit, CPU model, kernel, and Go version are retained with the raw results.
+
+The cross-hardware gate requires Reactor throughput to be at least Standard and Reactor p95/p99 latency to be no higher for every workload, connection count, and runner profile. A result passing only on the 4-vCPU runner is not an acceptance pass. The older `transport-performance` workflow remains available on schedule/manual dispatch for deeper CPU, heap, mutex, block, and scheduler-trace attribution; it no longer duplicates per-commit acceptance.
+
+#### Idle-connection workload lifecycle correction (2027-01-01)
+
+An audit of the first cross-hardware matrix found that `transportstress` measured
+idle-connection snapshots, then closed those sockets and stopped that server
+before starting the foreground request/upload workload. Those runs therefore
+did not measure foreground tail latency under the advertised 512/1,024/4,096
+idle-connection populations. The harness now retains the final population on
+the same server listener and runs the selected small-request or buffered-upload
+workload against that listener before closing the idle sockets. Results from
+runs before this correction are not valid evidence for idle-population latency
+acceptance; rerun the complete four-way hardware/workload matrix.

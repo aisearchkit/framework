@@ -99,6 +99,7 @@ type reactorConnState struct {
 	writer         reactorConnWriterAdapter
 	expectContinue bool
 	rejected       bool
+	reqCtx         *fasthttp.RequestCtx
 }
 
 func (s *reactorConnState) armTimeout(conn reactorConn, timeout time.Duration, mode int) {
@@ -197,8 +198,8 @@ func (r *Reactor) releaseConnection(state *reactorConnState) {
 	}
 }
 
-func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnState, required int) {
-	if required <= cap(state.pending) || required <= 0 || required > 1<<20 {
+func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnState, required, maxAllowed int) {
+	if required <= cap(state.pending) || required <= 0 || required > maxAllowed {
 		return
 	}
 	old := state.pending
@@ -296,7 +297,9 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 			state.expectContinue = true
 		}
 
-		ctx := r.acquireRequestContext(server, conn)
+		ctx := state.reqCtx
+		ctx.Request.Reset()
+		ctx.Response.Reset()
 		state.input.Reset(state.pending[:headerBytes])
 		headerReader := acquireNativeReader(&state.input)
 		headerRegion := startTraceRegion("reactor.request.header-read-parse")
@@ -305,7 +308,6 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 		releaseNativeReader(headerReader)
 		state.input.Reset(nil)
 		if err != nil {
-			r.releaseRequestContext(server, ctx)
 			return writeBadRequest(conn)
 		}
 
@@ -360,7 +362,6 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 			}
 		}
 		if err != nil {
-			r.releaseRequestContext(server, ctx)
 			if errors.Is(err, fasthttp.ErrBodyTooLarge) {
 				return writeHTTPError(conn, fasthttp.StatusRequestEntityTooLarge, "Payload Too Large")
 			}
@@ -368,7 +369,6 @@ func (r *Reactor) processBytes(server *fasthttp.Server, maxBody int, conn reacto
 		}
 
 		shouldClose, serveErr := r.serveParsedRequest(server, conn, state, ctx)
-		r.releaseRequestContext(server, ctx)
 		if serveErr != nil {
 			_ = conn.Close()
 			return serveErr

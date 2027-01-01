@@ -18,11 +18,43 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// defaultReactorWorkers keeps the runnable request pool proportional to the
-// available Ps. The dispatcher blocks in EpollWait and releases its P, so a
-// second worker per P only adds runnable competition rather than reserving a
-// processor for the dispatcher.
+func maxRequestFrameBufferSize(maxBody int) int {
+	maxInt := int(^uint(0) >> 1)
+	if maxBody > maxInt-nativeMaxHeaderBytes {
+		return epoll.MaxPooledByteRingCapacity
+	}
+	maxFrame := maxBody + nativeMaxHeaderBytes
+	if maxFrame > epoll.MaxPooledByteRingCapacity {
+		return epoll.MaxPooledByteRingCapacity
+	}
+	return maxFrame
+}
+
+// defaultReactorWorkers keeps three workers on a 1P machine and scales at
+// two workers per P on larger dispatcher pools. A 4C/4096-idle sweep found
+// eight workers faster with better p95/p99 than four, twelve, sixteen or more.
 func defaultReactorWorkers(procs int) int {
+	if procs < 1 {
+		return 1
+	}
+	workers := procs * 2
+	if workers < 3 {
+		workers = 3
+	}
+	if workers > 64 {
+		return 64
+	}
+	return workers
+}
+
+// defaultReactorWorkersForMode avoids creating more worker-poller threads than
+// Ps. The cross-hardware sweep found 3 workers best at 1C for both modes, while
+// 4 pollers beat 12 on 4C uploads; dispatcher-owned small requests use the
+// empirically better 2x pool (with a three-worker minimum).
+func defaultReactorWorkersForMode(procs int, workerPollerMode bool) int {
+	if !workerPollerMode {
+		return defaultReactorWorkers(procs)
+	}
 	if procs < 1 {
 		return 1
 	}
@@ -43,7 +75,8 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 	if maxBody <= 0 {
 		maxBody = fasthttp.DefaultMaxRequestBodySize
 	}
-	workers := defaultReactorWorkers(runtime.GOMAXPROCS(0))
+	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+	workers := defaultReactorWorkersForMode(runtime.GOMAXPROCS(0), workerPollerMode)
 	if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 		if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 			workers = value
@@ -83,6 +116,8 @@ func (r *Reactor) serveNative(server *fasthttp.Server, listener net.Listener) (b
 
 func (r *Reactor) serveEpollAccept(server *fasthttp.Server, conn reactorEventConn) error {
 	state := &reactorConnState{Context: context.Background(), headerEnd: -1}
+	state.reqCtx = &fasthttp.RequestCtx{}
+	state.reqCtx.Init2(conn, server.Logger, server.ReduceMemoryUsage)
 	maxConns := server.Concurrency
 	if maxConns <= 0 {
 		maxConns = fasthttp.DefaultConcurrency
@@ -135,6 +170,17 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 	if len(state.pending) == 0 {
 		state.pending = fresh
 	} else if len(fresh) > 0 {
+		// If the previous read already completed the header, reserve the
+		// request frame before appending this read. Otherwise append may grow
+		// the buffer several times before the frame-size hint is applied.
+		if state.headerEnd >= 0 {
+			frame, _, headerEnd, frameErr := requestFrameLength(state.pending, maxBody)
+			combinedLen := len(state.pending) + len(fresh)
+			maxFrame := maxRequestFrameBufferSize(maxBody)
+			if frameErr == nil && shouldPreallocateRequestBuffer(combinedLen, frame, headerEnd, maxFrame) && cap(state.pending) < frame {
+				r.ensureRequestBuffer(conn, state, frame, maxFrame)
+			}
+		}
 		appendRegion := startTraceRegion("reactor.request-buffer.append-copy")
 		state.pending = append(state.pending, fresh...)
 		endTraceRegion(appendRegion)
@@ -148,13 +194,9 @@ func (r *Reactor) readyEpollRequest(maxBody int, conn reactorEventConn) bool {
 		state.headerEnd = headerEnd
 		state.headerScan = headerEnd + 4
 	}
-	if frame > 0 && headerEnd >= 0 && frame <= 1<<20 &&
-		len(state.pending) >= headerEnd+4+(4<<10) && cap(state.pending) < frame {
-		required := frame
-		if len(state.pending) > required {
-			required = len(state.pending)
-		}
-		r.ensureRequestBuffer(conn, state, required)
+	maxFrame := maxRequestFrameBufferSize(maxBody)
+	if shouldPreallocateRequestBuffer(len(state.pending), frame, headerEnd, maxFrame) && cap(state.pending) < frame {
+		r.ensureRequestBuffer(conn, state, frame, maxFrame)
 	}
 	if frameErr != nil {
 		status, message := fasthttp.StatusBadRequest, "Bad Request"
@@ -232,13 +274,9 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 			state.headerEnd = headerEnd
 			state.headerScan = headerEnd + 4
 		}
-		if frame > 0 && headerEnd >= 0 && frame <= 256<<10 &&
-			len(state.pending) >= headerEnd+4+(4<<10) && cap(state.pending) < frame {
-			required := frame
-			if len(state.pending) > required {
-				required = len(state.pending)
-			}
-			r.ensureRequestBuffer(conn, state, required)
+		maxFrame := maxRequestFrameBufferSize(maxBody)
+		if shouldPreallocateRequestBuffer(len(state.pending), frame, headerEnd, maxFrame) && cap(state.pending) < frame {
+			r.ensureRequestBuffer(conn, state, frame, maxFrame)
 		}
 		if frameErr != nil {
 			status, message := fasthttp.StatusBadRequest, "Bad Request"
@@ -290,6 +328,29 @@ func (r *Reactor) serveEpollRequest(server *fasthttp.Server, maxBody int, conn r
 		state.pending = nil
 	}
 	return errReactorWouldBlock
+}
+
+// shouldPreallocateRequestBuffer waits for useful body progress before
+// reserving the full frame. Small uploads grow after 4 KiB; large uploads wait
+// for 1/2 of the body so a client that stalls after a small prefix cannot
+// reserve the entire configured request limit.
+func shouldPreallocateRequestBuffer(pendingLen, frame, headerEnd, maxFrame int) bool {
+	if frame <= 0 || headerEnd < 0 || frame > maxFrame {
+		return false
+	}
+	bodyStart := headerEnd + 4
+	bodyLen := frame - bodyStart
+	if bodyLen <= 0 {
+		return false
+	}
+	threshold := 4 << 10
+	if bodyLen > 256<<10 {
+		threshold = bodyLen / 2
+		if threshold < 4<<10 {
+			threshold = 4 << 10
+		}
+	}
+	return pendingLen >= bodyStart+threshold
 }
 
 // requestFrameLength returns the first complete HTTP/1 request frame. Chunked

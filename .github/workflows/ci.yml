@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - 'perf/**'
   pull_request:
 
 permissions:
