@@ -27,6 +27,18 @@ const (
 	maxQueuedWriteBytes = 16 << 20
 )
 
+// defaultQueueDepth gives the constrained dispatcher pool enough buffered
+// slots to absorb the benchmark's 64 active requests without creating a large
+// number of one-turn overflow goroutines. Larger pools already have sufficient
+// aggregate capacity at the default depth; worker-poller mode does not use this
+// shared queue.
+func defaultQueueDepth(workers int, workerPollerMode bool) int {
+	if !workerPollerMode && workers > 0 && workers <= 3 {
+		return 24
+	}
+	return 8
+}
+
 func startTraceRegion(name string) *trace.Region {
 	if !trace.IsEnabled() {
 		return nil
@@ -248,7 +260,8 @@ func New(workers int) (*Loop, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("epoll register eventfd: %w", err)
 	}
-	queueDepth := 8
+	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+	queueDepth := defaultQueueDepth(workers, workerPollerMode)
 	if configured := os.Getenv("FRAMEWORK_EPOLL_QUEUE_DEPTH"); configured != "" {
 		if parsed, parseErr := strconv.Atoi(configured); parseErr == nil && parsed >= 1 && parsed <= 1024 {
 			queueDepth = parsed
@@ -264,7 +277,6 @@ func New(workers int) (*Loop, error) {
 		maxOverflow = 256
 	}
 	workerQueue := make(chan *Conn, workers*queueDepth)
-	workerPollerMode := os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
 	return &Loop{
 		epfd: fd, wakefd: wakefd, workers: workers, workerQueue: workerQueue,
 		queueDepth: queueDepth, maxOverflow: maxOverflow,

@@ -19,6 +19,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestDefaultQueueDepthScalesForConstrainedDispatcher(t *testing.T) {
+	tests := []struct {
+		workers int
+		poller  bool
+		want    int
+	}{
+		{workers: 1, want: 24},
+		{workers: 3, want: 24},
+		{workers: 4, want: 8},
+		{workers: 12, want: 8},
+		{workers: 3, poller: true, want: 8},
+	}
+	for _, tt := range tests {
+		if got := defaultQueueDepth(tt.workers, tt.poller); got != tt.want {
+			t.Errorf("defaultQueueDepth(%d, %t) = %d, want %d", tt.workers, tt.poller, got, tt.want)
+		}
+	}
+}
+
 func TestLoopDispatchesReadableConnectionsWithoutPerEventTasks(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

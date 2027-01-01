@@ -1997,7 +1997,12 @@ ready connections waited in the pending list.
 
 The dispatcher-owned path uses `defaultReactorWorkers = min(3*GOMAXPROCS, 64)`;
 worker-poller mode instead uses `min(GOMAXPROCS, 64)` so it does not create
-multiple poller threads per P. The cross-hardware follow-up sweep compared
+multiple poller threads per P. For dispatcher pools of at most three workers,
+the default queue depth is 24 rather than eight: at 1C this raises the shared
+queue capacity from 24 to 72, enough to absorb the 64 active clients without
+spawning a one-turn overflow goroutine for most requests. Larger pools retain
+depth eight because their aggregate capacity already covers the workload.
+The cross-hardware follow-up sweep compared
 1/2/3 workers at 1C and 4/8/12 workers at 4C for both small requests and 64KiB
 uploads. Three workers were best at 1C in both modes. At 4C, dispatcher-owned
 small requests were marginally faster with 12 than four workers, while upload
