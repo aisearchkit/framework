@@ -268,6 +268,61 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+  worker-handoff-ab:
+    name: 4C dispatcher shared vs per-worker FIFO handoff A/B
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Build transport stress binary
+        env:
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: go build -trimpath -o transportstress ./cmd/transportstress
+      - name: Verify 4 CPU runner
+        run: |
+          python3 scripts/detect-runner-capacity.py > runner-capacity.json
+          python3 - <<'PYVERIFY'
+          import json
+          d=json.load(open('runner-capacity.json'))
+          print(d)
+          assert d['available_cpus'] == 4, d
+          PYVERIFY
+      - name: Compare shared and per-worker FIFO handoff on the same runner
+        run: |
+          ulimit -n 65535
+          mkdir -p artifacts/worker-handoff
+          for mode in shared-fifo per-worker-fifo per-worker-fifo shared-fifo shared-fifo per-worker-fifo; do
+            run=$(find artifacts/worker-handoff -name "$mode-run*.json" | wc -l)
+            run=$((run + 1))
+            echo "handoff=$mode run=$run"
+            env GOMAXPROCS=4 FRAMEWORK_EPOLL_WORKERS=8 \
+              FRAMEWORK_EPOLL_QUEUE_DEPTH=8 FRAMEWORK_EPOLL_MAX_OVERFLOW=0 \
+              FRAMEWORK_EPOLL_HANDOFF="$mode" FRAMEWORK_EPOLL_STATS=1 \
+              FRAMEWORK_EPOLL_WORKER_POLLER=0 FRAMEWORK_EPOLL_WORKER_IO=0 \
+              ./transportstress -backend reactor -connections 4096 -hold 2s \
+                -churn 0 -requests 400000 -concurrency 64 -tls=false -latency-only \
+                > "artifacts/worker-handoff/$mode-run$run.json" \
+                2> "artifacts/worker-handoff/$mode-run$run.log"
+          done
+          cp runner-capacity.json artifacts/worker-handoff/
+          python3 scripts/compare-worker-handoff.py artifacts/worker-handoff \
+            | tee artifacts/worker-handoff/summary.md
+      - name: Upload worker handoff A/B samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-worker-handoff-ab-${{ github.run_id }}
+          path: artifacts/worker-handoff/
+          if-no-files-found: warn
+          retention-days: 90
+
   aggregate:
     name: Cross-hardware performance report and acceptance
     runs-on: ubuntu-24.04
