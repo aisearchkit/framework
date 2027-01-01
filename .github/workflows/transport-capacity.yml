@@ -101,6 +101,63 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+  queue-depth-ab:
+    name: 1C dispatcher queue-depth A/B (4096 idle)
+    runs-on: ubuntu-slim
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Build transport stress binary
+        env:
+          GOOS: linux
+          CGO_ENABLED: '0'
+        run: go build -trimpath -o transportstress ./cmd/transportstress
+      - name: Verify 1 CPU runner
+        run: |
+          python3 scripts/detect-runner-capacity.py > runner-capacity.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open('runner-capacity.json'))
+          print(d)
+          assert d['available_cpus'] == 1, d
+          PY
+      - name: Compare queue depth 8 and 24 on the same runner
+        run: |
+          ulimit -n 65535
+          mkdir -p artifacts/queue-depth
+          # Alternate order to reduce systematic drift across the A/B samples.
+          for depth in 8 24 24 8 8 24; do
+            case "$depth" in
+              8) run=$(find artifacts/queue-depth -name 'queue-8-run*.json' | wc -l); run=$((run + 1)); ;;
+              24) run=$(find artifacts/queue-depth -name 'queue-24-run*.json' | wc -l); run=$((run + 1)); ;;
+            esac
+            echo "queue depth=$depth run=$run"
+            env GOMAXPROCS=1 FRAMEWORK_EPOLL_WORKERS=3 \
+              FRAMEWORK_EPOLL_QUEUE_DEPTH="$depth" \
+              FRAMEWORK_EPOLL_WORKER_POLLER=0 FRAMEWORK_EPOLL_WORKER_IO=0 \
+              ./transportstress -backend reactor -connections 4096 -hold 2s \
+                -churn 0 -requests 400000 -concurrency 64 -tls=false -latency-only \
+                > "artifacts/queue-depth/queue-$depth-run$run.json" \
+                2> "artifacts/queue-depth/queue-$depth-run$run.log"
+          done
+          cp runner-capacity.json artifacts/queue-depth/
+          python3 scripts/compare-queue-depth.py artifacts/queue-depth \
+            | tee artifacts/queue-depth/summary.md
+      - name: Upload queue-depth A/B samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-queue-depth-ab-${{ github.run_id }}
+          path: artifacts/queue-depth/
+          if-no-files-found: warn
+          retention-days: 90
+
   aggregate:
     name: Cross-hardware performance report and acceptance
     runs-on: ubuntu-24.04
