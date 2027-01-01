@@ -92,7 +92,8 @@ jobs:
           - `upload-64k.env`: 100 rounds × 64 concurrent buffered uploads of 64 KiB.
 
           Both use a 2-second idle hold, GOMAXPROCS=16 for the co-located client/server
-          process, Reactor worker-poller mode, four workers, no TLS, and no runtime handoff.
+          process, four workers, no TLS, and no runtime handoff. Small requests use
+          dispatcher-owned I/O; 64 KiB uploads use worker-poller mode.
           Edit a copied config to change load; preserve the original when reporting
           results. The generated summary reports medians, not a pass/fail claim.
 

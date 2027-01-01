@@ -2032,7 +2032,8 @@ process; it is not a separate 12/4 client/server split.
 Both profiles test 512, 1,024, and 4,096 retained idle connections, with three
 paired Standard/Reactor runs per count and alternating backend order. They use
 GOMAXPROCS=16 in each co-located client/server process on a dedicated 16-core host,
-four Reactor workers, owner-local worker-poller mode, no TLS, and runtime handoff disabled.
+four Reactor workers, no TLS, and runtime handoff disabled. Small requests use
+dispatcher-owned I/O; buffered uploads use owner-local worker-poller mode.
 The runner records host metadata, raw JSON and logs, plus median Markdown/JSON
 comparisons. It does not label results as a pass/fail acceptance decision.
 
