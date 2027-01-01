@@ -2079,3 +2079,15 @@ public `Init2` generates a new connection ID and resets the request number to
 zero; there is no public API to refresh all per-request fields while preserving
 a stable connection ID. This remains an explicit compatibility blocker for
 production acceptance and must not be hidden by performance results.
+
+
+## Cross-hardware transport acceptance
+
+Per-commit performance acceptance runs in `.github/workflows/transport-capacity.yml` on two actual GitHub-hosted Linux capacity tiers:
+
+- `ubuntu-slim`: 1 vCPU / 5 GiB RAM, representing a constrained machine.
+- `ubuntu-24.04`: 4 vCPU / 16 GiB RAM for public repositories, representing the standard higher-capacity runner.
+
+The workflow runs the isolated small-request and buffered 64 KiB upload scenarios independently at 512, 1024, and 4096 retained idle connections, with three fresh-process Standard/Reactor pairs per point. `GOMAXPROCS` is derived from the runner's cgroup-visible CPU count and the Reactor worker count follows the code's production default; the test does not pin a worker count copied from a developer workstation. Runner CPU quota, memory limit, CPU model, kernel, and Go version are retained with the raw results.
+
+The cross-hardware gate requires Reactor throughput to be at least Standard and Reactor p95/p99 latency to be no higher for every workload, connection count, and runner profile. A result passing only on the 4-vCPU runner is not an acceptance pass. The older `transport-performance` workflow remains available on schedule/manual dispatch for deeper CPU, heap, mutex, block, and scheduler-trace attribution; it no longer duplicates per-commit acceptance.

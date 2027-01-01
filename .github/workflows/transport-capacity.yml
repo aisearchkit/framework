@@ -1,0 +1,131 @@
+name: transport-capacity
+
+on:
+  push:
+    branches:
+      - 'perf/**'
+  schedule:
+    - cron: '40 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: transport-capacity-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: ${{ matrix.runner_profile }} / ${{ matrix.scenario }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - runner_profile: small-1cpu
+            runs_on: ubuntu-slim
+            scenario: small-request
+          - runner_profile: small-1cpu
+            runs_on: ubuntu-slim
+            scenario: upload-64k
+          - runner_profile: standard-4cpu
+            runs_on: ubuntu-24.04
+            scenario: small-request
+          - runner_profile: standard-4cpu
+            runs_on: ubuntu-24.04
+            scenario: upload-64k
+    env:
+      RUNS: '3'
+      HOLD: '2s'
+      CHURN: '0'
+      REQUESTS: '400000'
+      CONCURRENCY: '64'
+      UPLOAD_SIZE: '65536'
+      UPLOAD_ROUNDS: '100'
+      SCENARIO_TIMEOUT: '600s'
+      TLS: 'false'
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - name: Detect actual runner capacity
+        env:
+          PROFILE: ${{ matrix.runner_profile }}
+        run: |
+          CPU_COUNT="$(nproc)"
+          if (( CPU_COUNT < 1 )); then CPU_COUNT=1; fi
+          {
+            echo "RUNNER_PROFILE=$PROFILE"
+            echo "TEST_GOMAXPROCS=$CPU_COUNT"
+            # Exercise the production worker default, which scales from the
+            # effective GOMAXPROCS, rather than pinning a host-specific count.
+            echo "TEST_EPOLL_WORKERS=0"
+            echo "TEST_SCENARIO_TIMEOUT=600s"
+          } >> "$GITHUB_ENV"
+          {
+            echo "runner_profile=$PROFILE"
+            echo "nproc=$CPU_COUNT"
+            echo "online_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+            echo "memory_total=$(awk '/MemTotal:/ {print $2 " KiB"}' /proc/meminfo)"
+            echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+            echo "cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || true)"
+            echo "memory_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+            echo "kernel=$(uname -a)"
+            echo "go=$(go version)"
+          } | tee runner-capacity.txt
+      - name: Run workload-specific Standard/Reactor comparison
+        run: |
+          ulimit -n 65535
+          ./scripts/run-transport-scenario.sh \
+            "configs/transport-test/${{ matrix.scenario }}.env" \
+            "artifacts/transport-capacity/${{ matrix.runner_profile }}/${{ matrix.scenario }}"
+          cp runner-capacity.txt \
+            "artifacts/transport-capacity/${{ matrix.runner_profile }}/${{ matrix.scenario }}/runner-capacity.txt"
+      - name: Upload raw benchmark samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-capacity-${{ matrix.runner_profile }}-${{ matrix.scenario }}
+          path: artifacts/transport-capacity/${{ matrix.runner_profile }}/${{ matrix.scenario }}/
+          if-no-files-found: warn
+          retention-days: 90
+
+  aggregate:
+    name: Cross-hardware performance report and acceptance
+    runs-on: ubuntu-24.04
+    needs: benchmark
+    if: always()
+    timeout-minutes: 15
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+      - name: Download all runner/scenario samples
+        uses: actions/download-artifact@v8
+        with:
+          pattern: transport-capacity-*
+          path: artifacts/transport-capacity-matrix
+          merge-multiple: false
+        continue-on-error: true
+      - name: Compare small and standard runner profiles
+        if: always()
+        run: |
+          python3 scripts/compare-transport-capacity.py \
+            artifacts/transport-capacity-matrix \
+            artifacts/transport-capacity-report \
+            --expected-counts 512,1024,4096 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload combined report and raw data
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-capacity-report-${{ github.run_id }}
+          path: artifacts/transport-capacity-report/
+          if-no-files-found: warn
+          retention-days: 90

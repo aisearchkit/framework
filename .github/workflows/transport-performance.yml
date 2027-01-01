@@ -1,9 +1,8 @@
 name: transport-performance
 
 on:
-  push:
-    branches:
-      - 'perf/**'
+  # The cross-hardware transport-capacity workflow owns per-commit performance
+  # acceptance. Keep this heavier trace/profile matrix opt-in and scheduled.
   schedule:
     - cron: '20 3 * * *'
   workflow_dispatch:

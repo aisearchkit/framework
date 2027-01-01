@@ -9,6 +9,13 @@ if [[ -z "$CONFIG" || ! -f "$CONFIG" ]]; then
 fi
 # shellcheck disable=SC1090
 source "$CONFIG"
+# CI may override the profile from the actual runner's cgroup-visible CPU
+# capacity. Keep the checked-in host config useful for manual runs.
+GOMAXPROCS="${TEST_GOMAXPROCS:-$GOMAXPROCS}"
+SCENARIO_TIMEOUT="${TEST_SCENARIO_TIMEOUT:-$SCENARIO_TIMEOUT}"
+if [[ -n "${TEST_EPOLL_WORKERS+x}" ]]; then
+  EPOLL_WORKERS="$TEST_EPOLL_WORKERS"
+fi
 
 : "${SCENARIO:?SCENARIO is required}"
 : "${CONNECTIONS:?CONNECTIONS is required}"
@@ -49,7 +56,9 @@ fi
   echo "scenario=$SCENARIO"
   echo "date_utc=$(date -u +%FT%TZ)"
   echo "kernel=$(uname -a)"
-  echo "cpu_count=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)"
+  echo "online_cpu_count=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)"
+  echo "available_cpu_count=$(nproc)"
+  echo "runner_profile=${RUNNER_PROFILE:-manual}"
   echo "memory_kib=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)"
   echo "open_files=$OPEN_FILES"
   echo "connections=$CONNECTIONS"
@@ -61,7 +70,11 @@ fi
   echo "upload_rounds=${UPLOAD_ROUNDS:-100}"
   echo "scenario_timeout=${SCENARIO_TIMEOUT:-300s}"
   echo "gomaxprocs=$GOMAXPROCS"
-  echo "reactor_workers=$EPOLL_WORKERS"
+  if [[ "$EPOLL_WORKERS" =~ ^[0-9]+$ ]] && (( EPOLL_WORKERS > 0 )); then
+    echo "reactor_workers=$EPOLL_WORKERS (explicit)"
+  else
+    echo "reactor_workers=code-default"
+  fi
   echo "reactor_worker_poller=$EPOLL_WORKER_POLLER"
   echo "reactor_worker_io=$EPOLL_WORKER_IO"
   echo "runtime_handoff=$EPOLL_RUNTIME_HANDOFF"
@@ -77,13 +90,18 @@ run_case() {
   echo "[$SCENARIO] backend=$backend idle=$count run=$run/$RUNS GOMAXPROCS=$GOMAXPROCS" >&2
 
   if [[ "$backend" == reactor ]]; then
+    reactor_env=(-u FRAMEWORK_EPOLL_WORKERS GOMAXPROCS="$GOMAXPROCS")
+    if [[ "$EPOLL_WORKERS" =~ ^[0-9]+$ ]] && (( EPOLL_WORKERS > 0 )); then
+      reactor_env+=(FRAMEWORK_EPOLL_WORKERS="$EPOLL_WORKERS")
+    fi
+    reactor_env+=(
+      FRAMEWORK_EPOLL_WORKER_POLLER="$EPOLL_WORKER_POLLER"
+      FRAMEWORK_EPOLL_WORKER_IO="$EPOLL_WORKER_IO"
+      FRAMEWORK_EPOLL_RUNTIME_HANDOFF="$EPOLL_RUNTIME_HANDOFF"
+      FRAMEWORK_EPOLL_STATS=0 FRAMEWORK_EPOLL_LOCK_STATS=0
+    )
     timeout --signal=TERM --kill-after=10s "${SCENARIO_TIMEOUT:-300s}" \
-      env GOMAXPROCS="$GOMAXPROCS" \
-        FRAMEWORK_EPOLL_WORKERS="$EPOLL_WORKERS" \
-        FRAMEWORK_EPOLL_WORKER_POLLER="$EPOLL_WORKER_POLLER" \
-        FRAMEWORK_EPOLL_WORKER_IO="$EPOLL_WORKER_IO" \
-        FRAMEWORK_EPOLL_RUNTIME_HANDOFF="$EPOLL_RUNTIME_HANDOFF" \
-        FRAMEWORK_EPOLL_STATS=0 FRAMEWORK_EPOLL_LOCK_STATS=0 \
+      env "${reactor_env[@]}" \
         "$BIN" -backend reactor -connections "$count" -hold "$HOLD" -churn "${CHURN:-0}" \
         -requests "${REQUESTS:-400000}" -concurrency "$CONCURRENCY" \
         -upload-size "${UPLOAD_SIZE:-65536}" -upload-rounds "${UPLOAD_ROUNDS:-100}" \
@@ -126,6 +144,14 @@ import json, statistics, sys
 from pathlib import Path
 root, scenario = Path(sys.argv[1]), sys.argv[2]
 counts, runs, metric = [int(v) for v in sys.argv[3].split(',')], int(sys.argv[4]), sys.argv[5]
+first_sample = json.loads((root/f'{scenario}-reactor-{counts[0]}-run1.json').read_text(encoding='utf-8'))
+metadata = {
+    'gomaxprocs': first_sample.get('gomaxprocs'),
+    'num_cpu': first_sample.get('num_cpu'),
+    'epoll_workers': first_sample.get('epoll_workers'),
+    'epoll_worker_io': first_sample.get('epoll_worker_io'),
+    'epoll_worker_poller': first_sample.get('epoll_worker_poller'),
+}
 rows=[]
 for count in counts:
     pair={}
@@ -153,7 +179,7 @@ for count,pair in rows:
     a,b=pair['standard'],pair['reactor']
     lines.append(f"| {count} | Reactor / Standard | {b['rps']/a['rps']:.3f}x | {b['p50_us']/a['p50_us']:.3f}x | {b['p95_us']/a['p95_us']:.3f}x | {b['p99_us']/a['p99_us']:.3f}x | — | — | — | — |")
 (root/'summary.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
-(root/'summary.json').write_text(json.dumps({'scenario':scenario,'metric':metric,'runs':runs,'connection_counts':counts,'results':{str(c):p for c,p in rows}},indent=2)+'\n',encoding='utf-8')
+(root/'summary.json').write_text(json.dumps({'scenario':scenario,'metric':metric,'runs':runs,'connection_counts':counts,**metadata,'results':{str(c):p for c,p in rows}},indent=2)+'\n',encoding='utf-8')
 print('\n'+ '\n'.join(lines))
 PY
 
