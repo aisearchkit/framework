@@ -27,8 +27,8 @@ func TestDefaultQueueDepthScalesForConstrainedDispatcher(t *testing.T) {
 	}{
 		{workers: 1, want: 24},
 		{workers: 3, want: 24},
-		{workers: 4, want: 16},
-		{workers: 12, want: 16},
+		{workers: 4, want: 8},
+		{workers: 12, want: 8},
 		{workers: 3, poller: true, want: 8},
 	}
 	for _, tt := range tests {

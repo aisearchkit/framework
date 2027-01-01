@@ -38,7 +38,7 @@ func defaultQueueDepth(workers int, workerPollerMode bool) int {
 	if workers <= 3 {
 		return 24
 	}
-	return 16
+	return 8
 }
 
 func startTraceRegion(name string) *trace.Region {
