@@ -63,16 +63,18 @@ def main() -> int:
             artifact = args.artifact_root / f"transport-capacity-{profile}-{scenario}"
             summary_path = artifact / "summary.json"
             environment = read_kv(artifact / "environment.txt")
-            runner = read_kv(artifact / "runner-capacity.txt")
+            runner = read_json(artifact / "runner-capacity.json") if (artifact / "runner-capacity.json").is_file() else {}
             profile_entry = snapshot["profiles"][profile]
             runner_metadata = {
-                "nproc": int(runner.get("nproc", "0") or 0),
-                "online_cpus": runner.get("online_cpus", "unknown"),
-                "memory_total": runner.get("memory_total", "unknown"),
+                "nproc": int(runner.get("available_cpus", 0) or 0),
+                "affinity_cpus": runner.get("affinity_cpus"),
+                "cpuset_cpus": runner.get("cpuset_cpus"),
+                "cpu_quota": runner.get("cpu_quota"),
+                "cpu_period": runner.get("cpu_period"),
+                "memory_total_bytes": runner.get("memory_total_bytes"),
                 "cpu_model": runner.get("cpu_model", "unknown"),
-                "cpu_max": runner.get("cpu_max", "unknown"),
-                "memory_max": runner.get("memory_max", "unknown"),
-                "go": runner.get("go", "unknown"),
+                "memory_limit_bytes": runner.get("memory_limit_bytes"),
+                "kernel": runner.get("kernel", "unknown"),
             }
             profile_entry["runner"][scenario] = runner_metadata
             expected_cpu = 1 if profile == "small-1cpu" else 4

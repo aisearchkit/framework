@@ -59,8 +59,8 @@ jobs:
         env:
           PROFILE: ${{ matrix.runner_profile }}
         run: |
-          CPU_COUNT="$(nproc)"
-          if (( CPU_COUNT < 1 )); then CPU_COUNT=1; fi
+          python3 scripts/detect-runner-capacity.py > runner-capacity.json
+          CPU_COUNT="$(python3 -c 'import json; print(json.load(open("runner-capacity.json"))["available_cpus"])')"
           {
             echo "RUNNER_PROFILE=$PROFILE"
             echo "TEST_GOMAXPROCS=$CPU_COUNT"
@@ -69,25 +69,21 @@ jobs:
             echo "TEST_EPOLL_WORKERS=0"
             echo "TEST_SCENARIO_TIMEOUT=600s"
           } >> "$GITHUB_ENV"
-          {
-            echo "runner_profile=$PROFILE"
-            echo "nproc=$CPU_COUNT"
-            echo "online_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
-            echo "memory_total=$(awk '/MemTotal:/ {print $2 " KiB"}' /proc/meminfo)"
-            echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
-            echo "cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || true)"
-            echo "memory_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)"
-            echo "kernel=$(uname -a)"
-            echo "go=$(go version)"
-          } | tee runner-capacity.txt
+          python3 - <<'PYREPORT' | tee runner-capacity.txt
+          import json
+          d=json.load(open('runner-capacity.json'))
+          for key in ('available_cpus','affinity_cpus','cpuset_cpus','cpu_quota','cpu_period','memory_limit_bytes','memory_total_bytes','cpu_model','kernel'):
+              print(f'{key}={d.get(key)}')
+          print('go=' + __import__('subprocess').check_output(['go','version'], text=True).strip())
+          PYREPORT
       - name: Run workload-specific Standard/Reactor comparison
         run: |
           ulimit -n 65535
           ./scripts/run-transport-scenario.sh \
             "configs/transport-test/${{ matrix.scenario }}.env" \
             "artifacts/transport-capacity/${{ matrix.runner_profile }}/${{ matrix.scenario }}"
-          cp runner-capacity.txt \
-            "artifacts/transport-capacity/${{ matrix.runner_profile }}/${{ matrix.scenario }}/runner-capacity.txt"
+          cp runner-capacity.json runner-capacity.txt \
+            "artifacts/transport-capacity/${{ matrix.runner_profile }}/${{ matrix.scenario }}/"
       - name: Upload raw benchmark samples
         if: always()
         uses: actions/upload-artifact@v7
