@@ -1995,7 +1995,7 @@ The direct-write optimisation reduced per-request overhead, but the CI runner
 serialization bottleneck: once the two fixed workers were busy, additional
 ready connections waited in the pending list.
 
-The dispatcher-owned path uses `defaultReactorWorkers = min(3*GOMAXPROCS, 64)`;
+The dispatcher-owned path uses `defaultReactorWorkers = min(max(2*GOMAXPROCS, 3), 64)`;
 worker-poller mode instead uses `min(GOMAXPROCS, 64)` so it does not create
 multiple poller threads per P. For dispatcher pools of at most three workers,
 the default queue depth is 24 rather than eight: at 1C this raises the shared
@@ -2006,12 +2006,14 @@ worker queue wait at depth 16, and its tail-latency result was inconsistent.
 Worker-poller mode also retains depth eight because it uses owner-local queues
 instead.
 The cross-hardware follow-up sweep compared
-1/2/3 workers at 1C and 4/8/12 workers at 4C for both small requests and 64KiB
-uploads. Three workers were best at 1C in both modes. At 4C, dispatcher-owned
-small requests were marginally faster with 12 than four workers, while upload
-throughput improved with four pollers compared with 8 or 12. This mode-specific
-configuration is supported by the sweep, not an acceptance claim; the complete
-CI matrix must still show no regression against Standard on either runner.
+1/2/3 workers at 1C and 4/8/12/16/24 workers at 4C. Three workers were best
+at 1C. At 4C, eight dispatcher workers produced the best three-run median for
+4096 idle connections (about 78.9k req/s, p95 1.68ms, p99 2.88ms), versus four
+(76.8k, 1.82ms, 2.98ms) and twelve (74.1k, 1.87ms, 3.06ms). Sixteen did not
+improve tails and 24 regressed. Worker-poller upload still uses one poller per
+P. This mode-specific worker default is supported by local controlled sweeps,
+not an acceptance claim; the complete CI matrix must still show no regression
+against Standard on either runner.
 When the fixed queue is full, `schedule` spawns a one-turn overflow goroutine
 up to `maxOverflow = min(workers*32, 256)`; beyond that bound, work remains in
 the pending FIFO and is promoted as capacity returns. Overflow goroutines are

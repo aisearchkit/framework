@@ -30,13 +30,17 @@ func maxRequestFrameBufferSize(maxBody int) int {
 	return maxFrame
 }
 
-// defaultReactorWorkers preserves the dispatcher-owned pool's scheduling
-// cushion for high connection fan-in.
+// defaultReactorWorkers keeps three workers on a 1P machine and scales at
+// two workers per P on larger dispatcher pools. A 4C/4096-idle sweep found
+// eight workers faster with better p95/p99 than four, twelve, sixteen or more.
 func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	workers := procs * 3
+	workers := procs * 2
+	if workers < 3 {
+		workers = 3
+	}
 	if workers > 64 {
 		return 64
 	}
@@ -45,8 +49,8 @@ func defaultReactorWorkers(procs int) int {
 
 // defaultReactorWorkersForMode avoids creating more worker-poller threads than
 // Ps. The cross-hardware sweep found 3 workers best at 1C for both modes, while
-// 4 pollers beat 12 on 4C uploads; dispatcher-owned small requests retain the
-// 3x pool, which was marginally faster than four workers in the same sweep.
+// 4 pollers beat 12 on 4C uploads; dispatcher-owned small requests use the
+// empirically better 2x pool (with a three-worker minimum).
 func defaultReactorWorkersForMode(procs int, workerPollerMode bool) int {
 	if !workerPollerMode {
 		return defaultReactorWorkers(procs)
