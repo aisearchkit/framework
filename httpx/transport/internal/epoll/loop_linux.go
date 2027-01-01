@@ -570,12 +570,18 @@ func (l *Loop) readReady(c *Conn) error {
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
 		if l.statsEnabled {
 			l.readCalls.Add(1)
+			if c.poller != nil {
+				c.poller.readCalls.Add(1)
+			}
 		}
 		n, err := unix.Read(c.fd, free)
 		endTraceRegion(readRegion)
 		if n > 0 {
 			if l.statsEnabled {
 				l.readBytes.Add(uint64(n))
+				if c.poller != nil {
+					c.poller.readBytes.Add(uint64(n))
+				}
 			}
 			c.input.commitWrite(n)
 			if c.readWaiters.Load() > 0 {
@@ -626,12 +632,18 @@ func (l *Loop) readReadyWorkerOwned(c *Conn) error {
 		readRegion := startTraceRegion("epoll.read-buffer.syscall")
 		if l.statsEnabled {
 			l.readCalls.Add(1)
+			if c.poller != nil {
+				c.poller.readCalls.Add(1)
+			}
 		}
 		n, err := unix.Read(c.fd, free)
 		endTraceRegion(readRegion)
 		if n > 0 {
 			if l.statsEnabled {
 				l.readBytes.Add(uint64(n))
+				if c.poller != nil {
+					c.poller.readBytes.Add(uint64(n))
+				}
 			}
 			c.input.commitWrite(n)
 			readAny = true
@@ -716,6 +728,14 @@ func (l *Loop) reportStats() {
 				avgRunUs = float64(run) / float64(turns) / 1000
 			}
 			fmt.Fprintf(os.Stderr, " shard=%d turns=%d queue_wait_ns=%d queue_wait_avg_us=%.2f queue_wait_max_ns=%d worker_run_ns=%d worker_run_avg_us=%.2f worker_run_max_ns=%d queue_depth_avg=%.2f queue_depth_max=%d", shard, turns, wait, avgWaitUs, l.shardWaitMaxNs[shard].Load(), run, avgRunUs, l.shardRunMaxNs[shard].Load(), depthAverage, l.shardQueueMax[shard].Load())
+		}
+		fmt.Fprintln(os.Stderr)
+	}
+	if l.workerPollerMode && len(l.workerPollers) > 0 {
+		fmt.Fprint(os.Stderr, "epoll-worker-pollers")
+		for _, poller := range l.workerPollers {
+			fmt.Fprintf(os.Stderr, " poller=%d accepted=%d active=%d max_active=%d waits=%d wait_events=%d empty_waits=%d wait_ns=%d conn_events=%d owner_turns=%d owner_run_ns=%d read_calls=%d read_bytes=%d write_calls=%d write_bytes=%d write_queue_enqueues=%d write_queue_batches=%d write_queue_batch_conns=%d wake_writes=%d wake_reads=%d",
+				poller.index, poller.acceptedTotal.Load(), poller.activeConns.Load(), poller.maxActiveConns.Load(), poller.waitCalls.Load(), poller.waitEvents.Load(), poller.emptyWaits.Load(), poller.waitNs.Load(), poller.connEvents.Load(), poller.ownerTurns.Load(), poller.ownerRunNs.Load(), poller.readCalls.Load(), poller.readBytes.Load(), poller.writeCalls.Load(), poller.writeBytes.Load(), poller.writeQueueEnqueues.Load(), poller.writeQueueBatches.Load(), poller.writeQueueBatchConns.Load(), poller.wakeWrites.Load(), poller.wakeReads.Load())
 		}
 		fmt.Fprintln(os.Stderr)
 	}
@@ -1399,11 +1419,17 @@ func (c *Conn) Write(p []byte) (int, error) {
 			if c.loop.statsEnabled {
 				c.loop.directWriteCalls.Add(1)
 				c.loop.writeCalls.Add(1)
+				if c.poller != nil {
+					c.poller.writeCalls.Add(1)
+				}
 			}
 			n, writeErr := unix.Write(c.fd, p)
 			endTraceRegion(writeRegion)
 			if n > 0 && c.loop.statsEnabled {
 				c.loop.writeBytes.Add(uint64(n))
+				if c.poller != nil {
+					c.poller.writeBytes.Add(uint64(n))
+				}
 			}
 			if errors.Is(writeErr, unix.EINTR) {
 				continue
@@ -1609,6 +1635,9 @@ func (c *Conn) writeReady() error {
 		writeRegion := startTraceRegion("epoll.write.syscall")
 		if c.loop.statsEnabled {
 			c.loop.writeCalls.Add(1)
+			if c.poller != nil {
+				c.poller.writeCalls.Add(1)
+			}
 		}
 		n, err := unix.Write(c.fd, remaining)
 		endTraceRegion(writeRegion)
@@ -1616,6 +1645,9 @@ func (c *Conn) writeReady() error {
 		if n > 0 {
 			if c.loop.statsEnabled {
 				c.loop.writeBytes.Add(uint64(n))
+				if c.poller != nil {
+					c.poller.writeBytes.Add(uint64(n))
+				}
 			}
 			if n < len(remaining) {
 				if c.loop.statsEnabled {

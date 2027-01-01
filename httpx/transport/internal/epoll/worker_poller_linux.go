@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,6 +19,7 @@ import (
 // and deferred writes without handing a connection to another goroutine.
 type workerPoller struct {
 	loop       *Loop
+	index      int
 	epfd       int
 	wakefd     int
 	accepted   chan net.Conn
@@ -28,6 +30,26 @@ type workerPoller struct {
 	writeQueue []*Conn
 	writeBatch []*Conn
 	wakeQueued bool
+
+	waitCalls            atomic.Uint64
+	waitEvents           atomic.Uint64
+	emptyWaits           atomic.Uint64
+	waitNs               atomic.Uint64
+	connEvents           atomic.Uint64
+	ownerTurns           atomic.Uint64
+	ownerRunNs           atomic.Uint64
+	acceptedTotal        atomic.Uint64
+	activeConns          atomic.Uint64
+	maxActiveConns       atomic.Uint64
+	readCalls            atomic.Uint64
+	readBytes            atomic.Uint64
+	writeCalls           atomic.Uint64
+	writeBytes           atomic.Uint64
+	writeQueueEnqueues   atomic.Uint64
+	writeQueueBatches    atomic.Uint64
+	writeQueueBatchConns atomic.Uint64
+	wakeWrites           atomic.Uint64
+	wakeReads            atomic.Uint64
 }
 
 func newWorkerPoller(loop *Loop, queueSize int) (*workerPoller, error) {
@@ -71,6 +93,7 @@ func (l *Loop) serveWorkerPollers() error {
 			close(l.serveDone)
 			return err
 		}
+		poller.index = i
 		pollers = append(pollers, poller)
 	}
 	l.workerPollers = pollers
@@ -126,7 +149,17 @@ func (p *workerPoller) run() error {
 	events := make([]unix.EpollEvent, 256)
 	for !p.loop.closed.Load() {
 		p.registerAccepted()
+		waitStarted := time.Now()
 		n, err := unix.EpollWait(p.epfd, events, 100)
+		if p.loop.statsEnabled {
+			p.waitCalls.Add(1)
+			p.waitNs.Add(uint64(time.Since(waitStarted)))
+			if n > 0 {
+				p.waitEvents.Add(uint64(n))
+			} else {
+				p.emptyWaits.Add(1)
+			}
+		}
 		p.loop.recordEpollWait(n)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
@@ -145,6 +178,9 @@ func (p *workerPoller) run() error {
 				p.drainPendingWrites()
 				continue
 			}
+			if p.loop.statsEnabled {
+				p.connEvents.Add(1)
+			}
 			p.connsMu.RLock()
 			conn := p.conns[key]
 			p.connsMu.RUnlock()
@@ -158,10 +194,21 @@ func (p *workerPoller) run() error {
 				conn.pendingReady.Store(true)
 				continue
 			}
-			p.loop.processWorkerOwnedConn(conn)
+			p.processConn(conn)
 		}
 	}
 	return nil
+}
+
+func (p *workerPoller) processConn(conn *Conn) {
+	if p.loop.statsEnabled {
+		started := time.Now()
+		p.ownerTurns.Add(1)
+		p.loop.processWorkerOwnedConn(conn)
+		p.ownerRunNs.Add(uint64(time.Since(started)))
+		return
+	}
+	p.loop.processWorkerOwnedConn(conn)
 }
 
 func (p *workerPoller) registerAccepted() {
@@ -224,6 +271,15 @@ func (p *workerPoller) registerAccepted() {
 			p.conns[key] = conn
 			p.connsMu.Unlock()
 			p.loop.connsMu.Unlock()
+			if p.loop.statsEnabled {
+				p.acceptedTotal.Add(1)
+				active := p.activeConns.Add(1)
+				for current := p.maxActiveConns.Load(); active > current; current = p.maxActiveConns.Load() {
+					if p.maxActiveConns.CompareAndSwap(current, active) {
+						break
+					}
+				}
+			}
 			_ = nc.Close()
 
 			conn.workerActive.Store(true)
@@ -256,6 +312,9 @@ func (p *workerPoller) queueWrite(conn *Conn) {
 	}
 	p.writeMu.Lock()
 	p.writeQueue = append(p.writeQueue, conn)
+	if p.loop.statsEnabled {
+		p.writeQueueEnqueues.Add(1)
+	}
 	signal := !p.wakeQueued
 	p.wakeQueued = true
 	p.writeMu.Unlock()
@@ -271,12 +330,16 @@ func (p *workerPoller) drainPendingWrites() {
 	p.writeBatch = batch
 	p.wakeQueued = false
 	p.writeMu.Unlock()
+	if p.loop.statsEnabled && len(batch) > 0 {
+		p.writeQueueBatches.Add(1)
+		p.writeQueueBatchConns.Add(uint64(len(batch)))
+	}
 	for _, conn := range batch {
 		conn.writeQueued.Store(false)
 		if conn.closed.Load() || !conn.scheduled.CompareAndSwap(false, true) {
 			continue
 		}
-		p.loop.processWorkerOwnedConn(conn)
+		p.processConn(conn)
 	}
 	for i := range batch {
 		batch[i] = nil
@@ -290,6 +353,9 @@ func (p *workerPoller) drainWake() {
 		if _, err := unix.Read(p.wakefd, counter[:]); err != nil {
 			return
 		}
+		if p.loop.statsEnabled {
+			p.wakeReads.Add(1)
+		}
 	}
 }
 
@@ -297,12 +363,18 @@ func (p *workerPoller) wake() {
 	var one [8]byte
 	one[0] = 1
 	_, _ = unix.Write(p.wakefd, one[:])
+	if p.loop.statsEnabled {
+		p.wakeWrites.Add(1)
+	}
 }
 
 func (p *workerPoller) remove(conn *Conn) {
 	p.connsMu.Lock()
 	if p.conns[conn.pollKey] == conn {
 		delete(p.conns, conn.pollKey)
+		if p.loop.statsEnabled {
+			p.activeConns.Add(^uint64(0))
+		}
 	}
 	p.connsMu.Unlock()
 }

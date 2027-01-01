@@ -46,6 +46,7 @@ type config struct {
 	tls          bool
 	heapProfile  string
 	traceProfile string
+	cpuProfile   string
 	latencyOnly  bool
 	uploadOnly   bool
 	uploadRounds int
@@ -123,6 +124,7 @@ func main() {
 	flag.BoolVar(&cfg.tls, "tls", true, "also run the request workload over TLS")
 	flag.StringVar(&cfg.heapProfile, "heap-profile", "", "write a heap profile after the idle-connection snapshot")
 	flag.StringVar(&cfg.traceProfile, "trace-profile", "", "write a Go execution trace with Reactor request phase regions")
+	flag.StringVar(&cfg.cpuProfile, "cpu-profile", "", "write a CPU profile of the foreground request/upload workload")
 	flag.BoolVar(&cfg.latencyOnly, "latency-only", false, "run only the small-request latency workload")
 	flag.BoolVar(&cfg.uploadOnly, "upload-only", false, "run only the buffered upload workload")
 	flag.IntVar(&cfg.uploadRounds, "upload-rounds", 1, "buffered upload rounds per concurrent worker")
@@ -318,6 +320,20 @@ func run(cfg config) (report, error) {
 		phase("connection-churn-complete", out.ChurnDuration)
 	}
 
+	if cfg.cpuProfile != "" {
+		f, profileErr := os.Create(cfg.cpuProfile)
+		if profileErr != nil {
+			return out, fmt.Errorf("create CPU profile: %w", profileErr)
+		}
+		if profileErr = pprof.StartCPUProfile(f); profileErr != nil {
+			_ = f.Close()
+			return out, fmt.Errorf("start CPU profile: %w", profileErr)
+		}
+		defer func() {
+			pprof.StopCPUProfile()
+			_ = f.Close()
+		}()
+	}
 	if !cfg.uploadOnly {
 		phase("latency-start", cfg.requests, cfg.concurrency)
 		out.Latency = runLatency(addr, false, cfg.requests, cfg.concurrency)

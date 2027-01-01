@@ -30,14 +30,18 @@ func maxRequestFrameBufferSize(maxBody int) int {
 	return maxFrame
 }
 
-// defaultReactorWorkers keeps the runnable request pool proportional to the
-// available Ps while allowing additional workers per P to absorb dispatcher-
-// to-worker handoff jitter under high socket fan-in.
+// defaultReactorWorkers keeps a small scheduling cushion on constrained
+// machines while avoiding multiplying worker-poller threads on larger hosts.
+// The 1C/4C cross-hardware sweep found three workers best at 1C and four at 4C,
+// especially for 64KiB uploads where one poller per P avoids excess contention.
 func defaultReactorWorkers(procs int) int {
 	if procs < 1 {
 		return 1
 	}
-	workers := procs * 3
+	workers := procs
+	if workers < 3 {
+		workers = 3
+	}
 	if workers > 64 {
 		return 64
 	}
