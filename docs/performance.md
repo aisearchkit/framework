@@ -1995,7 +1995,7 @@ The direct-write optimisation reduced per-request overhead, but the CI runner
 serialization bottleneck: once the two fixed workers were busy, additional
 ready connections waited in the pending list.
 
-The implementation keeps `defaultReactorWorkers = min(GOMAXPROCS, 64)` and
+The implementation keeps `defaultReactorWorkers = min(3*GOMAXPROCS, 64)` and
 adds bounded temporary overflow goroutines in the dispatcher-owned path.
 When the fixed queue is full, `schedule` spawns a one-turn overflow goroutine
 up to `maxOverflow = min(workers*32, 256)`; beyond that bound, work remains in
@@ -2010,3 +2010,71 @@ pending-queue handoff correctness, and overflow admission/shutdown invariants.
 The transport acceptance gate remains the source of truth
 (throughput/latency/upload thresholds against Standard at 512/1024/4096 idle
 connections). No performance claim is final until that gate passes on CI.
+
+
+### Dedicated-host transport test kit
+
+A separate workflow, `.github/workflows/transport-test-kit.yml`, builds a
+standalone Linux `transportstress` executable and uploads a small test-kit
+archive on pushes to `experiment/**` and `perf/**`. It can also be manually
+dispatched to select amd64 (default) or arm64. It does not run benchmarks on a
+GitHub-hosted runner.
+
+The archive contains two shell environment configurations and
+`scripts/run-transport-scenario.sh`. The runner uses the existing in-process
+`transportstress` harness: each backend/count/run gets a fresh process that
+hosts both the client and server. GOMAXPROCS therefore applies to the whole
+process; it is not a separate 12/4 client/server split.
+
+- `configs/transport-test/small-request.env`: 400,000 small requests at concurrency 64.
+- `configs/transport-test/upload-64k.env`: 100 rounds of 64 concurrent buffered 64 KiB uploads.
+
+Both profiles test 512, 1,024, and 4,096 retained idle connections, with three
+paired Standard/Reactor runs per count and alternating backend order. They use
+GOMAXPROCS=16 in each co-located client/server process on a dedicated 16-core host,
+four Reactor workers, owner-local worker-poller mode, no TLS, and runtime handoff disabled.
+The runner records host metadata, raw JSON and logs, plus median Markdown/JSON
+comparisons. It does not label results as a pass/fail acceptance decision.
+
+On the target host, extract the workflow artifact, raise the open-file limit
+(e.g. `ulimit -n 65535`), and run:
+
+```sh
+./scripts/run-transport-scenario.sh configs/transport-test/small-request.env
+./scripts/run-transport-scenario.sh configs/transport-test/upload-64k.env
+```
+
+Run on an otherwise idle Linux host and compare Standard/Reactor within the same
+run session. Results from this dedicated 16-core profile are not directly
+comparable to earlier CI-hosted acceptance runs with different CPU allocation.
+
+### Request read-buffer growth and current compatibility caveat
+
+The native epoll connection now reads the socket's actual `SO_RCVBUF` value at
+accept time and uses it only as a lazy ring-growth hint. The initial per-connection
+buffer remains 4 KiB, so idle connections do not pay the larger capacity. The
+hint is capped at the shared 2 MiB buffer-pool ceiling. For known Content-Length
+frames, the parser reserves the frame after 4 KiB of progress for bodies up to
+256 KiB, and after 1/8 progress for larger bodies; frames above the pool ceiling
+are not preallocated. This avoids repeated append growth on common uploads while
+not reserving the configured maximum for clients that send only a header and
+then stall.
+
+On the 4-vCPU Box, preliminary `BenchmarkHTTPUpload` samples put 64 KiB Reactor
+throughput around 0.73–0.81 GB/s in dispatcher mode and 0.90–1.10 GB/s with four
+worker pollers, versus roughly 1.68–1.76 GB/s for Standard. The 1 MiB upload
+path was closer to Standard (roughly 3.3–4.9 GB/s versus 4.8–5.4 GB/s), but the
+64 KiB target workload remains substantially slower. These are short, local
+microbenchmarks, not the dedicated-host acceptance matrix; no performance gate
+has passed based on them.
+
+**Compatibility caveat discovered on the external performance branch:**
+`RequestCtx.Init2` is called once when the connection is accepted and the same
+`RequestCtx` is reused for later requests. As a result, `RequestCtx.Time()` stays
+at the connection's initial time, `ConnRequestNum()` remains zero, and `ID()`
+does not advance per request. A two-request keep-alive regression test reproduced
+the stale `Time()` value. fasthttp's full reset method is unexported, while its
+public `Init2` generates a new connection ID and resets the request number to
+zero; there is no public API to refresh all per-request fields while preserving
+a stable connection ID. This remains an explicit compatibility blocker for
+production acceptance and must not be hidden by performance results.

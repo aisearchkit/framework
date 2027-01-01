@@ -208,7 +208,8 @@ func (p *workerPoller) registerAccepted() {
 			// Go runtime netpoller; pollKey prevents stale events from matching a
 			// later connection when the numeric socket FD is reused.
 			key := int32(p.nextKey.Add(1) | (1 << 31))
-			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			input, readBufferHint := newConnInputBuffer(fd)
+			conn := &Conn{loop: p.loop, poller: p, localAddr: localAddr, remoteAddr: remoteAddr, pollKey: key, fd: fd, input: input, readBufferHint: readBufferHint, wake: make(chan struct{}, 1)}
 			conn.cond = sync.NewCond(&conn.mu)
 			event := &unix.EpollEvent{Events: unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLET, Fd: key}
 			if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, event); err != nil {

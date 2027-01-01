@@ -171,6 +171,7 @@ type Conn struct {
 	mu                           sync.Mutex
 	cond                         *sync.Cond
 	input                        byteRing
+	readBufferHint               int
 	spare                        []byte
 	readErr                      error
 	readDeadline                 time.Time
@@ -210,6 +211,19 @@ type Conn struct {
 // never stores a nil interface value (which would require an atomic.Value and
 // carry a concrete-type invariant that can panic on mixed-type or nil stores).
 type connUserData struct{ v any }
+
+func newConnInputBuffer(fd int) (byteRing, int) {
+	hint := defaultReadBuffer
+	if size, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF); err == nil && size > hint {
+		hint = size
+	}
+	if hint > MaxPooledByteRingCapacity {
+		hint = MaxPooledByteRingCapacity
+	}
+	ring := newByteRing(make([]byte, 0, defaultReadBuffer))
+	ring.growthHint = hint
+	return ring, hint
+}
 
 // New creates a native event loop. A worker count of zero selects a modest
 // CPU-scaled default; callers may set a limit to control active handler work.
@@ -501,7 +515,8 @@ func (l *Loop) registerAccepted() {
 				_ = nc.Close()
 				continue
 			}
-			c := &Conn{loop: l, netConn: nc, fd: fd, input: newByteRing(make([]byte, 0, defaultReadBuffer)), wake: make(chan struct{}, 1)}
+			input, readBufferHint := newConnInputBuffer(fd)
+			c := &Conn{loop: l, netConn: nc, fd: fd, input: input, readBufferHint: readBufferHint, wake: make(chan struct{}, 1)}
 			c.eventKey = l.nextEventKey.Add(1)
 			if c.eventKey == 0 {
 				c.eventKey = l.nextEventKey.Add(1)
@@ -1279,6 +1294,7 @@ func (c *Conn) TakeBuffered() []byte {
 	out := c.input.take()
 	if len(c.input.data) == 0 && cap(c.spare) > 0 {
 		c.input = newByteRing(c.spare)
+		c.input.growthHint = c.readBufferHint
 		c.spare = nil
 	}
 	return out

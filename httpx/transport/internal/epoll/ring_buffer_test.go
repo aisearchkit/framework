@@ -48,3 +48,28 @@ func TestByteRingTakeTransfersContiguousStorage(t *testing.T) {
 		t.Fatalf("ring retained transferred storage: %+v", ring)
 	}
 }
+
+func TestByteRingStoragePoolSupportsTwoMiBFrames(t *testing.T) {
+	storage := acquireByteRingStorage((1 << 20) + 1)
+	if got, want := cap(storage), 2<<20; got != want {
+		t.Fatalf("buffer capacity = %d, want %d", got, want)
+	}
+	releaseByteRingStorage(storage)
+
+	reused := acquireByteRingStorage((1 << 20) + 1)
+	if got, want := cap(reused), 2<<20; got != want {
+		t.Fatalf("reused buffer capacity = %d, want %d", got, want)
+	}
+	releaseByteRingStorage(reused)
+}
+
+func TestByteRingUsesGrowthHintOnFirstExpansion(t *testing.T) {
+	ring := newByteRing(make([]byte, 0, 4))
+	ring.growthHint = 16 << 10
+	copy(ring.writable(), "abcd")
+	ring.commitWrite(4)
+	_ = ring.writable()
+	if got := cap(ring.data); got != 16<<10 {
+		t.Fatalf("ring capacity after hinted growth = %d, want %d", got, 16<<10)
+	}
+}

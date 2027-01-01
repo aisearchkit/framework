@@ -198,8 +198,8 @@ func (r *Reactor) releaseConnection(state *reactorConnState) {
 	}
 }
 
-func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnState, required int) {
-	if required <= cap(state.pending) || required <= 0 || required > 1<<20 {
+func (r *Reactor) ensureRequestBuffer(conn reactorEventConn, state *reactorConnState, required, maxAllowed int) {
+	if required <= cap(state.pending) || required <= 0 || required > maxAllowed {
 		return
 	}
 	old := state.pending

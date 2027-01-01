@@ -7,19 +7,19 @@ import "sync"
 // byteRing is a connection-owned circular input buffer. It avoids compacting
 // unread bytes after partial consumption; data is linearized only when a
 // caller explicitly requests a contiguous view of wrapped input.
-const maxPooledByteRingCapacity = 1 << 20
+const MaxPooledByteRingCapacity = 2 << 20
 
-var byteRingStoragePools [9]sync.Pool
+var byteRingStoragePools [10]sync.Pool
 
 // acquireByteRingStorage reuses power-of-two buffers across connections. The
-// 4 KiB..1 MiB classes cover normal request frames; larger frames remain
+// 4 KiB..2 MiB classes cover common request frames; larger frames remain
 // allocatable but are deliberately not retained in the shared pool.
 func acquireByteRingStorage(required int) []byte {
 	capacity := defaultReadBuffer
 	for capacity < required {
 		capacity <<= 1
 	}
-	if capacity <= maxPooledByteRingCapacity {
+	if capacity <= MaxPooledByteRingCapacity {
 		index := 0
 		for size := defaultReadBuffer; size < capacity; size <<= 1 {
 			index++
@@ -33,7 +33,7 @@ func acquireByteRingStorage(required int) []byte {
 
 func releaseByteRingStorage(storage []byte) {
 	capacity := cap(storage)
-	if capacity < defaultReadBuffer || capacity > maxPooledByteRingCapacity {
+	if capacity < defaultReadBuffer || capacity > MaxPooledByteRingCapacity {
 		return
 	}
 	index := 0
@@ -50,6 +50,7 @@ type byteRing struct {
 	data        []byte
 	read, write int
 	size        int
+	growthHint  int
 }
 
 func newByteRing(storage []byte) byteRing {
@@ -92,6 +93,9 @@ func (r *byteRing) grow() {
 	defer endTraceRegion(region)
 	old := r.data
 	capacity := len(old) * 2
+	if capacity < r.growthHint {
+		capacity = r.growthHint
+	}
 	if capacity < defaultReadBuffer {
 		capacity = defaultReadBuffer
 	}

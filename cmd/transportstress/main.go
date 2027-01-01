@@ -46,6 +46,9 @@ type config struct {
 	tls          bool
 	heapProfile  string
 	traceProfile string
+	latencyOnly  bool
+	uploadOnly   bool
+	uploadRounds int
 }
 
 type snapshot struct {
@@ -74,6 +77,12 @@ type latencyResult struct {
 	P99US          int64   `json:"p99_us"`
 	Errors         int64   `json:"errors"`
 	ErrorSample    string  `json:"error_sample,omitempty"`
+}
+
+func epollWorkerModesFromEnv() (workerIO, workerPoller bool) {
+	workerPoller = os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+	workerIO = workerPoller || os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
+	return workerIO, workerPoller
 }
 
 type report struct {
@@ -114,6 +123,9 @@ func main() {
 	flag.BoolVar(&cfg.tls, "tls", true, "also run the request workload over TLS")
 	flag.StringVar(&cfg.heapProfile, "heap-profile", "", "write a heap profile after the idle-connection snapshot")
 	flag.StringVar(&cfg.traceProfile, "trace-profile", "", "write a Go execution trace with Reactor request phase regions")
+	flag.BoolVar(&cfg.latencyOnly, "latency-only", false, "run only the small-request latency workload")
+	flag.BoolVar(&cfg.uploadOnly, "upload-only", false, "run only the buffered upload workload")
+	flag.IntVar(&cfg.uploadRounds, "upload-rounds", 1, "buffered upload rounds per concurrent worker")
 	flag.Parse()
 	for _, raw := range strings.Split(sizes, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
@@ -125,8 +137,14 @@ func main() {
 	if cfg.backend != "standard" && cfg.backend != "reactor" {
 		fatalf("backend must be standard or reactor")
 	}
-	if cfg.concurrency < 1 || cfg.requests < 1 || cfg.churn < 0 || cfg.uploadSize < 1 {
+	if cfg.concurrency < 1 || cfg.requests < 1 || cfg.churn < 0 || cfg.uploadSize < 1 || cfg.uploadRounds < 1 {
 		fatalf("invalid workload parameters")
+	}
+	if cfg.uploadRounds > int(^uint(0)>>1)/cfg.concurrency {
+		fatalf("upload concurrency multiplied by rounds overflows int")
+	}
+	if cfg.latencyOnly && cfg.uploadOnly {
+		fatalf("-latency-only and -upload-only cannot be used together")
 	}
 
 	var traceFile *os.File
@@ -177,15 +195,14 @@ func run(cfg config) (report, error) {
 	out.UploadSizeBytes = cfg.uploadSize
 	if cfg.backend == "reactor" {
 		// Keep report metadata aligned with Reactor's capped default worker pool.
-		out.EpollWorkers = runtime.GOMAXPROCS(0)
+		out.EpollWorkers = runtime.GOMAXPROCS(0) * 3
 		if out.EpollWorkers < 1 {
 			out.EpollWorkers = 1
 		}
 		if out.EpollWorkers > 64 {
 			out.EpollWorkers = 64
 		}
-		out.EpollWorkerIO = os.Getenv("FRAMEWORK_EPOLL_WORKER_IO") == "1"
-		out.EpollWorkerPoller = os.Getenv("FRAMEWORK_EPOLL_WORKER_POLLER") == "1"
+		out.EpollWorkerIO, out.EpollWorkerPoller = epollWorkerModesFromEnv()
 		if configured := os.Getenv("FRAMEWORK_EPOLL_WORKERS"); configured != "" {
 			if value, parseErr := strconv.Atoi(configured); parseErr == nil && value > 0 && value <= 4096 {
 				out.EpollWorkers = value
@@ -264,44 +281,55 @@ func run(cfg config) (report, error) {
 	phase("idle-connections-complete")
 	out.HoldSeconds = cfg.hold.Seconds()
 
-	phase("connection-churn-start", cfg.churn)
-	churnAddr, churnStop, err := startServer(cfg.backend, false, false)
-	if err != nil {
-		return out, err
-	}
-	defer churnStop()
-	start := time.Now()
-	for i := 0; i < cfg.churn; i++ {
-		c, err := net.DialTimeout("tcp", churnAddr, 10*time.Second)
+	if cfg.churn > 0 {
+		phase("connection-churn-start", cfg.churn)
+		churnAddr, churnStop, err := startServer(cfg.backend, false, false)
 		if err != nil {
-			return out, fmt.Errorf("churn dial %d: %w", i, err)
+			return out, err
 		}
-		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-		if err := request204(c, bufio.NewReader(c)); err != nil {
-			_ = c.Close()
-			return out, fmt.Errorf("churn request %d: %w", i, err)
+		start := time.Now()
+		for i := 0; i < cfg.churn; i++ {
+			c, err := net.DialTimeout("tcp", churnAddr, 10*time.Second)
+			if err != nil {
+				churnStop()
+				return out, fmt.Errorf("churn dial %d: %w", i, err)
+			}
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			if err := request204(c, bufio.NewReader(c)); err != nil {
+				_ = c.Close()
+				churnStop()
+				return out, fmt.Errorf("churn request %d: %w", i, err)
+			}
+			if err := c.Close(); err != nil {
+				churnStop()
+				return out, fmt.Errorf("churn close %d: %w", i, err)
+			}
 		}
-		if err := c.Close(); err != nil {
-			return out, fmt.Errorf("churn close %d: %w", i, err)
-		}
+		out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
+		churnStop()
+		phase("connection-churn-complete", out.ChurnDuration)
 	}
-	out.ChurnCycles, out.ChurnDuration = cfg.churn, time.Since(start).Seconds()
-	phase("connection-churn-complete", out.ChurnDuration)
 
-	phase("latency-start", cfg.requests, cfg.concurrency)
-	plainAddr, plainStop, err := startServer(cfg.backend, false, false)
-	if err != nil {
-		return out, err
+	if !cfg.uploadOnly {
+		phase("latency-start", cfg.requests, cfg.concurrency)
+		plainAddr, plainStop, err := startServer(cfg.backend, false, false)
+		if err != nil {
+			return out, err
+		}
+		out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
+		plainStop()
+		phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
 	}
-	out.Latency = runLatency(plainAddr, false, cfg.requests, cfg.concurrency)
-	plainStop()
-	phase("latency-complete", out.Latency.RPS, out.Latency.Errors)
-	phase("streaming-upload-start", cfg.uploadSize, cfg.concurrency)
-	out.Streaming = runStreaming(cfg, false)
-	phase("streaming-upload-complete", out.Streaming.RPS, out.Streaming.Errors)
-	phase("buffered-upload-start", cfg.uploadSize, cfg.concurrency)
-	out.BufferedUpload = runBufferedUpload(cfg)
-	phase("buffered-upload-complete", out.BufferedUpload.RPS, out.BufferedUpload.Errors)
+	if !cfg.latencyOnly {
+		if !cfg.uploadOnly {
+			phase("streaming-upload-start", cfg.uploadSize, cfg.concurrency)
+			out.Streaming = runStreaming(cfg, false)
+			phase("streaming-upload-complete", out.Streaming.RPS, out.Streaming.Errors)
+		}
+		phase("buffered-upload-start", cfg.uploadSize, cfg.concurrency, cfg.uploadRounds)
+		out.BufferedUpload = runBufferedUpload(cfg)
+		phase("buffered-upload-complete", out.BufferedUpload.RPS, out.BufferedUpload.Errors)
+	}
 	if out.Latency.Errors != 0 || out.Streaming.Errors != 0 || out.BufferedUpload.Errors != 0 {
 		return out, fmt.Errorf("plain workload errors: requests=%d (%s) streaming_uploads=%d (%s) buffered_uploads=%d (%s)", out.Latency.Errors, out.Latency.ErrorSample, out.Streaming.Errors, out.Streaming.ErrorSample, out.BufferedUpload.Errors, out.BufferedUpload.ErrorSample)
 	}
@@ -563,43 +591,47 @@ func runBufferedUpload(cfg config) latencyResult {
 		return latencyResult{Errors: 1, ErrorSample: "warmup: " + err.Error()}
 	}
 	body := bytes.Repeat([]byte("b"), cfg.uploadSize)
-	latencies := make([]int64, cfg.concurrency)
+	total := cfg.concurrency * cfg.uploadRounds
+	latencies := make([]int64, total)
 	var count, errs atomic.Int64
 	var firstErrMu sync.Mutex
 	var firstErr string
 	start := time.Now()
 	var wg sync.WaitGroup
-	for i := 0; i < cfg.concurrency; i++ {
+	for worker := 0; worker < cfg.concurrency; worker++ {
 		wg.Add(1)
-		go func(i int) {
+		go func(worker int) {
 			defer wg.Done()
-			begin := time.Now()
-			req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/", bytes.NewReader(body))
-			resp, err := client.Do(req)
-			if err == nil {
-				_, err = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusNoContent {
-					err = fmt.Errorf("status %d", resp.StatusCode)
+			for round := 0; round < cfg.uploadRounds; round++ {
+				idx := worker*cfg.uploadRounds + round
+				begin := time.Now()
+				req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/", bytes.NewReader(body))
+				resp, err := client.Do(req)
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusNoContent {
+						err = fmt.Errorf("status %d", resp.StatusCode)
+					}
+				}
+				latencies[idx] = time.Since(begin).Microseconds()
+				if err != nil {
+					errs.Add(1)
+					firstErrMu.Lock()
+					if firstErr == "" {
+						firstErr = err.Error()
+					}
+					firstErrMu.Unlock()
+				} else {
+					count.Add(1)
 				}
 			}
-			latencies[i] = time.Since(begin).Microseconds()
-			if err != nil {
-				errs.Add(1)
-				firstErrMu.Lock()
-				if firstErr == "" {
-					firstErr = err.Error()
-				}
-				firstErrMu.Unlock()
-			} else {
-				count.Add(1)
-			}
-		}(i)
+		}(worker)
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencyResult{Requests: int(count.Load()), Attempted: cfg.concurrency, WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
+	return latencyResult{Requests: int(count.Load()), Attempted: total, WarmupRequests: cfg.concurrency, Duration: elapsed.Seconds(), RPS: float64(count.Load()) / elapsed.Seconds(), P50US: percentile(latencies, .50), P95US: percentile(latencies, .95), P99US: percentile(latencies, .99), Errors: errs.Load(), ErrorSample: firstErr}
 }
 
 func runStreaming(cfg config, useTLS bool) latencyResult {
