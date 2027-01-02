@@ -1,0 +1,111 @@
+{
+  "timestamp": "2027-01-02T10:36:24+00:00",
+  "upload_size_bytes": 65536,
+  "epoll_workers": 2,
+  "gomaxprocs": 2,
+  "commit": "a3604a16b2663853c213652caba0246f1838e111",
+  "run_url": "https://github.com/aisearchkit/framework/actions/runs/53285414469",
+  "connection_counts": [
+    512,
+    1024,
+    4096
+  ],
+  "expected_connection_counts": [
+    512,
+    1024,
+    4096
+  ],
+  "complete": true,
+  "results": {
+    "512": {
+      "standard": {
+        "rps": 43556.98652452245,
+        "p50_us": 1342,
+        "p95_us": 2933,
+        "p99_us": 3763,
+        "heap_mib": 4.076988220214844,
+        "rss_mib": 7.734375,
+        "goroutines": 513,
+        "buffered_upload_rps": 10955.292989896308,
+        "buffered_upload_p95_us": 4883,
+        "buffered_upload_p99_us": 5230,
+        "errors": 0,
+        "run_count": 3
+      },
+      "reactor": {
+        "rps": 23910.98094823251,
+        "p50_us": 2293,
+        "p95_us": 5181,
+        "p99_us": 9891,
+        "heap_mib": 4.909454345703125,
+        "rss_mib": 6.81640625,
+        "goroutines": 1,
+        "buffered_upload_rps": 8681.880305358009,
+        "buffered_upload_p95_us": 6060,
+        "buffered_upload_p99_us": 6382,
+        "errors": 0,
+        "run_count": 3
+      }
+    },
+    "1024": {
+      "standard": {
+        "rps": 55191.83827510935,
+        "p50_us": 1059,
+        "p95_us": 2350,
+        "p99_us": 3267,
+        "heap_mib": 6.84686279296875,
+        "rss_mib": 13.53125,
+        "goroutines": 1025,
+        "buffered_upload_rps": 10975.589260523104,
+        "buffered_upload_p95_us": 4547,
+        "buffered_upload_p99_us": 4890,
+        "errors": 0,
+        "run_count": 3
+      },
+      "reactor": {
+        "rps": 37614.18887247264,
+        "p50_us": 1485,
+        "p95_us": 3385,
+        "p99_us": 4314,
+        "heap_mib": 9.7818603515625,
+        "rss_mib": 12.7578125,
+        "goroutines": 1,
+        "buffered_upload_rps": 9789.89358691605,
+        "buffered_upload_p95_us": 5830,
+        "buffered_upload_p99_us": 6103,
+        "errors": 0,
+        "run_count": 3
+      }
+    },
+    "4096": {
+      "standard": {
+        "rps": 44982.44447648194,
+        "p50_us": 1347,
+        "p95_us": 2546,
+        "p99_us": 3080,
+        "heap_mib": 23.59642791748047,
+        "rss_mib": 49.28125,
+        "goroutines": 4097,
+        "buffered_upload_rps": 8489.909146033202,
+        "buffered_upload_p95_us": 7239,
+        "buffered_upload_p99_us": 7432,
+        "errors": 0,
+        "run_count": 3
+      },
+      "reactor": {
+        "rps": 25203.767164735782,
+        "p50_us": 2305,
+        "p95_us": 4604,
+        "p99_us": 6242,
+        "heap_mib": 38.99665069580078,
+        "rss_mib": 47.203125,
+        "goroutines": 1,
+        "buffered_upload_rps": 5014.141838634104,
+        "buffered_upload_p95_us": 10895,
+        "buffered_upload_p99_us": 11148,
+        "errors": 0,
+        "run_count": 3
+      }
+    }
+  }
+}
